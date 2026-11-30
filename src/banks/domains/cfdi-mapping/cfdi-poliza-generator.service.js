@@ -4912,6 +4912,7 @@ async function generarPropuesta({ rfc, ejercicio, periodo, tipoPropuesta = 'D', 
     // (asumir 100%, ocultar+revertir el Cargo completo) — mismo criterio ya
     // confirmado para los casos sin desglose real disponible (ej. PPD).
     let movVentasAbonoProp = null;
+    let movVentas0AbonoProp = null;
     let movIvaAbonoProp    = null;
     let montoAnticipoRealProp = 0;
     // Tasa efectiva para prorratear subtotal/IVA del cierre — 16% fijo salvo
@@ -4946,7 +4947,15 @@ async function generarPropuesta({ rfc, ejercicio, periodo, tipoPropuesta = 'D', 
         .filter(Boolean)
         .map(cod => movs.find(m => m.cuentaId === (cuentaMap[cod] ?? null) && Number(m.haber) > 0))
         .find(Boolean) ?? null;
-      const totalVentaProp = Number(movVentasAbonoProp?.haber ?? 0) + Number(movIvaAbonoProp?.haber ?? 0);
+      // Regla MIXTA (0%+16%): la porción 0% va en `cuentaAbono2` — también
+      // es venta que el anticipo puede cubrir. BUG CORREGIDO 2026-11-30 (caso
+      // real ATZOMPA E0-261100317, OPA-01536 $53.36): sin ella el tope era solo
+      // Ventas 16%+IVA ($13.19), la OPA se cerraba por $11.37/$1.82 y los $40.17
+      // restantes quedaban como Caja 'Venta Sin Cobro'.
+      movVentas0AbonoProp = rule?.cuentaAbono2
+        ? movs.find(m => m.cuentaId === (cuentaMap[rule.cuentaAbono2] ?? null) && Number(m.haber) > 0) ?? null
+        : null;
+      const totalVentaProp = Number(movVentasAbonoProp?.haber ?? 0) + Number(movVentas0AbonoProp?.haber ?? 0) + Number(movIvaAbonoProp?.haber ?? 0);
       if (egresoAnticipoProp) {
         montoAnticipoRealProp = Math.min(egresoAnticipoProp.total, totalVentaProp);
         serieEgresoAnticipoProp = egresoAnticipoProp.serieFolio ?? null;
@@ -5287,7 +5296,7 @@ async function generarPropuesta({ rfc, ejercicio, periodo, tipoPropuesta = 'D', 
       // loop (esa condición también exige `=== 0`), así que revertirlo aquí
       // duplicaría visualmente la venta en vez de corregirla — se prefiere no
       // registrar el cierre a arriesgar un asiento incorrecto.
-      const montoVentasAnticipoProp = movVentasAbonoProp?.haber ?? 0;
+      const montoVentasAnticipoProp = parseFloat((Number(movVentasAbonoProp?.haber ?? 0) + Number(movVentas0AbonoProp?.haber ?? 0)).toFixed(2));
       const montoIvaAnticipoProp    = movIvaAbonoProp?.haber ?? 0;
       const refOpaProp = anticipoFolioRefProp; // ya viene armado como "OPA-..." (real o placeholder)
       const baseInfoProp = {
@@ -7054,6 +7063,7 @@ async function generarYGuardar({ rfc, ejercicio, periodo, tipoPropuesta = 'D', t
     // Monto REAL de anticipo aplicado — ver comentario equivalente en
     // generarYGuardar (`montoAnticipoRealProp`).
     let movVentasAbonoGuard = null;
+    let movVentas0AbonoGuard = null;
     let movIvaAbonoGuard    = null;
     let montoAnticipoRealGuard = 0;
     // Ver comentario equivalente en generarPropuesta.
@@ -7076,7 +7086,15 @@ async function generarYGuardar({ rfc, ejercicio, periodo, tipoPropuesta = 'D', t
         .filter(Boolean)
         .map(cod => movs.find(m => m.cuentaId === (cuentaMap[cod] ?? null) && Number(m.haber) > 0))
         .find(Boolean) ?? null;
-      const totalVentaGuard = Number(movVentasAbonoGuard?.haber ?? 0) + Number(movIvaAbonoGuard?.haber ?? 0);
+      // Regla MIXTA (0%+16%): la porción 0% va en `cuentaAbono2` — también
+      // es venta que el anticipo puede cubrir. BUG CORREGIDO 2026-11-30 (caso
+      // real ATZOMPA E0-261100317, OPA-01536 $53.36): sin ella el tope era solo
+      // Ventas 16%+IVA ($13.19), la OPA se cerraba por $11.37/$1.82 y los $40.17
+      // restantes quedaban como Caja 'Venta Sin Cobro'.
+      movVentas0AbonoGuard = rule?.cuentaAbono2
+        ? movs.find(m => m.cuentaId === (cuentaMap[rule.cuentaAbono2] ?? null) && Number(m.haber) > 0) ?? null
+        : null;
+      const totalVentaGuard = Number(movVentasAbonoGuard?.haber ?? 0) + Number(movVentas0AbonoGuard?.haber ?? 0) + Number(movIvaAbonoGuard?.haber ?? 0);
       if (egresoAnticipoGuard) {
         montoAnticipoRealGuard = Math.min(egresoAnticipoGuard.total, totalVentaGuard);
         serieEgresoAnticipoGuard = egresoAnticipoGuard.serieFolio ?? null;
@@ -7295,7 +7313,7 @@ async function generarYGuardar({ rfc, ejercicio, periodo, tipoPropuesta = 'D', t
       // SIN dato real en absoluto (fallback) — ver comentario equivalente en
       // generarYGuardar sobre por qué el caso "real>0 pero consumido=0" no
       // entra a ninguna rama a propósito.
-      const montoVentasAnticipoGuard = movVentasAbonoGuard?.haber ?? 0;
+      const montoVentasAnticipoGuard = parseFloat((Number(movVentasAbonoGuard?.haber ?? 0) + Number(movVentas0AbonoGuard?.haber ?? 0)).toFixed(2));
       const montoIvaAnticipoGuard    = movIvaAbonoGuard?.haber ?? 0;
       const refOpaGuard = anticipoFolioRefGuard; // ya viene armado como "OPA-..." (real o placeholder)
       const cuentaAnticiposIdGuard = cuentaMap[CODIGO_CUENTA_ANTICIPOS_CLIENTES] ?? null;

@@ -37,6 +37,7 @@ const montosSchema = new mongoose.Schema({
   recibidoOtrasSucursales: Number,
   recibidoDiasAnteriores: Number, // 2026-11-27: cobrado antes, facturado (global timbrada) hoy
   mostradorKoreEfectivo: Number,  // 2026-11-27: facturado en efectivo de las globales propias con cobros del día
+  contadoFacturadoEfectivo: Number, // 2026-11-30: efectivo del día con factura individual (hoja CONTADO FACTURADO)
   totalEntregar:       Number,
 }, { _id: false });
 

@@ -96,8 +96,12 @@ async function _conEstadoEntrega(rows) {
 
   return rows.map((evento) => {
     const entrega = evento.wamid ? mapaEntrega.get(evento.wamid) : null;
+    // evento es una instancia de Sequelize: sus columnas son getters definidos en el
+    // prototipo del modelo, no propiedades propias — `{...evento}` las pierde todas
+    // (bug real encontrado 2026-11-30). `.get({ plain: true })` sí las trae.
+    const plano = typeof evento.get === 'function' ? evento.get({ plain: true }) : evento;
     return {
-      ...evento,
+      ...plano,
       estadoEntrega:      entrega ? entrega.estado : null,
       codigoErrorEntrega: entrega ? entrega.codigoError : null,
     };

@@ -43,6 +43,37 @@ describe('listarEventosSeguridad', () => {
     }));
   });
 
+  test('instancia real de Sequelize (columnas como getters del prototipo, no propiedades propias de la fila): se leen igual con .get({ plain: true }) — regresión del bug real 2026-11-30 donde {...evento} perdía todos los campos', async () => {
+    class FilaFalsaSequelize {
+      constructor(datos) { this._valores = datos; }
+      get(opts) { return opts && opts.plain ? { ...this._valores } : this; }
+    }
+    for (const campo of ['id', 'telefono', 'tipo', 'resultado', 'motivo', 'createdAt', 'wamid']) {
+      Object.defineProperty(FilaFalsaSequelize.prototype, campo, {
+        enumerable: true,
+        get() { return this._valores[campo]; },
+      });
+    }
+    const fecha = new Date('2026-11-30T14:49:00Z');
+    const fila = new FilaFalsaSequelize({
+      id: 1, telefono: '9511314958', tipo: 'solicitud_codigo_canje',
+      resultado: 'exito', motivo: null, createdAt: fecha, wamid: null,
+    });
+    // Control: igual que con una instancia real de Sequelize, el spread NO trae las columnas
+    // (viven como getters en el prototipo, no como propiedades propias de la fila).
+    expect(Object.keys({ ...fila })).not.toContain('telefono');
+
+    LoyaltySecurityEvent.findAndCountAll.mockResolvedValue({ count: 1, rows: [fila] });
+
+    const resultado = await listarEventosSeguridad();
+
+    expect(resultado.eventos[0]).toEqual({
+      id: 1, telefono: '9511314958', tipo: 'solicitud_codigo_canje',
+      resultado: 'exito', motivo: null, createdAt: fecha, wamid: null,
+      estadoEntrega: null, codigoErrorEntrega: null,
+    });
+  });
+
   test('evento con wamid y estado de entrega registrado: lo adjunta por fila', async () => {
     LoyaltySecurityEvent.findAndCountAll.mockResolvedValue({
       count: 2,

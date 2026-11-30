@@ -282,8 +282,10 @@ const _OTP_WHATSAPP_SECRET_MASK = '••••••••';
 function _enmascararOtpWhatsapp(config) {
   return {
     ...config,
-    token:     config.token ? _OTP_WHATSAPP_SECRET_MASK : null,
-    appSecret: config.appSecret ? _OTP_WHATSAPP_SECRET_MASK : null,
+    token:              config.token ? _OTP_WHATSAPP_SECRET_MASK : null,
+    appSecret:          config.appSecret ? _OTP_WHATSAPP_SECRET_MASK : null,
+    // webhookVerifyToken (2026-11-30) — mismo criterio de enmascarado que token/appSecret.
+    webhookVerifyToken: config.webhookVerifyToken ? _OTP_WHATSAPP_SECRET_MASK : null,
   };
 }
 
@@ -292,9 +294,9 @@ router.get('/config/otp-whatsapp', authenticate, permit(PERMISSIONS.LOYALTY_READ
 }));
 
 router.put('/config/otp-whatsapp', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
-  const { phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma } = req.body ?? {};
+  const { phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma, webhookVerifyToken } = req.body ?? {};
   const config = await configService.guardarOtpWhatsappConfig(
-    { phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma }, req.user,
+    { phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma, webhookVerifyToken }, req.user,
   );
   res.json(_enmascararOtpWhatsapp(config));
 }));

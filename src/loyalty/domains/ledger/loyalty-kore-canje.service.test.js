@@ -12,6 +12,7 @@
 jest.mock('../../../shared/models/postgres', () => ({
   LoyaltyCard: { scope: jest.fn(), findOne: jest.fn() },
   LoyaltySecurityEvent: { create: jest.fn() },
+  LoyaltyWhatsappDeliveryStatus: { create: jest.fn() },
 }));
 jest.mock('../../shared/nip.util', () => ({
   generarCodigoRecuperacion: jest.fn(),
@@ -31,7 +32,7 @@ jest.mock('../../shared/otp-envio.adapter', () => ({
   enviarCodigo: jest.fn(),
 }));
 
-const { LoyaltyCard, LoyaltySecurityEvent } = require('../../../shared/models/postgres');
+const { LoyaltyCard, LoyaltySecurityEvent, LoyaltyWhatsappDeliveryStatus } = require('../../../shared/models/postgres');
 const {
   generarCodigoRecuperacion, hashCodigo, compararCodigo, DUMMY_CODIGO_HASH,
 } = require('../../shared/nip.util');
@@ -139,6 +140,33 @@ describe('solicitarCodigoCanje — a diferencia de la consulta pública, SÍ lan
     otpEnvioAdapter.enviarCodigo.mockResolvedValue({ enviado: false, motivo: 'credenciales_no_configuradas' });
 
     await expect(solicitarCodigoCanje(TELEFONO)).resolves.toMatchObject({ mensaje: expect.any(String) });
+  });
+
+  // 2026-11-30 (webhook de estado de entrega de Meta) — mismo criterio que loyalty-recovery.service.
+  test('envío real con wamid: LoyaltySecurityEvent.create lleva el wamid Y se registra el estado inicial "enviado"', async () => {
+    const card = makeCard();
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+    otpEnvioAdapter.enviarCodigo.mockResolvedValue({ enviado: true, wamid: 'wamid.canje' });
+
+    await solicitarCodigoCanje(TELEFONO);
+
+    expect(LoyaltySecurityEvent.create).toHaveBeenCalledWith(expect.objectContaining({ wamid: 'wamid.canje' }));
+    expect(LoyaltyWhatsappDeliveryStatus.create).toHaveBeenCalledWith({
+      wamid: 'wamid.canje', estado: 'enviado', telefono: TELEFONO,
+    });
+  });
+
+  test('modo simulado (sin wamid): no registra estado de entrega', async () => {
+    const card = makeCard();
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+
+    await solicitarCodigoCanje(TELEFONO);
+
+    expect(LoyaltyWhatsappDeliveryStatus.create).not.toHaveBeenCalled();
   });
 
   test('usa la vigencia configurable de loyalty-config.service (no un valor hardcodeado)', async () => {

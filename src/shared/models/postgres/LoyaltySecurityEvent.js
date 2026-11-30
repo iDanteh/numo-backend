@@ -45,6 +45,13 @@ const LoyaltySecurityEvent = sequelize.define('LoyaltySecurityEvent', {
     type:      DataTypes.STRING(45), // cabe IPv6
     allowNull: true,
   },
+  wamid: {
+    type:      DataTypes.STRING(100),
+    allowNull: true,
+    comment:   'message id de Meta (solo en solicitud_codigo/solicitud_codigo_canje con envío real exitoso) — '
+             + 'se setea SOLO al insertar esta fila, nunca se actualiza después (no viola append-only). '
+             + 'El estado de entrega real vive en LoyaltyWhatsappDeliveryStatus, correlacionado por este valor.',
+  },
   createdAt: {
     type:         DataTypes.DATE,
     allowNull:    false,

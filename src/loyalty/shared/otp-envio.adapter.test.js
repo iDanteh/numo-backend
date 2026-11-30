@@ -78,9 +78,9 @@ describe('modo real, proveedor whatsapp — éxito', () => {
 
     const resultado = await enviarCodigo({ telefono: TELEFONO, codigo: CODIGO });
 
-    expect(resultado).toEqual({ enviado: true });
+    expect(resultado).toEqual({ enviado: true, wamid: 'wamid.123' });
     expect(axios.post).toHaveBeenCalledWith(
-      `https://graph.facebook.com/v21.0/${WHATSAPP_CFG_COMPLETA.phoneNumberId}/messages`,
+      `https://graph.facebook.com/v27.0/${WHATSAPP_CFG_COMPLETA.phoneNumberId}/messages`,
       expect.objectContaining({
         messaging_product: 'whatsapp',
         to: `52${TELEFONO}`,
@@ -135,6 +135,14 @@ describe('modo real, proveedor whatsapp — éxito', () => {
     });
 
     expect(payload.to).toBe('529511314958');
+  });
+
+  test('respuesta de Meta sin messages[]: wamid null, nunca rompe (defensivo)', async () => {
+    axios.post.mockResolvedValue({ data: {} });
+
+    const resultado = await enviarCodigo({ telefono: TELEFONO, codigo: CODIGO });
+
+    expect(resultado).toEqual({ enviado: true, wamid: null });
   });
 
   test('resuelve el proveedor desde configService.obtenerOtpEnvioProveedor() cuando no se pasa `canal`', async () => {

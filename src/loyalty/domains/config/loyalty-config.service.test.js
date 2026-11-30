@@ -393,6 +393,7 @@ describe('obtenerOtpWhatsappConfig / guardarOtpWhatsappConfig (credenciales What
       appSecret: null,
       templateNombre: 'verificacion_codigo',
       templateIdioma: 'es_MX',
+      webhookVerifyToken: null,
     });
   });
 
@@ -405,6 +406,7 @@ describe('obtenerOtpWhatsappConfig / guardarOtpWhatsappConfig (credenciales What
         OTP_WHATSAPP_APP_SECRET: 'secreto-real',
         OTP_WHATSAPP_TEMPLATE_NOMBRE: 'otra_plantilla',
         OTP_WHATSAPP_TEMPLATE_IDIOMA: 'es',
+        OTP_WHATSAPP_WEBHOOK_VERIFY_TOKEN: 'verify-tok-real',
       };
       if (section !== 'lealtad' || !(clave in valores)) throw new Error(`no mockeada: ${section}.${clave}`);
       return valores[clave];
@@ -417,7 +419,19 @@ describe('obtenerOtpWhatsappConfig / guardarOtpWhatsappConfig (credenciales What
       appSecret: 'secreto-real',
       templateNombre: 'otra_plantilla',
       templateIdioma: 'es',
+      webhookVerifyToken: 'verify-tok-real',
     });
+  });
+
+  test('guardarOtpWhatsappConfig marca webhookVerifyToken con esSecreto:true (mismo criterio que token/appSecret)', async () => {
+    globalConfigService.getValue.mockRejectedValue(new Error('no existe'));
+
+    await configService.guardarOtpWhatsappConfig({ webhookVerifyToken: 'verify-tok-nuevo' }, USER);
+
+    expect(globalConfigService.setValue).toHaveBeenCalledWith(
+      'lealtad', 'OTP_WHATSAPP_WEBHOOK_VERIFY_TOKEN', 'verify-tok-nuevo',
+      expect.objectContaining({ tipo: 'texto', esSecreto: true }),
+    );
   });
 
   test('guardarOtpWhatsappConfig solo escribe las llaves presentes (patch parcial, ej. solo phoneNumberId)', async () => {

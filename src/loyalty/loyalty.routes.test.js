@@ -112,7 +112,7 @@ beforeEach(() => {
   // GET/PUT /config/otp-whatsapp desestructuran campos del resultado para enmascarar los secretos.
   const otpWhatsappDefault = {
     phoneNumberId: null, wabaId: null, token: null, appSecret: null,
-    templateNombre: 'verificacion_codigo', templateIdioma: 'es_MX',
+    templateNombre: 'verificacion_codigo', templateIdioma: 'es_MX', webhookVerifyToken: null,
   };
   configService.obtenerOtpWhatsappConfig.mockResolvedValue(otpWhatsappDefault);
   configService.guardarOtpWhatsappConfig.mockResolvedValue(otpWhatsappDefault);
@@ -460,16 +460,18 @@ describe('wiring hacia los servicios (happy path)', () => {
     expect(configService.guardarOtpEnvioProveedor).toHaveBeenCalledWith('otro-proveedor', expect.objectContaining({ dbId: '1' }));
   });
 
-  test('GET /config/otp-whatsapp llama a obtenerOtpWhatsappConfig y enmascara token/appSecret', async () => {
+  test('GET /config/otp-whatsapp llama a obtenerOtpWhatsappConfig y enmascara token/appSecret/webhookVerifyToken', async () => {
     configService.obtenerOtpWhatsappConfig.mockResolvedValue({
       phoneNumberId: '1234567890', wabaId: '999', token: 'token-real-super-secreto',
       appSecret: 'app-secret-real', templateNombre: 'verificacion_codigo', templateIdioma: 'es_MX',
+      webhookVerifyToken: 'verify-tok-real',
     });
     const res = await request(app).get('/config/otp-whatsapp').set(perms(PERMISSIONS.LOYALTY_READ));
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
       phoneNumberId: '1234567890', wabaId: '999', token: '••••••••',
       appSecret: '••••••••', templateNombre: 'verificacion_codigo', templateIdioma: 'es_MX',
+      webhookVerifyToken: '••••••••',
     });
     expect(configService.obtenerOtpWhatsappConfig).toHaveBeenCalled();
   });
@@ -500,6 +502,7 @@ describe('wiring hacia los servicios (happy path)', () => {
     configService.guardarOtpWhatsappConfig.mockResolvedValue({
       phoneNumberId: '1234567890', wabaId: null, token: 'token-nuevo',
       appSecret: null, templateNombre: 'verificacion_codigo', templateIdioma: 'es_MX',
+      webhookVerifyToken: null,
     });
     const res = await request(app).put('/config/otp-whatsapp')
       .set(perms(PERMISSIONS.LOYALTY_CONFIG))
@@ -508,11 +511,13 @@ describe('wiring hacia los servicios (happy path)', () => {
     expect(res.body).toEqual({
       phoneNumberId: '1234567890', wabaId: null, token: '••••••••',
       appSecret: null, templateNombre: 'verificacion_codigo', templateIdioma: 'es_MX',
+      webhookVerifyToken: null,
     });
     expect(configService.guardarOtpWhatsappConfig).toHaveBeenCalledWith(
       {
         phoneNumberId: '1234567890', wabaId: undefined, token: 'token-nuevo',
         appSecret: undefined, templateNombre: undefined, templateIdioma: undefined,
+        webhookVerifyToken: undefined,
       },
       expect.objectContaining({ dbId: '1' }),
     );

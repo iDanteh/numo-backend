@@ -64,6 +64,7 @@ const espaciosRoutes          = require('./shared/routes/espacios.routes');
 
 // Domain routers — Loyalty module (Sistema de Lealtad, PR4/8 sistema-lealtad)
 const loyaltyPublicRoutes     = require('./loyalty/loyalty-public.routes');
+const loyaltyWhatsappWebhookRoutes = require('./loyalty/domains/public/loyalty-whatsapp-webhook.routes');
 const loyaltyRoutes           = require('./loyalty/loyalty.routes');
 const loyaltyImportRoutes     = require('./loyalty/domains/import/loyalty-import.routes');
 const loyaltyKoreVentaRoutes  = require('./loyalty/domains/ledger/loyalty-kore-venta.routes');
@@ -145,7 +146,11 @@ const limiter = rateLimit({
 app.use('/api/', limiter);
 
 // ── Body parsing & compression ────────────────────────────────────────────────
-app.use(express.json({ limit: '10mb' }));
+// `verify` (2026-11-30, webhook de estado de entrega de Meta): guarda el body CRUDO en
+// `req.rawBody` para poder recalcular el HMAC-SHA256 de `X-Hub-Signature-256` — ver
+// loyalty-whatsapp-webhook.routes.js/.service.js. No afecta a ninguna otra ruta (`req.body` ya
+// parseado sigue funcionando exactamente igual para todas), solo agrega esta referencia extra.
+app.use(express.json({ limit: '10mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(compression());
 
@@ -223,6 +228,10 @@ app.use('/api/schedule',          scheduleRoutes);
 // limiter global `/api/` ya montado arriba; el router público además apila su
 // propio `express-rate-limit` dedicado (ver loyalty-public.routes.js).
 app.use('/api/loyalty/public',    loyaltyPublicRoutes);
+// Webhook de estado de entrega de WhatsApp (Meta, 2026-11-30) — router separado en el MISMO
+// prefijo (mismo patrón que los webhooks de Kore en '/api/loyalty/kore'), a propósito fuera del
+// rate limiter dedicado de loyaltyPublicRoutes (pensado para tráfico anónimo, no para Meta).
+app.use('/api/loyalty/public',    loyaltyWhatsappWebhookRoutes);
 // Más específica que '/api/loyalty' — se monta antes para no depender del
 // fallthrough del router genérico (que no conoce esta subruta de todos modos).
 app.use('/api/loyalty/import',    loyaltyImportRoutes);

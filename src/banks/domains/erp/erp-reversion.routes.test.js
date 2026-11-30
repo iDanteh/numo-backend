@@ -59,6 +59,11 @@ jest.mock('./erp.routes', () => ({
   _backfillFormasPagoYFolioFiscal: jest.fn(),
   _movimientosKoreDesde:          jest.fn(),
   _retencionVigente:              jest.fn(),
+  // conciliacion-manual-cxc-tags-identidad (PR2, Phase 4.3, gap de PR1): procesarReversionKore
+  // ahora refresca el snapshot de tags de identidad config-driven ANTES de computar (ver
+  // design.md "Config access in sync hot loops") — mockeado como no-op, igual criterio que
+  // los demás límites de I/O de erp.routes.js en este archivo.
+  refrescarTagsIdentidad:         jest.fn().mockResolvedValue(undefined),
 }));
 
 const express      = require('express');
@@ -264,6 +269,20 @@ describe('procesarReversionKore — procesa la reversión', () => {
     expect(mov2.save).toHaveBeenCalledTimes(1);
     expect(mov1.erpIds).toEqual([]);
     expect(mov2.erpIds).toEqual([]);
+  });
+
+  // conciliacion-manual-cxc-tags-identidad (PR2, Phase 4.3, gap de PR1): refrescarTagsIdentidad()
+  // debe correr al INICIO de procesarReversionKore (design.md, "Config access in sync hot
+  // loops": "Async refrescarTagsIdentidad() runs at entry points (sync job, recompute job,
+  // reversion, preview)"), incluso cuando no hay ningún movimiento vinculado (yaEstabaDesvinculada) —
+  // es el mismo snapshot de módulo que usan _tieneTagIdentidadPropia/_perteneceAEsteMovimiento
+  // dentro de _aportesPorErpIdCronologico, así que debe estar fresco ANTES de cualquier cómputo.
+  test('llama a refrescarTagsIdentidad() antes de computar, incluso sin movimientos vinculados', async () => {
+    BankMovement.find.mockResolvedValue([]);
+
+    await procesarReversionKore({ erpId: 'CXC-sin-vinculo', serieExterna: 'A0', folioExterno: '400' });
+
+    expect(erpRoutes.refrescarTagsIdentidad).toHaveBeenCalledTimes(1);
   });
 
   test('yaEstabaDesvinculada:true cuando no se encuentra ningún movimiento, sin persistir ErpReversion', async () => {

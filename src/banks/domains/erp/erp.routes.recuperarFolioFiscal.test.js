@@ -46,12 +46,17 @@ jest.mock('./caja-transferencia-descartar-manual.service', () => ({ descartarMan
 jest.mock('./caja-transferencia-sync.service', () => ({ sincronizarTransferenciasCajasManual: jest.fn(), init: jest.fn() }));
 jest.mock('./netpay-transacciones.service', () => ({ consultarTransaccionesNetpay: jest.fn() }));
 jest.mock('../banks/BankMovement.model');
+// global-config.service (conciliacion-manual-cxc-tags-identidad, PR2, gap de PR1):
+// _syncErpKoreJob/_recomputeErpKoreJob ahora llaman refrescarTagsIdentidad() al arrancar —
+// mismo criterio de mock que erp.routes.test.js (nunca tocar Postgres/pgcrypto real en tests).
+jest.mock('../../../shared/services/global-config.service', () => ({ getValue: jest.fn() }));
 
 const express   = require('express');
 const request   = require('supertest');
 const router    = require('./erp.routes');
 const BankMovement = require('../banks/BankMovement.model');
 const { sincronizarCuentasPendientes } = require('./erp-sync.service');
+const globalConfigService = require('../../../shared/services/global-config.service');
 
 const app = express();
 app.use(express.json());
@@ -59,6 +64,7 @@ app.use('/api/erp', router);
 
 beforeEach(() => {
   jest.clearAllMocks();
+  globalConfigService.getValue.mockResolvedValue(null);
 });
 
 describe('POST /sync-erp-kore y /sync-erp-kore/recompute — DESHABILITADAS (2026-09-21)', () => {
@@ -183,5 +189,43 @@ describe('_recuperarFolioFiscalJob — alcance angosto (solo folioFiscal, cualqu
     await router._recuperarFolioFiscalJob(null, 'job-6', null, null);
     expect(sincronizarCuentasPendientes).not.toHaveBeenCalled();
     expect(BankMovement.updateOne).not.toHaveBeenCalled();
+  });
+});
+
+// conciliacion-manual-cxc-tags-identidad (PR2, gap de PR1): _syncErpKoreJob/
+// _recomputeErpKoreJob (los 2 jobs que SÍ corren el matching por tag de identidad vía
+// _montoSaldoLinkPorMovimiento/_aporteParaFinalizacionSync — a diferencia de
+// _recuperarFolioFiscalJob arriba, que nunca toca tags) deben refrescar el snapshot
+// _tagsIdentidad ANTES de procesar — design.md, "Config access in sync hot loops":
+// "Async refrescarTagsIdentidad() runs at entry points (sync job, recompute job,
+// reversion, preview)". Se prueba con 0 candidatos (mismo criterio que los tests de
+// _recuperarFolioFiscalJob arriba) — el refresh debe correr SIEMPRE al entrar al job, nunca
+// condicionado a que haya movimientos que procesar.
+describe('_syncErpKoreJob / _recomputeErpKoreJob — refrescarTagsIdentidad() al arrancar', () => {
+  function mockCandidatos(docs) {
+    const lean = jest.fn().mockResolvedValue(docs);
+    const select = jest.fn().mockReturnValue({ lean });
+    BankMovement.find.mockReturnValue({ select });
+    return { select, lean };
+  }
+
+  test('_syncErpKoreJob: refresca ANTES de procesar, incluso sin movimientos', async () => {
+    mockCandidatos([]);
+
+    await router._syncErpKoreJob(null, 'job-sync-tags', null, null);
+
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_TRANSFERENCIA');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_CHEQUE');
+  });
+
+  test('_recomputeErpKoreJob: refresca ANTES de procesar, incluso sin movimientos', async () => {
+    mockCandidatos([]);
+
+    await router._recomputeErpKoreJob(null, 'job-recompute-tags', null, null, false);
+
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_TRANSFERENCIA');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_CHEQUE');
   });
 });

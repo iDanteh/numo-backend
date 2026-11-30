@@ -78,6 +78,12 @@ jest.mock('../../../visor/models/CFDI', () => ({
 // (caja-transferencia-match.service.test.js / caja-transferencia-confirm.service.test.js);
 // acá solo se cubre el cableado HTTP (params, permisos, códigos de respuesta).
 jest.mock('./CajaTransferencia.model');
+// BankMovement (dominio banks) — límite de I/O real de GET /cxc-abonos (conciliacion-manual-
+// cxc-tags-identidad, PR2, Phase 3): necesita leer numeroAutorizacion/folio/deposito/retiro/
+// erpLinks del movimiento para el matching por tag y el premarcado de abonosSeleccionadosKore.
+// Auto-mock (mismo criterio que CajaTransferencia.model/NetpayMatch.model abajo) — ningún
+// otro test de este archivo toca BankMovement, así que no hay riesgo de romper nada existente.
+jest.mock('../banks/BankMovement.model');
 jest.mock('./caja-transferencia-match.service', () => ({ buscarCandidatosBatch: jest.fn() }));
 jest.mock('./caja-transferencia-confirm.service', () => ({ confirmarMatch: jest.fn() }));
 jest.mock('./caja-transferencia-descartar-manual.service', () => ({ descartarManual: jest.fn() }));
@@ -129,6 +135,13 @@ jest.mock('./NetpayMatch.model');
 jest.mock('./netpay-evaluacion.service', () => ({ evaluarRango: jest.fn() }));
 jest.mock('./netpay-resolver.service', () => ({ resolver: jest.fn(), rechazar: jest.fn(), candidatos: jest.fn() }));
 
+// global-config.service — límite de I/O real de refrescarTagsIdentidad() (conciliacion-
+// manual-cxc-tags-identidad, PR1): ningún test de este archivo necesita tocar
+// Postgres/pgcrypto, solo controlar qué devuelve getValue('bancos', 'TAGS_IDENTIDAD_*').
+jest.mock('../../../shared/services/global-config.service', () => ({
+  getValue: jest.fn(),
+}));
+
 const express      = require('express');
 const request      = require('supertest');
 const router       = require('./erp.routes');
@@ -137,6 +150,7 @@ const koreCaja     = require('./kore-caja.service');
 const { sincronizarCuentasPendientes } = require('./erp-sync.service');
 const CFDI         = require('../../../visor/models/CFDI');
 const CajaTransferencia = require('./CajaTransferencia.model');
+const BankMovement = require('../banks/BankMovement.model');
 const { buscarCandidatosBatch } = require('./caja-transferencia-match.service');
 const { confirmarMatch }   = require('./caja-transferencia-confirm.service');
 const { descartarManual }  = require('./caja-transferencia-descartar-manual.service');
@@ -160,6 +174,7 @@ const {
   resolver: resolverNetpayMatch, rechazar: rechazarNetpayMatch, candidatos: candidatosNetpayMatch,
 } = require('./netpay-resolver.service');
 const { PERMISSIONS } = require('../../../shared/config/rbac');
+const globalConfigService = require('../../../shared/services/global-config.service');
 
 describe('_aporteConRatchet', () => {
   test('caso real 032686: calculado null (sin tag Aut/Numo) + saldoErpAportado/saldoPagadoTotal ya en null + un único link -> usa el monto del depósito bancario como piso', () => {
@@ -1094,6 +1109,195 @@ describe('_FILTRO_LINK_ATRAPADO', () => {
   });
 });
 
+// claveTagsIdentidad — conciliacion-manual-cxc-tags-identidad (PR1, spec
+// kore-identity-tags-config, Requirement: Literal Mechanical Key Normalization): transformación
+// mecánica y literal del nombre de una forma de pago de Kore a la clave de Configuraciones
+// Globales que la representa. Nunca se omite ni abrevia una palabra.
+describe('claveTagsIdentidad', () => {
+  test('nombre con acento y multi-palabra: ningún caracter se pierde (scenario del spec)', () => {
+    expect(router._claveTagsIdentidad('DEPÓSITO EN EFECTIVO')).toBe('TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO');
+  });
+
+  test('nombre simple sin acentos ni espacios', () => {
+    expect(router._claveTagsIdentidad('Transferencia')).toBe('TAGS_IDENTIDAD_TRANSFERENCIA');
+  });
+
+  test('Ñ se normaliza a N (transliteración mecánica, no se omite la palabra)', () => {
+    expect(router._claveTagsIdentidad('Depósito Señas')).toBe('TAGS_IDENTIDAD_DEPOSITO_SENAS');
+  });
+
+  test('puntuación arbitraria se reemplaza por guion bajo, uno por caracter', () => {
+    expect(router._claveTagsIdentidad('Cheque (nominativo)')).toBe('TAGS_IDENTIDAD_CHEQUE__NOMINATIVO_');
+  });
+});
+
+// refrescarTagsIdentidad — carga el snapshot del módulo (_tagsIdentidad) desde Configuraciones
+// Globales. Nunca tira: cualquier falla de lectura o JSON inválido deja esa clave en null
+// (fallback hardcodeado), nunca interrumpe la carga de las demás formas de pago.
+describe('refrescarTagsIdentidad', () => {
+  afterEach(() => {
+    router._setTagsIdentidadParaTest(null);
+    jest.clearAllMocks();
+  });
+
+  test('carga y parsea un JSON array válido de "Tag:rol" para las 3 formas de pago soportadas', async () => {
+    globalConfigService.getValue.mockResolvedValue(
+      JSON.stringify(['Numo:autorizacion', 'Numo:folio', 'Aut:folio_contiene', 'Aut:autorizacion', 'Num Recibo:folio']),
+    );
+
+    await router._refrescarTagsIdentidad();
+
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_TRANSFERENCIA');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_CHEQUE');
+    expect(router._entradasTagsIdentidadParaTest('Transferencia')).toEqual([
+      { tag: 'Numo', rol: 'autorizacion' },
+      { tag: 'Numo', rol: 'folio' },
+      { tag: 'Aut', rol: 'folio_contiene' },
+      { tag: 'Aut', rol: 'autorizacion' },
+      { tag: 'Num Recibo', rol: 'folio' },
+    ]);
+  });
+
+  test('fila ausente en Configuraciones Globales (getValue rechaza) -> null para esa clave, no tira', async () => {
+    globalConfigService.getValue.mockRejectedValue(new Error('No existe la configuración'));
+
+    await expect(router._refrescarTagsIdentidad()).resolves.toBeUndefined();
+    expect(router._entradasTagsIdentidadParaTest('Transferencia')).toBeNull();
+  });
+
+  test('JSON inválido -> null para esa clave, no tira (fallback hardcodeado)', async () => {
+    globalConfigService.getValue.mockResolvedValue('{esto no es un array de json}');
+
+    await router._refrescarTagsIdentidad();
+
+    expect(router._entradasTagsIdentidadParaTest('Transferencia')).toBeNull();
+  });
+
+  test('entrada con rol desconocido -> null para esa clave completa (no matchea parcial)', async () => {
+    globalConfigService.getValue.mockResolvedValue(JSON.stringify(['Numo:rol_inventado']));
+
+    await router._refrescarTagsIdentidad();
+
+    expect(router._entradasTagsIdentidadParaTest('Transferencia')).toBeNull();
+  });
+});
+
+// _movimientosKoreDesde — koreId (conciliacion-manual-cxc-tags-identidad, PR1, Phase 2.4):
+// aditivo — no cambia ningún otro campo del snapshot ya existente.
+describe('_movimientosKoreDesde — koreId', () => {
+  test('usa String(m.id) cuando Kore trae id', () => {
+    const raw0 = { movimientos: [{ id: 'cargo-original' }, { id: 123456, serie: 'A', folio: '001', total: 100 }] };
+    const resultado = router._movimientosKoreDesde(raw0);
+    expect(resultado).toHaveLength(1); // el primero (cargo original) se descarta, como ya hacía antes
+    expect(resultado[0].koreId).toBe('123456');
+  });
+
+  test('fallback a `${serie}-${folio}` cuando Kore no trae id', () => {
+    const raw0 = { movimientos: [{ id: 'cargo-original' }, { serie: 'ABO', folio: '000777', total: 50 }] };
+    const resultado = router._movimientosKoreDesde(raw0);
+    expect(resultado[0].koreId).toBe('ABO-000777');
+  });
+});
+
+// Tag matching config-driven — conciliacion-manual-cxc-tags-identidad (PR1, Phase 2.2/2.3):
+// parity test — con el snapshot en null (nunca refrescado) o con la config seteada EXACTAMENTE
+// al default union que seed-global-config-banks.js siembra, el resultado de
+// _tieneTagIdentidadPropia/_perteneceAEsteMovimiento/_esLineaMultiDeposito debe ser IDÉNTICO —
+// la config-driven path con el union default debe reproducir el comportamiento hardcodeado
+// bit a bit (spec kore-identity-tags-config, Requirement: Fallback On Missing Or Invalid Config
+// + Non-Destructive Seeding "mismos 3 tags/roles por forma de pago que ya existen hoy").
+describe('Tag matching — paridad snapshot null vs union default sembrado', () => {
+  const UNION_DEFAULT = ['Numo:autorizacion', 'Numo:folio', 'Aut:folio_contiene', 'Aut:autorizacion', 'Num Recibo:folio'];
+
+  afterEach(() => {
+    router._setTagsIdentidadParaTest(null);
+  });
+
+  function conUnionDefaultSeteado(fn) {
+    router._setTagsIdentidadParaTest(null);
+    const resultadoNull = fn();
+    router._setTagsIdentidadParaTest({
+      TAGS_IDENTIDAD_TRANSFERENCIA:        UNION_DEFAULT.map(e => { const [tag, rol] = e.split(':'); return { tag, rol }; }),
+      TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO: UNION_DEFAULT.map(e => { const [tag, rol] = e.split(':'); return { tag, rol }; }),
+      TAGS_IDENTIDAD_CHEQUE:               UNION_DEFAULT.map(e => { const [tag, rol] = e.split(':'); return { tag, rol }; }),
+    });
+    const resultadoUnion = fn();
+    return { resultadoNull, resultadoUnion };
+  }
+
+  test('_tieneTagIdentidadPropia — Transferencia con tag Numo', () => {
+    const fp = { nombreFormaPago: 'Transferencia', adicionales: [{ nombre: 'Numo', valor: '044785' }] };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._tieneTagIdentidadPropia(fp));
+    expect(resultadoNull).toBe(true);
+    expect(resultadoUnion).toBe(true);
+  });
+
+  test('_tieneTagIdentidadPropia — forma de pago sin ningún tag conocido', () => {
+    const fp = { nombreFormaPago: 'Transferencia', adicionales: [{ nombre: 'OtroCampo', valor: 'x' }] };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._tieneTagIdentidadPropia(fp));
+    expect(resultadoNull).toBe(false);
+    expect(resultadoUnion).toBe(false);
+  });
+
+  test('_perteneceAEsteMovimiento — Transferencia, Numo=autorización bancaria', () => {
+    const fp = { nombreFormaPago: 'Transferencia', adicionales: [{ nombre: 'Numo', valor: '044785' }] };
+    const mov = { numeroAutorizacion: '044785', folio: '000111' };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._perteneceAEsteMovimiento(fp, mov));
+    expect(resultadoNull).toBe(true);
+    expect(resultadoUnion).toBe(true);
+  });
+
+  test('_perteneceAEsteMovimiento — Depósito en efectivo, Num Recibo=folio (convención propia)', () => {
+    const fp = { nombreFormaPago: 'Depósito en efectivo', adicionales: [{ nombre: 'Num Recibo', valor: '000222' }] };
+    const mov = { numeroAutorizacion: null, folio: '000222' };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._perteneceAEsteMovimiento(fp, mov));
+    expect(resultadoNull).toBe(true);
+    expect(resultadoUnion).toBe(true);
+  });
+
+  test('_perteneceAEsteMovimiento — Cheque, Aut=autorización bancaria (convención invertida)', () => {
+    const fp = { nombreFormaPago: 'Cheque', adicionales: [{ nombre: 'Aut', valor: '099887' }] };
+    const mov = { numeroAutorizacion: '099887', folio: '000333' };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._perteneceAEsteMovimiento(fp, mov));
+    expect(resultadoNull).toBe(true);
+    expect(resultadoUnion).toBe(true);
+  });
+
+  test('_perteneceAEsteMovimiento — ningún tag coincide -> false en ambos caminos', () => {
+    const fp = { nombreFormaPago: 'Transferencia', adicionales: [{ nombre: 'Numo', valor: '000000' }] };
+    const mov = { numeroAutorizacion: '999999', folio: '888888' };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._perteneceAEsteMovimiento(fp, mov));
+    expect(resultadoNull).toBe(false);
+    expect(resultadoUnion).toBe(false);
+  });
+
+  test('_esLineaMultiDeposito — Numo con lista de 2+ autorizaciones (línea combinada)', () => {
+    const fp = { nombreFormaPago: 'Transferencia', adicionales: [{ nombre: 'Numo', valor: '044785,044571' }] };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._esLineaMultiDeposito(fp));
+    expect(resultadoNull).toBe(true);
+    expect(resultadoUnion).toBe(true);
+  });
+
+  test('_esLineaMultiDeposito — Num Recibo nunca cuenta como multi-depósito (solo rol folio)', () => {
+    const fp = { nombreFormaPago: 'Depósito en efectivo', adicionales: [{ nombre: 'Num Recibo', valor: '000222,000333' }] };
+    const { resultadoNull, resultadoUnion } = conUnionDefaultSeteado(() => router._esLineaMultiDeposito(fp));
+    expect(resultadoNull).toBe(false);
+    expect(resultadoUnion).toBe(false);
+  });
+
+  test('forma de pago SIN config (no es de las 3 soportadas) -> siempre cae al fallback hardcodeado', () => {
+    const fp = { nombreFormaPago: 'Tarjeta de crédito', adicionales: [{ nombre: 'Numo', valor: '044785' }] };
+    router._setTagsIdentidadParaTest({
+      TAGS_IDENTIDAD_TRANSFERENCIA: [{ tag: 'Numo', rol: 'autorizacion' }],
+    });
+    // 'Tarjeta de crédito' no tiene entrada propia en el snapshot (solo Transferencia la
+    // tiene) -> _entradasTagsIdentidadPara devuelve null para esta fp -> fallback hardcodeado,
+    // que SÍ reconoce el tag 'Numo' sin importar la forma de pago.
+    expect(router._tieneTagIdentidadPropia(fp)).toBe(true);
+  });
+});
+
 // GET /cuentas-pendientes — cobertura mínima de permisos (banks:erp:read,
 // banks:erp:anticipos, banks:ficha) confirmada como faltante en la revisión 4R 2026-08-07.
 describe('GET /cuentas-pendientes', () => {
@@ -1994,6 +2198,271 @@ describe('GET /cuenta-por-serie-folio', () => {
 
     expect(res.status).toBe(404);
     expect(res.body.error).toBe('No se encontró esta CxC en Kore — puede que ya no esté disponible para vincular.');
+  });
+});
+
+// _previewEstadoYSugerencia — función pura (conciliacion-manual-cxc-tags-identidad, PR2,
+// Phase 3): decide el `estado` del preview GET /cxc-abonos reusando EXACTAMENTE
+// _montoSaldoLinkPorMovimiento/_perteneceAEsteMovimiento/_esLineaMultiDeposito (PR1), sin
+// ningún criterio nuevo de matching — solo interpreta su resultado (design.md, "Data Flow"):
+// confiable (match propio, > 0, sin línea multi-depósito), ambigua (match propio pero
+// multi-depósito, o neto 0), sin_coincidencia (null).
+describe('_previewEstadoYSugerencia', () => {
+  test('confiable: match propio único, positivo, sin línea multi-depósito -> sugerencia con los 3 montos', () => {
+    const raw0 = {
+      movimientos: [
+        { serie: 'A0', total: 1000 },
+        { serie: 'ABO', total: -1000, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA', adicionales: [
+          { nombre: 'Aut', valor: '039033' },
+        ] }] },
+      ],
+    };
+    const mov = { numeroAutorizacion: '039033', folio: 'X' };
+
+    const resultado = router._previewEstadoYSugerencia(raw0, mov);
+
+    expect(resultado).toEqual({
+      estado: 'confiable',
+      sugerencia: { saldoErpAportado: 1000, saldoPagadoTotal: 1000, saldoPagado: 1000 },
+    });
+  });
+
+  test('confiable: forma de pago NO bancaria (ej. tarjeta) -> saldoPagado (bancario-only) queda null, saldoErpAportado/saldoPagadoTotal sí cuentan el monto', () => {
+    const raw0 = {
+      movimientos: [
+        { serie: 'A0', total: 500 },
+        { serie: 'ABO', total: -500, formasPago: [{ nombreFormaPago: 'TARJETA', adicionales: [
+          { nombre: 'Aut', valor: '040727' },
+        ] }] },
+      ],
+    };
+    const mov = { numeroAutorizacion: '040727', folio: 'Y' };
+
+    const resultado = router._previewEstadoYSugerencia(raw0, mov);
+
+    expect(resultado.estado).toBe('confiable');
+    expect(resultado.sugerencia).toEqual({ saldoErpAportado: 500, saldoPagadoTotal: 500, saldoPagado: null });
+  });
+
+  test('sin_coincidencia: ningún movimiento trae un tag propio de este movimiento', () => {
+    const raw0 = {
+      movimientos: [
+        { serie: 'A0', total: 1000 },
+        { serie: 'ABO', total: -1000, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA', adicionales: [
+          { nombre: 'Aut', valor: 'OTRO-DISTINTO' },
+        ] }] },
+      ],
+    };
+    const mov = { numeroAutorizacion: '039033', folio: 'X' };
+
+    expect(router._previewEstadoYSugerencia(raw0, mov)).toEqual({ estado: 'sin_coincidencia', sugerencia: null });
+  });
+
+  test('ambigua: match propio pero neteado a 0 (reversa sin tag cancela exacto el abono propio)', () => {
+    const raw0 = {
+      movimientos: [
+        { serie: 'A0', total: 1000 },
+        { serie: 'ABO', total: -1000, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA', adicionales: [
+          { nombre: 'Aut', valor: '039033' },
+        ] }] },
+        { serie: 'REV ABO', total: 1000, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA' }] },
+      ],
+    };
+    const mov = { numeroAutorizacion: '039033', folio: 'X' };
+
+    expect(router._previewEstadoYSugerencia(raw0, mov)).toEqual({ estado: 'ambigua', sugerencia: null });
+  });
+
+  // Caso real (bug 2026-09-17, Ferrocarril F0-260900334/SD SOLUTIONS): Kore reporta 2+
+  // depósitos bancarios reales en UNA sola línea combinada (un "Aut" con ambos folios
+  // separados por coma) — _esLineaMultiDeposito detecta esto, el preview lo marca ambiguo en
+  // vez de ofrecer una sugerencia que no sabe partir el total entre los 2 depósitos.
+  test('ambigua: línea multi-depósito (Aut con 2+ autorizaciones combinadas)', () => {
+    const raw0 = {
+      movimientos: [
+        { serie: 'A0', total: 1563.26 },
+        { serie: 'ABO', total: -1563.26, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA', adicionales: [
+          { nombre: 'Aut', valor: '044785,044571' },
+        ] }] },
+      ],
+    };
+    const mov = { numeroAutorizacion: null, folio: '044785' };
+
+    expect(router._previewEstadoYSugerencia(raw0, mov)).toEqual({ estado: 'ambigua', sugerencia: null });
+  });
+});
+
+// _previewCxcAbonos — núcleo async del preview GET /cxc-abonos (conciliacion-manual-cxc-
+// tags-identidad, PR2, Phase 3): reconsulta Kore EN VIVO (mismo _sincronizarConRetry +
+// spillover que /cuenta-por-serie-folio) bajo un withTimeout(20s), y arma
+// {estado, sugerencia, movimientos}. Se testea DIRECTO (sin supertest) para el caso de
+// timeout — mismo criterio que erp-reversion.routes.test.js (fake timers, llamando a la
+// función async directamente, sin pasar por un servidor HTTP real).
+describe('_previewCxcAbonos', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  test('kore_no_disponible: Kore nunca responde dentro de los 20s del timeout', async () => {
+    jest.useFakeTimers();
+    sincronizarCuentasPendientes.mockImplementation(() => new Promise(() => {})); // nunca resuelve
+    const mov = { numeroAutorizacion: '039033', folio: 'X', deposito: 1000, retiro: null };
+
+    const promise = router._previewCxcAbonos('A0', '260800216', mov);
+    await jest.advanceTimersByTimeAsync(20_000);
+    const resultado = await promise;
+
+    expect(resultado).toEqual({ estado: 'kore_no_disponible', sugerencia: null, movimientos: [] });
+  });
+
+  test('kore_no_disponible: _sincronizarConRetry termina lanzando (error no recuperable de Kore)', async () => {
+    sincronizarCuentasPendientes.mockRejectedValue(new Error('ERP no configurado'));
+    const mov = { numeroAutorizacion: '039033', folio: 'X', deposito: 1000, retiro: null };
+
+    const resultado = await router._previewCxcAbonos('A0', '260800216', mov);
+
+    expect(resultado).toEqual({ estado: 'kore_no_disponible', sugerencia: null, movimientos: [] });
+  });
+
+  test('cxc_no_encontrada: Kore responde pero sin ninguna cuenta para esta serie/folio', async () => {
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+    const mov = { numeroAutorizacion: '039033', folio: 'X', deposito: 1000, retiro: null };
+
+    const resultado = await router._previewCxcAbonos('A0', '260800216', mov);
+
+    expect(resultado).toEqual({ estado: 'cxc_no_encontrada', sugerencia: null, movimientos: [] });
+  });
+
+  test('confiable: devuelve movimientos[] con key/esPropio y la sugerencia calculada', async () => {
+    sincronizarCuentasPendientes.mockResolvedValue({
+      raw: [{
+        id: 'erp-1', serie: 'A0', folio: '1', serieExterna: 'A0', folioExterno: '260800216',
+        total: 1000, saldoActual: 0,
+        movimientos: [
+          { id: 'm0', serie: 'A0', folio: '1', total: 1000 },
+          { id: 'm1', serie: 'ABO', folio: '2', total: -1000, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA', adicionales: [
+            { nombre: 'Aut', valor: '039033' },
+          ] }] },
+        ],
+      }],
+    });
+    const mov = { numeroAutorizacion: '039033', folio: 'X', deposito: 1000, retiro: null };
+
+    const resultado = await router._previewCxcAbonos('A0', '260800216', mov);
+
+    expect(resultado.estado).toBe('confiable');
+    expect(resultado.sugerencia).toEqual({ saldoErpAportado: 1000, saldoPagadoTotal: 1000, saldoPagado: 1000 });
+    expect(resultado.movimientos).toEqual([
+      expect.objectContaining({ key: 'm1', esPropio: true, total: -1000 }),
+    ]);
+  });
+
+  test('ventana normal vacía: reintenta con la ventana de spillover de fin de mes, igual que /cuenta-por-serie-folio', async () => {
+    sincronizarCuentasPendientes
+      .mockResolvedValueOnce({ raw: [] })
+      .mockResolvedValueOnce({ raw: [{ id: 'erp-spillover', serie: 'A0', folio: '1', serieExterna: 'A0', folioExterno: '260800216', total: 800, saldoActual: 800, movimientos: [] }] });
+    const mov = { numeroAutorizacion: '039033', folio: 'X', deposito: 800, retiro: null };
+
+    const resultado = await router._previewCxcAbonos('A0', '260800216', mov);
+
+    expect(resultado.estado).toBe('sin_coincidencia');
+    expect(sincronizarCuentasPendientes).toHaveBeenCalledTimes(2);
+  }, 10000);
+});
+
+describe('GET /cxc-abonos', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('responde 403 sin banks:erp:read', async () => {
+    const res = await request(app)
+      .get('/cxc-abonos')
+      .query({ serie: 'A0', folioExterno: '260800216', movementId: 'mov-1' })
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(BankMovement.findById).not.toHaveBeenCalled();
+  });
+
+  test('responde 400 sin serie, folioExterno o movementId', async () => {
+    const res = await request(app)
+      .get('/cxc-abonos')
+      .query({ serie: 'A0' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(400);
+    expect(sincronizarCuentasPendientes).not.toHaveBeenCalled();
+  });
+
+  test('responde 404 si el movementId no corresponde a ningún BankMovement', async () => {
+    BankMovement.findById.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+
+    const res = await request(app)
+      .get('/cxc-abonos')
+      .query({ serie: 'A0', folioExterno: '260800216', movementId: 'mov-inexistente' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(404);
+  });
+
+  test('200 confiable: refresca tags ANTES de consultar Kore, y premarca abonosSeleccionadosKore de un link ya guardado para esta misma serie/folio', async () => {
+    globalConfigService.getValue.mockResolvedValue(null); // sin config -> fallback hardcodeado, mismo criterio que el resto del archivo
+    BankMovement.findById.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({
+        _id: 'mov-1', numeroAutorizacion: '039033', folio: 'X', deposito: 1000, retiro: null,
+        erpLinks: [{ erpId: 'erp-1', serie: 'A0', folioExterno: '260800216', abonosSeleccionadosKore: ['m1'] }],
+      }),
+    });
+    sincronizarCuentasPendientes.mockResolvedValue({
+      raw: [{
+        id: 'erp-1', serie: 'A0', folio: '1', serieExterna: 'A0', folioExterno: '260800216',
+        total: 1000, saldoActual: 0,
+        movimientos: [
+          { id: 'm0', serie: 'A0', folio: '1', total: 1000 },
+          { id: 'm1', serie: 'ABO', folio: '2', total: -1000, formasPago: [{ nombreFormaPago: 'TRANSFERENCIA', adicionales: [
+            { nombre: 'Aut', valor: '039033' },
+          ] }] },
+        ],
+      }],
+    });
+
+    const res = await request(app)
+      .get('/cxc-abonos')
+      .query({ serie: 'A0', folioExterno: '260800216', movementId: 'mov-1' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(200);
+    expect(res.body.estado).toBe('confiable');
+    expect(res.body.sugerencia).toEqual({ saldoErpAportado: 1000, saldoPagadoTotal: 1000, saldoPagado: 1000 });
+    expect(res.body.abonosSeleccionadosKore).toEqual(['m1']);
+    // refrescarTagsIdentidad corre ANTES de llamar a Kore — se verifica indirectamente: la
+    // config se consultó (3 veces, una por cada forma de pago soportada) antes de responder.
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('bancos', 'TAGS_IDENTIDAD_TRANSFERENCIA');
+  });
+
+  test('sin link previo para esta serie/folio: abonosSeleccionadosKore responde vacío', async () => {
+    BankMovement.findById.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ _id: 'mov-1', numeroAutorizacion: 'X', folio: 'Y', erpLinks: [] }),
+    });
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+
+    const res = await request(app)
+      .get('/cxc-abonos')
+      .query({ serie: 'A0', folioExterno: '260800216', movementId: 'mov-1' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(200);
+    expect(res.body.estado).toBe('cxc_no_encontrada');
+    expect(res.body.abonosSeleccionadosKore).toEqual([]);
   });
 });
 

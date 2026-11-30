@@ -1979,29 +1979,49 @@ async function setErpIds(id, erpLinks, user, opts = {}) {
   if (!Array.isArray(erpLinks)) throw new BadRequestError('erpLinks debe ser un arreglo');
 
   const cleanLinks = erpLinks
-    .map(l => ({
-      erpId:            String(l.erpId || '').trim(),
-      saldoActual:      l.saldoActual != null ? Number(l.saldoActual) : null,
-      saldoPagado:      l.saldoPagado != null ? Number(l.saldoPagado) : null,
-      saldoPagadoTotal: l.saldoPagadoTotal != null ? Number(l.saldoPagadoTotal) : null,
-      folioFiscal:  l.folioFiscal ? String(l.folioFiscal).trim().toUpperCase() : null,
-      total:        l.total != null ? Number(l.total) : null,
-      serie:        l.serie ? String(l.serie).trim() : null,
-      folioExterno: l.folioExterno ? String(l.folioExterno).trim() : null,
-      tipoPago:     l.tipoPago ? String(l.tipoPago).trim().toUpperCase() : null,
-      origen:       l.origen ? String(l.origen).trim() : null,
-      // Bitácora de auditoría por forma de pago — ver BankMovement.model.js. Se acepta
-      // tal cual la manda el frontend (ya viene acumulada: lo que traía + lo nuevo de
-      // este cobro), solo se sanea el tipo de cada entrada.
-      desglosePorFormaPago: Array.isArray(l.desglosePorFormaPago)
-        ? l.desglosePorFormaPago.map(d => ({
-            formaPagoId:          d?.formaPagoId ? String(d.formaPagoId).trim() : null,
-            formaPagoDescripcion: d?.formaPagoDescripcion ? String(d.formaPagoDescripcion).trim() : null,
-            monto:                Number(d?.monto) || 0,
-            fecha:                d?.fecha ? new Date(d.fecha) : new Date(),
-          }))
-        : [],
-    }))
+    .map(l => {
+      // conciliacion-manual-cxc-tags-identidad (PR2, Phase 4.1/4.2): saldoErpAportado/
+      // abonosSeleccionadosKore llegan client-supplied desde el modal "Vincular CxC" (preview
+      // GET /erp/cxc-abonos + confirmación del usuario, ver design.md "Trust of amounts") —
+      // SOLO se aceptan cuando aporteFuente es exactamente 'kore-tag' (sugerencia por tag
+      // confirmada/editada) o 'seleccion-manual' (selección a mano sin match confiable).
+      // Ningún otro caller existente (cobro-panel, Solicitudes de Cobro, Netpay,
+      // transferencias de caja) manda aporteFuente — para ellos esto es un no-op exacto
+      // (aporteFuente/saldoErpAportado quedan null, abonosSeleccionadosKore vacío), igual que
+      // antes de este cambio.
+      const aporteFuenteValido = l.aporteFuente === 'kore-tag' || l.aporteFuente === 'seleccion-manual';
+      const saldoErpAportadoNum = Number(l.saldoErpAportado);
+      return {
+        erpId:            String(l.erpId || '').trim(),
+        saldoActual:      l.saldoActual != null ? Number(l.saldoActual) : null,
+        saldoPagado:      l.saldoPagado != null ? Number(l.saldoPagado) : null,
+        saldoPagadoTotal: l.saldoPagadoTotal != null ? Number(l.saldoPagadoTotal) : null,
+        folioFiscal:  l.folioFiscal ? String(l.folioFiscal).trim().toUpperCase() : null,
+        total:        l.total != null ? Number(l.total) : null,
+        serie:        l.serie ? String(l.serie).trim() : null,
+        folioExterno: l.folioExterno ? String(l.folioExterno).trim() : null,
+        tipoPago:     l.tipoPago ? String(l.tipoPago).trim().toUpperCase() : null,
+        origen:       l.origen ? String(l.origen).trim() : null,
+        // Bitácora de auditoría por forma de pago — ver BankMovement.model.js. Se acepta
+        // tal cual la manda el frontend (ya viene acumulada: lo que traía + lo nuevo de
+        // este cobro), solo se sanea el tipo de cada entrada.
+        desglosePorFormaPago: Array.isArray(l.desglosePorFormaPago)
+          ? l.desglosePorFormaPago.map(d => ({
+              formaPagoId:          d?.formaPagoId ? String(d.formaPagoId).trim() : null,
+              formaPagoDescripcion: d?.formaPagoDescripcion ? String(d.formaPagoDescripcion).trim() : null,
+              monto:                Number(d?.monto) || 0,
+              fecha:                d?.fecha ? new Date(d.fecha) : new Date(),
+            }))
+          : [],
+        aporteFuente: aporteFuenteValido ? l.aporteFuente : null,
+        saldoErpAportado: (aporteFuenteValido && Number.isFinite(saldoErpAportadoNum) && saldoErpAportadoNum >= 0)
+          ? saldoErpAportadoNum
+          : null,
+        abonosSeleccionadosKore: (aporteFuenteValido && Array.isArray(l.abonosSeleccionadosKore))
+          ? l.abonosSeleccionadosKore.map(k => String(k))
+          : [],
+      };
+    })
     .filter(l => l.erpId);
 
   // opts.guardSinVinculos (netpay-matching-v2, design.md "Concurrent link guard"): usado

@@ -333,6 +333,14 @@ async function _ajustarLinkTrasReversion(mov, erpId, { serieExterna, folioExtern
 // el aporte — ver _aplicarReversionAMovimiento — dejando siempre un rastro de auditoría
 // (ErpReversion) para la bandeja de consulta.
 async function procesarReversionKore({ erpId, motivo, fecha, serieExterna, folioExterno, referencia, payloadOriginal } = {}) {
+  // conciliacion-manual-cxc-tags-identidad (PR2, Phase 4.3, gap de PR1): refresca el snapshot
+  // de tags de identidad config-driven (erp.routes.js#_tagsIdentidad) ANTES de computar
+  // cualquier atribución — _aportesPorErpIdCronologico más abajo llama, por dentro,
+  // _tieneTagIdentidadPropia/_perteneceAEsteMovimiento, que leen ese snapshot (null = fallback
+  // hardcodeado, sin cambio de comportamiento si nunca se sembró ninguna config). Nunca tira
+  // (ver refrescarTagsIdentidad en erp.routes.js) — no hace falta try/catch acá.
+  await erpRoutes.refrescarTagsIdentidad();
+
   // D4 (cambio `cxc-reversiones-puntos-abono`): ANTES del BankMovement.find — independiente de
   // si hay algo bancario vinculado (el early-return de abajo es un concern de auditoría Mongo,
   // ajeno a si este abono tuvo efecto de lealtad). D6: envuelto en su propio try/catch que NUNCA

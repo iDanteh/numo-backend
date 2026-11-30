@@ -58,12 +58,32 @@ require('dotenv').config();
 const svc = require('../../shared/services/global-config.service');
 const { ConfigSection } = require('../../shared/models/postgres');
 
+// `ConfigSection.modulosAfectados` es `ARRAY(STRING(255))` — cada elemento tope 255
+// caracteres. 3ra vez que una descripción de `modulos` se pasa de ese límite y revienta
+// este seed con el error crudo de Postgres (ver memoria: FICHAS_IMAGEN_FOLDER_ID 2026-10-05,
+// COMPROBANTES_IMAGEN_FOLDER_ID 2026-10-05, TAGS_IDENTIDAD_*/DIAS_GRACIA_NUEVO/PUNTOS_KORE
+// 2026-11-27) — falla rápido y explícito ANTES del INSERT/UPDATE en vez de dejar que
+// Postgres aborte toda la sección sin decir cuál entrada fue.
+function _validarLongitudModulos(clave, modulos) {
+  for (const m of modulos) {
+    if (m.length > 255) {
+      throw new Error(
+        `Sección '${clave}': una entrada de modulosAfectados mide ${m.length} caracteres ` +
+        `(máx 255) — acortala en seed-global-config-banks.js antes de volver a correr el seed. ` +
+        `Empieza con: "${m.slice(0, 60)}..."`,
+      );
+    }
+  }
+}
+
 // Asegura que una sección exista (findOrCreate) y que nombre/descripcion/
 // modulosAfectados queden EXACTAMENTE como este seed los define — el seed es la
 // fuente de verdad para estos 3 campos. modulosAfectados es unión (no pierde
 // entradas que un admin haya agregado a mano desde la UI), pero nombre/
 // descripcion se SOBRESCRIBEN siempre.
 async function _asegurarSeccion(clave, { nombre, descripcion, modulos }) {
+  _validarLongitudModulos(clave, modulos);
+
   const [section, creada] = await ConfigSection.findOrCreate({
     where:    { clave },
     defaults: { nombre, descripcion, modulosAfectados: modulos },
@@ -120,6 +140,12 @@ async function seedBancos(fallos) {
       'NETPAY_DATE_WINDOW_DAYS — Ventana de fecha (± días) del matching Netpay↔BBVA (liquidación de terminal contra depósito bancario). Distinta de TRANSFERENCIAS_DATE_WINDOW_DAYS (ese matching es contra Depósito en efectivo, este contra BBVA).',
       'FICHAS_IMAGEN_FOLDER_ID — Carpeta de Drive para el respaldo de una ficha bancaria (misma cuenta que COMPROBANTES_IMAGEN_FOLDER_ID en Solicitudes de Cobro, GOOGLE_SERVICE_ACCOUNT_KEY2 — compartirle esta carpeta). Declarado desde la UI.',
       'CORTE_PERIODO_COBRANZA / CORTE_PERIODO_CONTABILIDAD — Periodo ("semanal"/"mensual") del slide "Corte de conciliación" que ve cada rol (ver bank-indicadores.service.js#getPeriodoCortePorRol). Antes hardcodeado en el frontend.',
+      // Acortadas para entrar en config_sections.modulos_afectados (ARRAY(STRING(255)) —
+      // cada elemento del array debe ser ≤255 caracteres, Postgres rechaza el UPDATE
+      // completo si una sola excede el límite). Solo texto descriptivo para la UI, no
+      // afecta ningún valor ni lógica real.
+      'DIAS_GRACIA_NUEVO — Días que un movimiento nuevo permanece en status \'nuevo\' antes de reclasificarse automático a \'no_identificado\'/\'reclasificado\' (excepto reglas a \'otros\', inmediato). Conciliación bancaria (2026-11-27).',
+      'TAGS_IDENTIDAD_TRANSFERENCIA / _DEPOSITO_EN_EFECTIVO / _CHEQUE — JSON de "Tag:rol": qué adicionales (Numo/Aut/Num Recibo) identifican un abono propio al vincular CxC manual. Sin config válida, usa el criterio hardcodeado de siempre.',
     ],
   });
 
@@ -275,6 +301,53 @@ async function seedBancos(fallos) {
       console.log(`[seed-banks] bancos.${clave} = ${valorDefault} (default de arranque — ajustable desde la UI)`);
     });
   }
+
+  // DIAS_GRACIA_NUEVO (2026-11-27, Conciliación Bancaria — mecanismo de status 'nuevo') —
+  // mismo criterio "solo si no existe" que TRANSFERENCIAS_DATE_WINDOW_DAYS/
+  // NETPAY_DATE_WINDOW_DAYS: valor de tuning ajustable por un admin, un re-run del seed no
+  // debe resetearlo. El cron que todavía no existe (reclasificación automática de 'nuevo')
+  // deberá leer esta clave en vez de hardcodear el número de días.
+  await _sembrarClave(fallos, 'bancos', 'DIAS_GRACIA_NUEVO', async () => {
+    const yaExiste = await svc.getValue('bancos', 'DIAS_GRACIA_NUEVO').then(() => true).catch(() => false);
+    if (yaExiste) {
+      console.log('[seed-banks] bancos.DIAS_GRACIA_NUEVO ya existe — no se pisa.');
+      return;
+    }
+    await svc.setValue('bancos', 'DIAS_GRACIA_NUEVO', '1', {
+      esSecreto: false, tipo: 'numero',
+      descripcion: 'Días que un movimiento nuevo permanece en status \'nuevo\' antes de reclasificarse automáticamente. Default de arranque, ajustable desde la UI.',
+      usuarioNombre: 'seed-script',
+    });
+    console.log('[seed-banks] bancos.DIAS_GRACIA_NUEVO = 1 (default de arranque — ajustable desde la UI)');
+  });
+
+  // TAGS_IDENTIDAD_TRANSFERENCIA / TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO / TAGS_IDENTIDAD_CHEQUE
+  // (2026-11-27, conciliacion-manual-cxc-tags-identidad — spec kore-identity-tags-config,
+  // Requirement: Non-Destructive Seeding) — mismo criterio "solo si no existe" que
+  // TRANSFERENCIAS_DATE_WINDOW_DAYS/NETPAY_DATE_WINDOW_DAYS: un re-run de este seed NUNCA
+  // debe pisar una config que un admin ya ajustó a mano. El valor sembrado es el UNION de
+  // las 2 lecturas que ya probaba cada tag en el código hardcodeado de erp.routes.js
+  // (_tieneTagIdentidadPropia/_perteneceAEsteMovimiento) — mismo orden, para que el
+  // resultado sea IDÉNTICO al de hoy hasta que un admin decida acotarlo desde la UI.
+  const UNION_TAGS_IDENTIDAD = JSON.stringify([
+    'Numo:autorizacion', 'Numo:folio', 'Aut:folio_contiene', 'Aut:autorizacion', 'Num Recibo:folio',
+  ]);
+  for (const clave of ['TAGS_IDENTIDAD_TRANSFERENCIA', 'TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO', 'TAGS_IDENTIDAD_CHEQUE']) {
+    // eslint-disable-next-line no-await-in-loop
+    await _sembrarClave(fallos, 'bancos', clave, async () => {
+      const yaExiste = await svc.getValue('bancos', clave).then(() => true).catch(() => false);
+      if (yaExiste) {
+        console.log(`[seed-banks] bancos.${clave} ya existe — no se pisa.`);
+        return;
+      }
+      await svc.setValue('bancos', clave, UNION_TAGS_IDENTIDAD, {
+        esSecreto: false, tipo: 'lista',
+        descripcion: 'JSON array de "Tag:rol" — tags de identidad (Numo/Aut/Num Recibo) que reconocen un abono de Kore como propio de este movimiento bancario al vincular una CxC. Default = union del criterio hardcodeado (reproduce el comportamiento actual), ajustable desde la UI.',
+        usuarioNombre: 'seed-script',
+      });
+      console.log(`[seed-banks] bancos.${clave} = ${UNION_TAGS_IDENTIDAD} (default = union del criterio hardcodeado actual — ajustable desde la UI)`);
+    });
+  }
 }
 
 // ── kore ──────────────────────────────────────────────────────────────────────
@@ -289,7 +362,8 @@ async function seedKore(fallos) {
       'SERVICIO — Identificador de servicio Kore usado en esa misma autenticación de usuario',
       'CAJA_URL — Sesión de caja activa del cajero, verificada antes de aplicar cualquier cobro (obtenerSesionCaja)',
       'CAJA_BASE_URL — Aplicar cobro manual (panel de cobros), aplicar cobro de una Solicitud de Cobro ya aprobada, actualizar estatus de revisión contable ante Kore, y consultar saldo en vivo de una CxC',
-      'PUNTOS_KORE — GET /clientes/monedero: match de clientes entre el Sistema de Lealtad (tarjetaLegada) y Kore (monedero), ver loyalty/domains/kore-match/loyalty-kore-monedero.client.js. El token usado es bancos.TOKEN (mismo valor físico, confirmado 2026-10-23).',
+      // Acortada para entrar en config_sections.modulos_afectados (ARRAY(STRING(255))).
+      'PUNTOS_KORE — GET /clientes/monedero: match de clientes Lealtad (tarjetaLegada) ↔ Kore (monedero). Token usado es bancos.TOKEN (mismo valor físico, confirmado 2026-10-23).',
     ],
   });
 

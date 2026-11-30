@@ -38,40 +38,11 @@ const erpRoutes    = require('../domains/erp/erp.routes');
 
 const ERP_ID_ANCLA = '6a7e6386f1a6ec0001f912ab'; // D0-260802730, folio 038309
 
-// _perteneceAEsteMovimiento / _tieneTagIdentidadPropia no están exportadas de erp.routes.js
-// (solo las funciones de más alto nivel) — se replican acá TAL CUAL (erp.routes.js:1222-1260)
-// para no tocar el módulo real solo por un diagnóstico de solo lectura.
-function _normalizarAutorizacion(v) {
-  return String(v ?? '').replace(/\D/g, '').replace(/^0+/, '');
-}
-function _tieneTagIdentidadPropia(fp) {
-  return (fp.adicionales ?? []).some(a => a.nombre === 'Numo' || a.nombre === 'Aut' || a.nombre === 'Num Recibo');
-}
-function _perteneceAEsteMovimiento(fp, mov) {
-  const autNormMov = _normalizarAutorizacion(mov.numeroAutorizacion);
-  const folioMov   = String(mov.folio ?? '').trim();
-  const ads = fp.adicionales ?? [];
-  const numoTag = ads.find(a => a.nombre === 'Numo');
-  if (numoTag) {
-    const valRaw = String(numoTag.valor ?? '').trim();
-    if (autNormMov && _normalizarAutorizacion(valRaw) === autNormMov) return true;
-    if (folioMov && valRaw === folioMov) return true;
-  }
-  const autTag = ads.find(a => a.nombre === 'Aut');
-  if (autTag) {
-    const valRaw = String(autTag.valor ?? '').trim();
-    if (folioMov && valRaw.includes(folioMov)) return true;
-    if (autNormMov && _normalizarAutorizacion(valRaw) === autNormMov) return true;
-  }
-  const numReciboTag = ads.find(a => a.nombre === 'Num Recibo');
-  if (numReciboTag && folioMov && String(numReciboTag.valor ?? '').trim() === folioMov) return true;
-  return false;
-}
-
-// Reconstruye la forma `raw0.movimientos[]` que esperan _montoSaldoLinkPorMovimiento /
-// _aportesPorErpIdCronologico a partir del snapshot guardado (erpLinks[].movimientosKore)
-// — mismos campos que ambas funciones realmente leen (formasPago[].adicionales, total),
-// no se necesita reconsultar Kore.
+// conciliacion-manual-cxc-tags-identidad (PR3): _tieneTagIdentidadPropia/_perteneceAEsteMovimiento
+// ya están exportadas de erp.routes.js (config-first, con el mismo fallback hardcodeado que
+// este script replicaba a mano) — se usan esas en vez de mantener una copia local que podía
+// desincronizarse. Ver _normalizarAutorizacion: queda SOLO dentro de la versión real, no hace
+// falta acá.
 function raw0DesdeSnapshot(movimientosKore) {
   return {
     movimientos: (movimientosKore ?? []).map(m => ({
@@ -79,6 +50,12 @@ function raw0DesdeSnapshot(movimientosKore) {
       formasPago: (m.formasPago ?? []).map(fp => ({
         adicionales: fp.adicionales ?? [],
         monto: fp.monto,
+        // nombreFormaPago (PR3, design.md "Form name comes from fp.nombreFormaPago ??
+        // fp.formaPagoDescripcion"): el snapshot guardado en Mongo solo trae
+        // formaPagoDescripcion (BankMovement.model.js:113/182) — se mapea acá para que la
+        // resolución de config TAGS_IDENTIDAD_<FORMA_PAGO> (_entradasTagsIdentidadPara)
+        // encuentre la forma de pago igual que en el resto de los puntos de entrada reales.
+        nombreFormaPago: fp.formaPagoDescripcion ?? null,
       })),
     })),
   };
@@ -90,8 +67,8 @@ function tieneAbonoTageadoYReversaSinTagDeIgualMagnitud(mov, link) {
   const sinTag = [];
   for (const m of movimientos) {
     for (const fp of m.formasPago ?? []) {
-      if (_perteneceAEsteMovimiento(fp, mov)) tageados.push(Math.abs(m.total ?? 0));
-      else if (!_tieneTagIdentidadPropia(fp)) sinTag.push(Math.abs(m.total ?? 0));
+      if (erpRoutes._perteneceAEsteMovimiento(fp, mov)) tageados.push(Math.abs(m.total ?? 0));
+      else if (!erpRoutes._tieneTagIdentidadPropia(fp)) sinTag.push(Math.abs(m.total ?? 0));
     }
   }
   if (!tageados.length || !sinTag.length) return null;
@@ -117,6 +94,12 @@ function lineaSinTagCoincideConRetencionGenuina(link, montoLineaSinTag) {
 async function run() {
   await mongoose.connect(process.env.MONGODB_URI);
   console.log('Conectado a MongoDB.\n');
+
+  // PR3: mismo criterio que _syncErpKoreJob/_recomputeErpKoreJob/procesarReversionKore
+  // (design.md, "Config access in sync hot loops") — este diagnóstico re-simula las mismas
+  // funciones de matching, así que necesita el snapshot config-driven cargado para reflejar
+  // el comportamiento REAL de producción (no solo el fallback hardcodeado). Nunca tira.
+  await erpRoutes.refrescarTagsIdentidad();
 
   // ── 1) Caso ancla: replay real de ambas funciones ──────────────────────────
   const movAncla = await BankMovement.findOne({ erpIds: ERP_ID_ANCLA }).lean();

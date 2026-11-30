@@ -95,7 +95,11 @@ const INFORMATIVOS = ['retiroEfectivo', 'depositoEfectivo', 'saldoFavor', 'bonif
   // mostradorKoreEfectivo (2026-11-27, pedido del usuario: "Mostrador Kore - Efectivo" de su Excel, CEDIS
   // 23-nov 584,270.49): lo facturado en efectivo (sin BN) de las globales de la sucursal (y sus juntas)
   // que amparan cobros del día, completas (incluye cobros de días anteriores en esas globales).
-  'mostradorKoreEfectivo'];
+  'mostradorKoreEfectivo',
+  // contadoFacturadoEfectivo (2026-11-30, pedido del usuario: hoja CONTADO FACTURADO de su Excel, CEDIS
+  // 21-nov 14,276.76 = CID PACHECO A0-261103464 + MATEOS SANCHEZ A0-261100733): efectivo cobrado ese día
+  // en la caja con FACTURA INDIVIDUAL (no global); "Mostrador Kore - Efectivo" solo cuenta globales.
+  'contadoFacturadoEfectivo'];
 // Efectivo de consignación SIN factura (2026-11-25): no suma al total; va al final del anexo.
 // cobroOtraSucursalSinFactura (2026-11-26, pedido del usuario; Atzompa E0-261102072 cobrada en
 // CEDIS 24-nov sin factura): no suma hasta que se facture; ese día suma en ESTA caja.
@@ -829,6 +833,21 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
   return avisos;
 }
 
+/**
+ * "Contado facturado" por caja (2026-11-30, ver INFORMATIVOS): lo cobrado en efectivo ESE día con factura
+ * individual (no global) — la hoja CONTADO FACTURADO del Excel del usuario. Requiere `esGlobal` del
+ * detalle (`_completarDetalle`); una factura que NUMO no conoce (esGlobal null) no se cuenta.
+ */
+const CONCEPTOS_CONTADO = new Set(['efectivoFacturado', 'consignacionFacturada', 'abonosEfectivo', 'miscelaneaEfectivo']);
+function _contadoFacturado({ filas, detalle }) {
+  for (const f of filas) f.contadoFacturadoEfectivo = 0;
+  for (const d of detalle) {
+    if (d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false || !CONCEPTOS_CONTADO.has(d.concepto)) continue;
+    const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
+    if (f) f.contadoFacturadoEfectivo = _r2(f.contadoFacturadoEfectivo + (Number(d.importe) || 0));
+  }
+}
+
 const _total = m => _r2(ENTRADAS.reduce((s, k) => s + m[k], 0) - SALIDAS.reduce((s, k) => s + m[k], 0));
 
 /**
@@ -931,6 +950,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
   advertencias.push(...await _mostradorKoreEfectivo({
     rfc, filas, detalle, propias: new Set([...series, ...(SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [])]),
   }));
+  _contadoFacturado({ filas, detalle });
   // Lo sin factura (no suma) va al final del anexo, con su desglose (2026-11-25).
   const _alFinal = d => (SIN_FACTURA.includes(d.concepto) ? 1 : 0);
   detalle.sort((a, b) => _alFinal(a) - _alFinal(b) || a.dia.localeCompare(b.dia) || a.serie.localeCompare(b.serie)
@@ -1019,4 +1039,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, ENTRADAS, SALIDAS, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, ENTRADAS, SALIDAS, SIN_FACTURA, CONCEPTOS };

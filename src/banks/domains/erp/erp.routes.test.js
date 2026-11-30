@@ -1331,6 +1331,69 @@ describe('GET /cuentas-pendientes', () => {
       'test-role', PERMISSIONS.BANKS_ERP_ANTICIPOS, [],
     );
   });
+
+  test('GET /cuentas-pendientes sin estadoCobro=pendiente responde 403 con banks:erp:read pero sin banks:erp:solo-pendientes', async () => {
+    rbacStore.hasPermission.mockResolvedValue(false);
+
+    const res = await request(app)
+      .get('/cuentas-pendientes')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(403);
+    expect(res.body.required).toEqual([PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES]);
+    expect(rbacStore.hasPermission).toHaveBeenCalledWith(
+      'test-role', PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES, [],
+    );
+  });
+
+  test('GET /cuentas-pendientes?estadoCobro=pendiente NO exige banks:erp:solo-pendientes ("Solo pendientes" marcado)', async () => {
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+
+    const res = await request(app)
+      .get('/cuentas-pendientes?estadoCobro=pendiente')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(200);
+    expect(rbacStore.hasPermission).not.toHaveBeenCalled();
+  });
+
+  test('GET /cuentas-pendientes sin estadoCobro, con banks:erp:solo-pendientes: pasa el gate', async () => {
+    rbacStore.hasPermission.mockResolvedValue(true);
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+
+    const res = await request(app)
+      .get('/cuentas-pendientes')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(200);
+    expect(rbacStore.hasPermission).toHaveBeenCalledWith(
+      'test-role', PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES, [],
+    );
+  });
+
+  // Regresión real encontrada en revisión (2026-11-30): el switch "Solo anticipos" manda
+  // la request sin estadoCobro (igual que "Solo pendientes" desmarcado), pero ya tiene su
+  // propio permiso independiente (banks:erp:anticipos) — exigir TAMBIÉN
+  // banks:erp:solo-pendientes rompía este switch para cobranza/contabilidad (lo tienen en
+  // producción, pero no banks:erp:solo-pendientes).
+  test('GET /cuentas-pendientes?origen=anticipo sin estadoCobro, con banks:erp:anticipos pero SIN banks:erp:solo-pendientes: pasa el gate (no exige también solo-pendientes)', async () => {
+    rbacStore.hasPermission.mockImplementation(
+      async (_role, permission) => permission === PERMISSIONS.BANKS_ERP_ANTICIPOS,
+    );
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+
+    const res = await request(app)
+      .get('/cuentas-pendientes?origen=anticipo')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ERP_READ]));
+
+    expect(res.status).toBe(200);
+    expect(rbacStore.hasPermission).toHaveBeenCalledWith(
+      'test-role', PERMISSIONS.BANKS_ERP_ANTICIPOS, [],
+    );
+    expect(rbacStore.hasPermission).not.toHaveBeenCalledWith(
+      'test-role', PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES, expect.anything(),
+    );
+  });
 });
 
 // GET /transferencias-cajas — solo trae los datos crudos de Kore (transferencias internas

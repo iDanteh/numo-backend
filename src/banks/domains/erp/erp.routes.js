@@ -137,6 +137,28 @@ router.get('/cuentas-pendientes', authenticate, permit(PERMISSIONS.BANKS_ERP_REA
     }
   }
 
+  // estadoCobro !== 'pendiente' depende de un query param (el checkbox "Solo pendientes"
+  // desmarcado), así que tampoco se puede exigir con permit() — mismo criterio que
+  // origen=anticipo arriba. El frontend solo omite estadoCobro cuando el usuario desmarca
+  // "Solo pendientes" explícitamente (bank.service.ts#listErpCuentas); nunca manda otro
+  // valor, así que "!== 'pendiente'" cubre exactamente ese caso.
+  // Excluye origen==='anticipo' (bug real encontrado en revisión): el switch "Solo
+  // anticipos" TAMBIÉN manda la request sin estadoCobro, pero ya tiene su propio gate
+  // independiente arriba (banks:erp:anticipos) — exigir ADEMÁS banks:erp:solo-pendientes
+  // ahí rompía ese switch para roles reales (cobranza/contabilidad) que tienen
+  // banks:erp:anticipos pero no banks:erp:solo-pendientes.
+  if (estadoCobro !== 'pendiente' && origen !== 'anticipo') {
+    const puedeVerTodas = await rbacStore.hasPermission(
+      req.user.role, PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES, req.user.extraPermissions,
+    );
+    if (!puedeVerTodas) {
+      return res.status(403).json({
+        error:    'Permisos insuficientes para esta acción.',
+        required: [PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES],
+      });
+    }
+  }
+
   // El ERP exige serieExterna y folioExterno juntos o ninguno — validar antes de
   // llamarlo para devolver un 400 propio claro en vez de propagar el error de Kore.
   const tieneSerieExterna  = !!serieExterna?.toString().trim();

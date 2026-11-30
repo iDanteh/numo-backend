@@ -14,7 +14,7 @@ const { emitToUser, emitToBanco, emitToAll } = require('../../shared/socket');
 const { matchRegla }   = require('./bank-rules.service');
 const bankRuleRepo     = require('./repositories/bank-rule.repository');
 const { resolvePrimeraIdentificacion } = require('./identificacion-timestamp.util');
-const { MOVEMENT_SCOPE } = require('../../../shared/config/rbac');
+const { MOVEMENT_SCOPE, PERMISSIONS } = require('../../../shared/config/rbac');
 const rbacStore = require('../../../shared/services/rbac-store');
 const { logger }         = require('../../../shared/utils/logger');
 const { subirImagenFicha, eliminarImagenFicha, descargarImagenFicha } = require('./drive-fichas.service');
@@ -2023,6 +2023,22 @@ async function setErpIds(id, erpLinks, user, opts = {}) {
       };
     })
     .filter(l => l.erpId);
+
+  // Hueco de seguridad cerrado 2026-11-30 (encontrado en revisión del permiso nuevo
+  // banks:erp:solo-pendientes): el frontend oculta el selector manual de abonos sin este
+  // permiso, pero este endpoint aceptaba igual aporteFuente:'seleccion-manual' (y el
+  // saldoErpAportado/abonosSeleccionadosKore que vienen con eso) de cualquiera con
+  // banks:erp:link/banks:cobro — bastaba mandar el PUT a mano para fabricar el saldo
+  // aportado de una CxC. 'kore-tag' (la sugerencia automática) NO requiere este permiso,
+  // sigue disponible para cualquiera con banks:erp:link/banks:cobro, igual que antes.
+  if (cleanLinks.some(l => l.aporteFuente === 'seleccion-manual')) {
+    const puedeSeleccionManual = await rbacStore.hasPermission(
+      user?.role, PERMISSIONS.BANKS_ERP_SOLO_PENDIENTES, user?.extraPermissions,
+    );
+    if (!puedeSeleccionManual) {
+      throw new ForbiddenError('No tienes permiso para usar la selección manual de abonos.');
+    }
+  }
 
   // opts.guardSinVinculos (netpay-matching-v2, design.md "Concurrent link guard"): usado
   // SOLO por la evaluación automática de Netpay (netpay-evaluacion.service.js) — dos

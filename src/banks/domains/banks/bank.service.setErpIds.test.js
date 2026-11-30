@@ -214,6 +214,61 @@ describe('setErpIds — cleanLinks: gating de saldoErpAportado/abonosSeleccionad
     }));
   });
 
+  // Hueco de seguridad cerrado 2026-11-30 (encontrado en revisión del permiso nuevo
+  // banks:erp:solo-pendientes, ver rbac.js): aporteFuente:'seleccion-manual' ahora exige
+  // este permiso — antes bastaba banks:erp:link/banks:cobro para fabricar el saldo
+  // aportado de una CxC a mano, sin pasar por el selector manual de la UI.
+  test('aporteFuente "seleccion-manual" SIN banks:erp:solo-pendientes: lanza ForbiddenError, no persiste nada', async () => {
+    rbacStore.hasPermission.mockResolvedValue(false);
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    await expect(bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'seleccion-manual', saldoErpAportado: 75, abonosSeleccionadosKore: ['111-222'] }],
+      { _id: 'user-1', role: 'cobranza', extraPermissions: [] },
+    )).rejects.toThrow('No tienes permiso para usar la selección manual de abonos.');
+
+    expect(rbacStore.hasPermission).toHaveBeenCalledWith('cobranza', 'banks:erp:solo-pendientes', []);
+    expect(mov.save).not.toHaveBeenCalled();
+  });
+
+  test('aporteFuente "seleccion-manual" CON banks:erp:solo-pendientes: persiste normalmente', async () => {
+    rbacStore.hasPermission.mockResolvedValue(true);
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'seleccion-manual', saldoErpAportado: 75, abonosSeleccionadosKore: ['111-222'] }],
+      { _id: 'user-1', role: 'admin', extraPermissions: [] },
+    );
+
+    expect(rbacStore.hasPermission).toHaveBeenCalledWith('admin', 'banks:erp:solo-pendientes', []);
+    expect(updated.erpLinks[0]).toEqual(expect.objectContaining({
+      aporteFuente: 'seleccion-manual', saldoErpAportado: 75, abonosSeleccionadosKore: ['111-222'],
+    }));
+  });
+
+  test('aporteFuente "kore-tag" SIN banks:erp:solo-pendientes: NO exige el permiso nuevo, persiste igual (la sugerencia automática sigue abierta a banks:erp:link/banks:cobro)', async () => {
+    // Solo banks:erp:solo-pendientes falla — banks:erp:link/banks:cobro (seAgregaAlgo, más
+    // abajo en setErpIds) deben seguir en true, no es parte de lo que este test cubre.
+    rbacStore.hasPermission.mockImplementation(async (_role, permiso) => permiso !== 'banks:erp:solo-pendientes');
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'kore-tag', saldoErpAportado: 150.5 }],
+      { _id: 'user-1', role: 'cobranza', extraPermissions: [] },
+    );
+
+    expect(rbacStore.hasPermission).not.toHaveBeenCalledWith(
+      'cobranza', 'banks:erp:solo-pendientes', expect.anything(),
+    );
+    expect(updated.erpLinks[0].aporteFuente).toBe('kore-tag');
+  });
+
   test('sin aporteFuente (callers existentes: cobro-panel/Solicitudes de Cobro/Netpay/transferencias de caja): saldoErpAportado/abonosSeleccionadosKore se ignoran aunque el body los traiga', async () => {
     const mov = fakeMov();
     BankMovement.findById.mockReturnValue(fakeQuery(mov));

@@ -45,6 +45,7 @@ const PERM_META = {
   'banks:erp:unlink':   { label: 'Desvincular CxC del ERP',                 module: 'Bancos' },
   'banks:erp:read':     { label: 'Ver/buscar CxC pendientes del ERP',       module: 'Bancos' },
   'banks:erp:anticipos': { label: 'Filtrar CxC por anticipos en el modal ERP', module: 'Bancos' },
+  'banks:erp:solo-pendientes': { label: 'Ver todas las CxC del ERP (no solo pendientes) y ajustar manualmente la selección de abonos', module: 'Bancos' },
   'banks:cfdi:read':    { label: 'Buscar CFDIs por serie-folio en el modal ERP', module: 'Bancos' },
   // 2026-09-03: faltaba en este catálogo — sin entrada acá caía al fallback module:'General'
   // (ver perm.module abajo), aunque es un permiso de Bancos como cualquier otro de esta lista.

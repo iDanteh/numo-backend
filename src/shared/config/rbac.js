@@ -150,6 +150,13 @@ const PERMISSIONS = Object.freeze({
   // Usar el switch "Solo anticipos" del modal ERP (filtra por origen=anticipo).
   BANKS_ERP_ANTICIPOS:  'banks:erp:anticipos',
 
+  // Desmarcar "Solo pendientes" en el modal ERP (ver TODAS las CxC, no solo las de saldo
+  // pendiente) y usar el selector manual de abonos (ajustar a mano qué movimientos de Kore
+  // componen el saldoPagado/saldoPagadoTotal). Permiso nuevo (2026-11-30, pedido explícito
+  // del usuario), reemplaza el hardcode `hasRole('admin')` que tenía antes — sin asignar a
+  // ningún otro rol todavía, admin lo tiene por el wildcard '*'.
+  BANKS_ERP_SOLO_PENDIENTES: 'banks:erp:solo-pendientes',
+
   // Buscar CFDIs (colección cfdis, solo source='ERP') por serie-folio desde el
   // modal ERP. Permiso nuevo, sin asignar a ningún rol todavía — decisión
   // pendiente del usuario, admin lo tiene por el wildcard '*'.

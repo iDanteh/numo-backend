@@ -23,6 +23,7 @@ const { ERP_TOLERANCE, updateErpIds }     = require('../banks/bank.service');
 const { PERMISSIONS }                    = require('../../../shared/config/rbac');
 const rbacStore                           = require('../../../shared/services/rbac-store');
 const globalConfigService                 = require('../../../shared/services/global-config.service');
+const { withTimeout }                     = require('../../../shared/utils/with-timeout');
 const {
   KoreCajaError, koreTokenCache, obtenerCajaBaseUrl,
   obtenerSesionCaja, obtenerCuentasKore, aplicarCobroOperacion, aplicarCobroOperacionMultiple,
@@ -1577,6 +1578,117 @@ function _montoSaldoLinkBancario(raw0) {
   return conFormaBancaria.reduce((sum, m) => sum + Math.abs(m.total ?? 0), 0);
 }
 
+// ── Tags de identidad configurables por forma de pago (conciliacion-manual-cxc-tags-
+// identidad, PR1) ──────────────────────────────────────────────────────────────────────
+// Configuraciones Globales, sección `bancos`, clave TAGS_IDENTIDAD_<FORMA_PAGO> (spec
+// kore-identity-tags-config) — hace configurable, por forma de pago de Kore, el criterio
+// hardcodeado que ya tenían _tieneTagIdentidadPropia/_perteneceAEsteMovimiento/
+// _esLineaMultiDeposito (abajo), SIN cambiar sus firmas públicas. Si la config de una forma
+// de pago está ausente, es inválida, o nunca se refrescó (_tagsIdentidad sigue null),
+// TODAS caen al mismo criterio hardcodeado que ya tenían — ninguna de las 3 funciones
+// cambia de comportamiento hasta que una config válida exista Y refrescarTagsIdentidad()
+// la haya cargado.
+
+// Snapshot del módulo: Map<clave TAGS_IDENTIDAD_*, Array<{tag, rol}> | null>. null (el
+// snapshot entero, o la entrada de una clave puntual) = usar el fallback hardcodeado.
+// Nunca se lee directo fuera de este bloque — ver _entradasTagsIdentidadPara.
+let _tagsIdentidad = null;
+
+// Transliteración MECÁNICA y LITERAL (spec, Requirement: Literal Mechanical Key
+// Normalization): trim -> NFD, quitar marcas diacríticas -> mayúsculas -> cada caracter que
+// no sea A-Z0-9 -> '_' (sin colapsar, ninguna palabra se omite ni abrevia).
+// "DEPÓSITO EN EFECTIVO" -> "TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO".
+function claveTagsIdentidad(nombreFormaPago) {
+  const base = String(nombreFormaPago ?? '')
+    .trim()
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '_');
+  return `TAGS_IDENTIDAD_${base}`;
+}
+
+// Formas de pago de Kore con config de tags de identidad soportada hoy — las mismas 3 que ya
+// distinguía _esFormaPagoBancariaKore (transferencia/depósito en efectivo/cheque) y las
+// mismas que siembra seed-global-config-banks.js con el union default. Nombres "canónicos",
+// no necesariamente el nombre EXACTO que manda Kore — claveTagsIdentidad() normaliza ambos
+// lados (acá y en _entradasTagsIdentidadPara) antes de comparar.
+const _FORMAS_PAGO_TAGS_IDENTIDAD = ['Transferencia', 'Depósito en efectivo', 'Cheque'];
+
+const _ROLES_TAG_IDENTIDAD = new Set(['autorizacion', 'folio', 'folio_contiene']);
+
+// Parsea el valor crudo (string JSON) de una config `lista` TAGS_IDENTIDAD_<FORMA_PAGO> a un
+// array de { tag, rol }. Devuelve null ante CUALQUIER problema (JSON inválido, no es un
+// array, vacío, o una sola entrada con formato/rol desconocido) — null es la señal que el
+// resto de este bloque usa para caer al fallback hardcodeado (spec, Requirement: Fallback On
+// Missing Or Invalid Config). Una entrada inválida invalida la clave COMPLETA a propósito:
+// mezclar entradas válidas con una corrupta sería un comportamiento parcial impredecible.
+function _parsearTagsIdentidad(valorCrudo, clave) {
+  let parsed;
+  try {
+    parsed = JSON.parse(valorCrudo);
+  } catch {
+    console.warn(`[erp.routes] bancos.${clave} no es un JSON array válido — se usa el fallback hardcodeado para esta forma de pago.`);
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+
+  const entradas = [];
+  for (const entrada of parsed) {
+    const [tag, rol] = String(entrada ?? '').split(':');
+    if (!tag || !_ROLES_TAG_IDENTIDAD.has(rol)) {
+      console.warn(`[erp.routes] bancos.${clave}: entrada inválida "${entrada}" — se usa el fallback hardcodeado para esta forma de pago.`);
+      return null;
+    }
+    entradas.push({ tag, rol });
+  }
+  return entradas;
+}
+
+// Carga en el snapshot del módulo (_tagsIdentidad) las configs TAGS_IDENTIDAD_* de las 3
+// formas de pago soportadas — debe llamarse al INICIO de cada punto de entrada que vaya a
+// hacer matching de tags (job de sync, job de recompute, reversión, preview — PR2/PR3 de
+// esta cadena), NUNCA dentro del loop de matching en sí: _tieneTagIdentidadPropia/
+// _perteneceAEsteMovimiento/_esLineaMultiDeposito son síncronas a propósito (corren en loops
+// ajustados de _montoSaldoLinkPorMovimiento/_aportesPorErpIdCronologico). Nunca tira:
+// cualquier error leyendo Configuraciones Globales (sección todavía no sembrada, fila
+// ausente, etc.) deja esa clave puntual en null -> fallback hardcodeado para esa forma de
+// pago, sin afectar a las demás.
+async function refrescarTagsIdentidad() {
+  const snapshot = {};
+  for (const nombreFormaPago of _FORMAS_PAGO_TAGS_IDENTIDAD) {
+    const clave = claveTagsIdentidad(nombreFormaPago);
+    // eslint-disable-next-line no-await-in-loop
+    const valorCrudo = await globalConfigService.getValue('bancos', clave).catch(() => null);
+    snapshot[clave] = valorCrudo ? _parsearTagsIdentidad(valorCrudo, clave) : null;
+  }
+  _tagsIdentidad = snapshot;
+}
+
+// Resuelve las entradas configuradas para la forma de pago de ESTE `fp` — null si el
+// snapshot nunca se refrescó, si esta forma de pago no tiene clave en el snapshot (no es
+// una de las 3 soportadas), o si su entrada es inválida/ausente. `fp.nombreFormaPago` es el
+// shape crudo de Kore (ver _movimientosKoreDesde); `fp.formaPagoDescripcion` es el shape ya
+// transformado que usa diag-retencion-cancela-aporte.js (PR3) — se acepta cualquiera de los
+// 2, mismo criterio documentado en design.md.
+function _entradasTagsIdentidadPara(fp) {
+  if (!_tagsIdentidad) return null;
+  const clave = claveTagsIdentidad(fp.nombreFormaPago ?? fp.formaPagoDescripcion);
+  return _tagsIdentidad[clave] ?? null;
+}
+
+// Test setter — SOLO para tests (erp.routes.test.js). Nunca se usa desde ningún camino de
+// producción: refrescarTagsIdentidad() es la única vía real de poblar el snapshot.
+function _setTagsIdentidadParaTest(snapshot) {
+  _tagsIdentidad = snapshot;
+}
+
+// Test helper — SOLO para tests: wrapper de _entradasTagsIdentidadPara que acepta
+// directamente un nombre de forma de pago (string) en vez de un `fp` completo, para no tener
+// que armar un objeto fp de mentira en cada test de refrescarTagsIdentidad().
+function _entradasTagsIdentidadParaTest(nombreFormaPago) {
+  return _entradasTagsIdentidadPara({ nombreFormaPago });
+}
+
 // Compara el `Aut`/`Numo` de un forma-de-pago de Kore contra la identidad de ESTE
 // movimiento bancario — dos señales redundantes porque Kore no las usa de forma
 // consistente: "Numo" suele traer el numeroAutorizacion real del banco (cuando Numo aplicó
@@ -1594,7 +1706,17 @@ function _montoSaldoLinkBancario(raw0) {
 // de Aut/Numo (folio consecutivo de Numo, no una autorización bancaria) — match EXACTO
 // contra mov.folio, no `.includes()` como Aut, porque el valor mandado a Kore ES literalmente
 // mov.folio, no una cadena más larga que lo contiene.
+//
+// conciliacion-manual-cxc-tags-identidad (PR1): si hay config válida para la forma de pago
+// de este `fp`, se usa esa lista de tags en vez del hardcode de abajo (ver
+// _entradasTagsIdentidadPara/refrescarTagsIdentidad arriba) — el criterio hardcodeado queda
+// como fallback, sin tocarse.
 function _tieneTagIdentidadPropia(fp) {
+  const entradas = _entradasTagsIdentidadPara(fp);
+  if (entradas) {
+    const nombresConfigurados = new Set(entradas.map(e => e.tag));
+    return (fp.adicionales ?? []).some(a => nombresConfigurados.has(a.nombre));
+  }
   return (fp.adicionales ?? []).some(a => a.nombre === 'Numo' || a.nombre === 'Aut' || a.nombre === 'Num Recibo');
 }
 
@@ -1615,7 +1737,14 @@ function _tieneTagIdentidadPropia(fp) {
 // texto extra sigue atado al NOMBRE del tag (ver comentario arriba de _tieneTagIdentidadPropia
 // original): "Aut" tolera texto alrededor (ej. "037349-CRISTIAN", alguien autorizando a mano
 // en Kore), "Numo" siempre exacto — eso no depende de qué dato semántico traiga cada uno.
+//
+// conciliacion-manual-cxc-tags-identidad (PR1): si hay config válida para la forma de pago de
+// este `fp`, se evalúa esa lista de {tag, rol} (ver _perteneceAEsteMovimientoConConfig) en vez
+// del hardcode de abajo — que queda intacto como fallback.
 function _perteneceAEsteMovimiento(fp, mov) {
+  const entradas = _entradasTagsIdentidadPara(fp);
+  if (entradas) return _perteneceAEsteMovimientoConConfig(fp, mov, entradas);
+
   const autNormMov = _normalizarAutorizacion(mov.numeroAutorizacion);
   const folioMov   = String(mov.folio ?? '').trim();
   const ads = fp.adicionales ?? [];
@@ -1634,6 +1763,28 @@ function _perteneceAEsteMovimiento(fp, mov) {
   }
   const numReciboTag = ads.find(a => a.nombre === 'Num Recibo');
   if (numReciboTag && folioMov && String(numReciboTag.valor ?? '').trim() === folioMov) return true;
+  return false;
+}
+
+// Equivalente config-driven de _perteneceAEsteMovimiento — mismo criterio exacto, solo que
+// las reglas tag->rol vienen de Configuraciones Globales en vez de estar hardcodeadas. El
+// union default que siembra seed-global-config-banks.js
+// (["Numo:autorizacion","Numo:folio","Aut:folio_contiene","Aut:autorizacion","Num Recibo:folio"])
+// reproduce EXACTAMENTE, entrada por entrada y en el mismo orden, los 5 checks del hardcode
+// de arriba (verificado con el test de paridad snapshot-null-vs-union en erp.routes.test.js).
+function _perteneceAEsteMovimientoConConfig(fp, mov, entradas) {
+  const autNormMov = _normalizarAutorizacion(mov.numeroAutorizacion);
+  const folioMov   = String(mov.folio ?? '').trim();
+  const ads = fp.adicionales ?? [];
+
+  for (const { tag, rol } of entradas) {
+    const adicional = ads.find(a => a.nombre === tag);
+    if (!adicional) continue;
+    const valRaw = String(adicional.valor ?? '').trim();
+    if (rol === 'autorizacion' && autNormMov && _normalizarAutorizacion(valRaw) === autNormMov) return true;
+    if (rol === 'folio' && folioMov && valRaw === folioMov) return true;
+    if (rol === 'folio_contiene' && folioMov && valRaw.includes(folioMov)) return true;
+  }
   return false;
 }
 
@@ -1671,7 +1822,20 @@ function _perteneceAEsteMovimiento(fp, mov) {
 // números trae el tag de identidad que matcheó (`normalizarAuthLista`, ya
 // usada por el motor de matching para el mismo problema) — con 2+, se topa la
 // atribución al monto propio de `mov` en vez de aceptar el total de la línea.
+//
+// conciliacion-manual-cxc-tags-identidad (PR1): con config válida, "los tags que importan
+// para esto" son los que tienen rol 'autorizacion' o 'folio_contiene' (design.md,
+// Interfaces/Contracts) — con el union default eso resuelve a {Numo, Aut}, igual que el
+// hardcode de abajo ('Num Recibo' queda afuera a propósito: su único rol es 'folio', nunca
+// trae una lista de autorizaciones combinadas).
 function _esLineaMultiDeposito(fp) {
+  const entradas = _entradasTagsIdentidadPara(fp);
+  if (entradas) {
+    const nombresConLista = new Set(
+      entradas.filter(e => e.rol === 'autorizacion' || e.rol === 'folio_contiene').map(e => e.tag),
+    );
+    return (fp.adicionales ?? []).some(a => nombresConLista.has(a.nombre) && normalizarAuthLista(a.valor).length > 1);
+  }
   return (fp.adicionales ?? []).some(a =>
     (a.nombre === 'Numo' || a.nombre === 'Aut') && normalizarAuthLista(a.valor).length > 1);
 }
@@ -1716,6 +1880,53 @@ function _montoSaldoLinkPorMovimiento(raw0, mov, incluirFormaPago = () => true) 
   }
 
   return huboCoincidenciaPropia ? Math.abs(miNeto) : null;
+}
+
+// ── Preview GET /erp/cxc-abonos (conciliacion-manual-cxc-tags-identidad, PR2, Phase 3) ────
+// _previewEstadoYSugerencia/_detectarLineaMultiDepositoPropia: NO introducen ningún criterio
+// nuevo de matching — reusan EXACTAMENTE _montoSaldoLinkPorMovimiento/_perteneceAEsteMovimiento/
+// _esLineaMultiDeposito de arriba, solo interpretan su resultado para decidir `estado`
+// (design.md, "Data Flow"):
+//   - confiable:        match propio, resultado > 0, ninguna línea propia es multi-depósito.
+//   - ambigua:          match propio pero resultado === 0 (neteado a cero — una reversa sin
+//                        tag canceló exacto el abono propio), O alguna línea propia es
+//                        multi-depósito (Aut/Numo con 2+ autorizaciones combinadas, mismo caso
+//                        real 2026-09-17 documentado arriba de _esLineaMultiDeposito).
+//   - sin_coincidencia: _montoSaldoLinkPorMovimiento devuelve null (ningún match propio).
+// Nunca autoguarda nada — es un preview de solo lectura, el PUT /movements/:id/erp-ids sigue
+// siendo la única vía de persistencia (design.md: "Inference never autosaves on its own").
+
+// Misma iteración de "líneas con formaPago" que _montoSaldoLinkPorMovimiento, pero solo mira
+// si ALGUNA línea que matcheó como propia es también una línea multi-depósito — información
+// que _montoSaldoLinkPorMovimiento ya usa internamente (para topar el monto atribuido) pero no
+// expone hacia afuera.
+function _detectarLineaMultiDepositoPropia(raw0, mov) {
+  const conFormaPago = (raw0?.movimientos ?? []).filter(
+    m => Array.isArray(m.formasPago) && m.formasPago.length > 0,
+  );
+  return conFormaPago.some((m) => {
+    const fpPropio = m.formasPago.find(fp => _perteneceAEsteMovimiento(fp, mov));
+    return !!fpPropio && _esLineaMultiDeposito(fpPropio);
+  });
+}
+
+// sugerencia: mismos 3 campos que acepta setErpIds/cleanLinks (bank.service.js) cuando
+// aporteFuente==='kore-tag' — saldoErpAportado/saldoPagadoTotal (TODAS las formas de pago,
+// _montoSaldoLinkPorMovimiento sin filtro) y saldoPagado (bancario-únicamente, mismo filtro
+// _esFormaPagoBancariaKore que ya usa _backfillFormasPagoYFolioFiscal para ese mismo campo).
+function _previewEstadoYSugerencia(raw0, mov) {
+  const aporteTotal = _montoSaldoLinkPorMovimiento(raw0, mov);
+  if (aporteTotal == null) return { estado: 'sin_coincidencia', sugerencia: null };
+
+  if (aporteTotal === 0 || _detectarLineaMultiDepositoPropia(raw0, mov)) {
+    return { estado: 'ambigua', sugerencia: null };
+  }
+
+  const aporteBancario = _montoSaldoLinkPorMovimiento(raw0, mov, fp => _esFormaPagoBancariaKore(fp.nombreFormaPago));
+  return {
+    estado: 'confiable',
+    sugerencia: { saldoErpAportado: aporteTotal, saldoPagadoTotal: aporteTotal, saldoPagado: aporteBancario },
+  };
 }
 
 // 2026-08-21 (bug real encontrado en producción, folioExterno 260800164/260800166):
@@ -2012,6 +2223,11 @@ function _montoSaldoLinkPorAutorizacion(raw0, numeroAutorizacion) {
 // la sigue llenando solo Numo al aplicar un cobro, el sync nunca la toca).
 function _movimientosKoreDesde(raw0) {
   return (raw0?.movimientos ?? []).slice(1).map(m => ({
+    // koreId — conciliacion-manual-cxc-tags-identidad (PR1, Phase 2.4): `id` crudo de Kore
+    // para esta línea (disponible desde 2026-09-10), con fallback a `${serie}-${folio}`
+    // cuando Kore no lo trae (kardex antiguo) — mismo criterio de "key" estable que design.md
+    // define para que el frontend (PR2/PR4) premarque abonosSeleccionadosKore al reabrir.
+    koreId:        m.id != null ? String(m.id) : `${m.serie ?? ''}-${m.folio ?? ''}`,
     serie:         m.serie         ?? null,
     folio:         m.folio         ?? null,
     serieOrigen:   m.serieOrigen   ?? null,
@@ -2145,6 +2361,13 @@ function _aporteParaFinalizacionSync(esHumano, finalizadoManualmente, raw0, mov,
 async function _syncErpKoreJob(auth0Sub, jobId, fechaInicio, fechaFin) {
   syncCurrentJobId = jobId;
   try {
+    // conciliacion-manual-cxc-tags-identidad (PR2, gap de PR1): este job SÍ corre matching
+    // por tag de identidad (vía _aporteParaFinalizacionSync -> _montoSaldoLinkPorMovimiento,
+    // más abajo) — refresca el snapshot config-driven ANTES de procesar ningún movimiento,
+    // mismo criterio que el job de recompute/la reversión/el preview (design.md, "Config
+    // access in sync hot loops"). Nunca tira.
+    await refrescarTagsIdentidad();
+
     const filter = {
       erpLinks: {
         $elemMatch: {
@@ -2431,6 +2654,11 @@ async function _syncErpKoreJob(auth0Sub, jobId, fechaInicio, fechaFin) {
 async function _recomputeErpKoreJob(auth0Sub, jobId, fechaInicio, fechaFin, dryRun = false) {
   syncCurrentJobId = jobId;
   try {
+    // conciliacion-manual-cxc-tags-identidad (PR2, gap de PR1): mismo motivo que
+    // _syncErpKoreJob arriba — este job también corre matching por tag de identidad
+    // (_montoSaldoLinkPorMovimiento más abajo).
+    await refrescarTagsIdentidad();
+
     const filter = {
       erpLinks: {
         $elemMatch: {
@@ -2987,6 +3215,118 @@ function _generarExcelRecomputeErpKore(detalles) {
 
   return wb.xlsx.writeBuffer();
 }
+
+// Tope del preview GET /cxc-abonos (design.md, "Architecture Decisions", "Preview timeout"):
+// el modal "Vincular CxC" espera esta respuesta con el usuario mirando la pantalla — un
+// `withTimeout` acotado evita que una Kore lenta/caída cuelgue el modal indefinidamente. La
+// llamada de Kore que sigue colgada de fondo se acepta (JS no puede abortar una promesa en
+// curso, ver with-timeout.js) — nunca se usan sus datos si llega tarde.
+const PREVIEW_CXC_ABONOS_TIMEOUT_MS = 20_000;
+
+// Núcleo async del preview — reconsulta Kore EN VIVO (mismo _sincronizarConRetry + reintento
+// de spillover de fin de mes que ya usan /cuenta-por-serie-folio y
+// POST /erp-links/:erpId/refrescar) y arma el desglose + sugerencia, SIN GUARDAR NADA
+// (design.md: "The PUT never calls Kore for inference" — este preview es de solo lectura).
+// `mov` es el documento BankMovement ya resuelto por la ruta (numeroAutorizacion/folio/
+// deposito/retiro, los mismos campos que ya usa _perteneceAEsteMovimiento/
+// _montoSaldoLinkPorMovimiento para el resto del archivo).
+async function _previewCxcAbonos(serieExterna, folioExterno, mov) {
+  const rango = _rangoDesdeFollo(folioExterno);
+  if (!rango) return { estado: 'cxc_no_encontrada', sugerencia: null, movimientos: [] };
+
+  let raw;
+  try {
+    ({ raw } = await withTimeout(
+      (async () => {
+        let resultado = await _sincronizarConRetry({
+          serieExterna, folioExterno, fechaDesde: rango.fechaDesde, fechaHasta: rango.fechaHasta,
+        });
+        if (resultado.raw.length === 0) {
+          const spillover = _rangoSpilloverSiguienteMes(folioExterno);
+          if (spillover) {
+            await _sleep(SYNC_DELAY_MS);
+            const retryRes = await _sincronizarConRetry({
+              serieExterna, folioExterno, fechaDesde: spillover.fechaDesde, fechaHasta: spillover.fechaHasta,
+            });
+            if (retryRes.raw.length > 0) resultado = retryRes;
+          }
+        }
+        return resultado;
+      })(),
+      PREVIEW_CXC_ABONOS_TIMEOUT_MS,
+      'GET /erp/cxc-abonos',
+    ));
+  } catch {
+    // Cualquier falla acá (timeout del withTimeout, o _sincronizarConRetry agotando sus
+    // propios reintentos de 429/503 y lanzando) es indistinguible desde este preview: Kore
+    // no respondió a tiempo con algo utilizable — design.md: "On timeout or error, return
+    // 200 estado:'kore_no_disponible'" (nunca un 5xx: la UI debe poder ofrecer selección
+    // manual sin que el modal se rompa).
+    return { estado: 'kore_no_disponible', sugerencia: null, movimientos: [] };
+  }
+
+  const raw0 = raw.find(c => String(c.folioExterno) === folioExterno && String(c.serieExterna) === serieExterna) ?? raw[0] ?? null;
+  if (!raw0) return { estado: 'cxc_no_encontrada', sugerencia: null, movimientos: [] };
+
+  // movimientos[]: mismo shape que _movimientosKoreDesde (persistido en erpLinks[].movimientosKore),
+  // renombrando koreId -> key (design.md, Interfaces/Contracts: "Preview response") y agregando
+  // esPropio (¿matchea el Aut/Numo/Num Recibo de ESTE movimiento bancario?) — señal que el
+  // frontend usa para resaltar las filas que la auto-inferencia ya reconoce como propias,
+  // incluso en estado 'ambigua'/'sin_coincidencia' donde no hay sugerencia precargada.
+  const movimientos = _movimientosKoreDesde(raw0).map(m => ({
+    key: m.koreId, fecha: m.fecha, total: m.total, serie: m.serie, folio: m.folio,
+    formasPago: m.formasPago,
+    esPropio: m.formasPago.some(fp => _perteneceAEsteMovimiento(fp, mov)),
+  }));
+
+  const { estado, sugerencia } = _previewEstadoYSugerencia(raw0, mov);
+  return { estado, sugerencia, movimientos };
+}
+
+// GET /api/erp/cxc-abonos — preview de solo lectura (conciliacion-manual-cxc-tags-identidad,
+// PR2, Phase 3): se llama mientras el modal "Vincular CxC" está abierto, ANTES de que el
+// usuario confirme nada — reconsulta Kore en vivo para la CxC puntual (serie+folioExterno),
+// corre la auto-inferencia por tag de identidad YA EXISTENTE (_montoSaldoLinkPorMovimiento/
+// _perteneceAEsteMovimiento, PR1) y devuelve el desglose completo de movimientos/abonos +
+// la sugerencia (si hay match confiable), más la selección YA GUARDADA de una vinculación
+// previa para esta misma serie/folio (reopen). NUNCA escribe nada — el PUT
+// /movements/:id/erp-ids (bank.service.js#setErpIds/cleanLinks) sigue siendo la única vía de
+// persistencia, con lo que el usuario confirmó/editó desde este preview.
+// Mismo permiso de lectura que GET /cuentas-pendientes (banks:erp:read) — es una consulta,
+// no una acción privilegiada.
+router.get('/cxc-abonos', authenticate, permit(PERMISSIONS.BANKS_ERP_READ), asyncHandler(async (req, res) => {
+  const serieExterna = (req.query.serie ?? '').toString().trim();
+  const folioExterno = (req.query.folioExterno ?? '').toString().trim();
+  const movementId   = (req.query.movementId ?? '').toString().trim();
+  if (!serieExterna || !folioExterno || !movementId) {
+    return res.status(400).json({ error: 'Se requiere serie, folioExterno y movementId.' });
+  }
+
+  const mov = await BankMovement.findById(movementId).lean();
+  if (!mov) return res.status(404).json({ error: 'No se encontró el movimiento bancario indicado.' });
+
+  // Config-first, igual que el resto de los puntos de entrada de matching (job de sync,
+  // job de recompute, reversión) — design.md, "Config access in sync hot loops": "Async
+  // refrescarTagsIdentidad() runs at entry points (sync job, recompute job, reversion,
+  // preview)". Nunca tira (ver refrescarTagsIdentidad arriba).
+  await refrescarTagsIdentidad();
+
+  const resultado = await _previewCxcAbonos(serieExterna, folioExterno, mov);
+
+  // Reopen (design.md, Requirement "Reopen Preselects Saved Selection"): si esta misma
+  // serie/folioExterno YA estaba vinculada a este movimiento (con una selección confirmada
+  // en un PUT anterior), se premarcan esas mismas claves — independiente de si Kore respondió
+  // esta vez (incluso en kore_no_disponible/cxc_no_encontrada, el frontend puede seguir
+  // mostrando qué había elegido el usuario la vez pasada).
+  const linkExistente = (mov.erpLinks ?? []).find(
+    l => String(l.serie) === serieExterna && String(l.folioExterno) === folioExterno,
+  );
+
+  res.json({
+    ...resultado,
+    abonosSeleccionadosKore: linkExistente?.abonosSeleccionadosKore ?? [],
+  });
+}));
 
 // POST /api/erp/erp-links/:erpId/refrescar — refresca UNA sola CxC contra Kore bajo
 // demanda (fuera del ciclo de sync/recompute), pensado para llamarse desde el frontend
@@ -3743,6 +4083,11 @@ async function runRecuperarFolioFiscalAutomatico() {
 
 router.runRecuperarFolioFiscalAutomatico = runRecuperarFolioFiscalAutomatico;
 router._recuperarFolioFiscalJob          = _recuperarFolioFiscalJob;
+// Exportados para test directo (conciliacion-manual-cxc-tags-identidad, PR2, gap de PR1) —
+// mismo criterio que _recuperarFolioFiscalJob arriba, ver
+// erp.routes.recuperarFolioFiscal.test.js.
+router._syncErpKoreJob                   = _syncErpKoreJob;
+router._recomputeErpKoreJob              = _recomputeErpKoreJob;
 
 // obtenerSesionCaja/aplicarCobroOperacion(Multiple)/obtenerCuentasKore/KoreCajaError
 // ya NO se re-exportan aquí — collection-request.service.js las importa
@@ -3757,6 +4102,9 @@ router._sincronizarConRetry         = _sincronizarConRetry;
 router._movimientosKoreDesde        = _movimientosKoreDesde;
 router._montoSaldoLink              = _montoSaldoLink;
 router._montoSaldoLinkPorMovimiento = _montoSaldoLinkPorMovimiento;
+router._previewEstadoYSugerencia    = _previewEstadoYSugerencia;
+router._detectarLineaMultiDepositoPropia = _detectarLineaMultiDepositoPropia;
+router._previewCxcAbonos            = _previewCxcAbonos;
 router._aportesPorErpIdCronologico  = _aportesPorErpIdCronologico;
 router._esFormaPagoBancariaKore     = _esFormaPagoBancariaKore;
 router._montoSaldoLinkPorAutorizacion = _montoSaldoLinkPorAutorizacion;
@@ -3771,5 +4119,20 @@ router._backfillFormasPagoYFolioFiscal   = _backfillFormasPagoYFolioFiscal;
 router._folioFiscalDentroDeVentanaReintento = _folioFiscalDentroDeVentanaReintento;
 router._resolverCuentaDesdeCfdiLiquidado    = _resolverCuentaDesdeCfdiLiquidado;
 router.SYNC_DELAY_MS                = SYNC_DELAY_MS;
+
+// conciliacion-manual-cxc-tags-identidad (PR1, Phase 2.5): config loader + funciones de
+// matching de tags, re-expuestas para tests unitarios y para diag-retencion-cancela-
+// aporte.js (PR3, que hoy mantiene copias locales de estas mismas funciones y pasará a
+// importarlas de acá). _setTagsIdentidadParaTest/_entradasTagsIdentidadParaTest son SOLO
+// para tests.
+router.claveTagsIdentidad           = claveTagsIdentidad;
+router._claveTagsIdentidad          = claveTagsIdentidad;
+router.refrescarTagsIdentidad       = refrescarTagsIdentidad;
+router._refrescarTagsIdentidad      = refrescarTagsIdentidad;
+router._tieneTagIdentidadPropia     = _tieneTagIdentidadPropia;
+router._perteneceAEsteMovimiento    = _perteneceAEsteMovimiento;
+router._esLineaMultiDeposito        = _esLineaMultiDeposito;
+router._setTagsIdentidadParaTest    = _setTagsIdentidadParaTest;
+router._entradasTagsIdentidadParaTest = _entradasTagsIdentidadParaTest;
 
 module.exports = router;

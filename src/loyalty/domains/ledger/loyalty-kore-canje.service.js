@@ -49,7 +49,7 @@
  * dígitos), mismo criterio que el resto del módulo de recuperación.
  */
 
-const { LoyaltyCard, LoyaltySecurityEvent } = require('../../../shared/models/postgres');
+const { LoyaltyCard, LoyaltySecurityEvent, LoyaltyWhatsappDeliveryStatus } = require('../../../shared/models/postgres');
 const { BadRequestError, NotFoundError, UnprocessableError } = require('../../../shared/errors/AppError');
 const {
   generarCodigoRecuperacion, hashCodigo, compararCodigo, DUMMY_CODIGO_HASH,
@@ -79,13 +79,25 @@ function _maskTelefono(telefono) {
 /** Auditoría append-only (LoyaltySecurityEvent) — fire-and-forget, mismo criterio que
  *  loyalty-recovery.service.js#_registrarEvento: un fallo al auditar nunca debe romper el flujo
  *  real de un canje en caja. */
-async function _registrarEvento(tipo, resultado, motivo, telefono) {
+async function _registrarEvento(tipo, resultado, motivo, telefono, wamid) {
   try {
-    await LoyaltySecurityEvent.create({
-      tipo, resultado, motivo: motivo ?? null, telefono: telefono || null, ip: null,
-    });
+    const datos = { tipo, resultado, motivo: motivo ?? null, telefono: telefono || null, ip: null };
+    // `wamid` (2026-11-30): mismo criterio que loyalty-recovery.service.js — solo se setea cuando
+    // el llamador lo pasa explícitamente (envío real con éxito).
+    if (wamid !== undefined) datos.wamid = wamid;
+    await LoyaltySecurityEvent.create(datos);
   } catch (err) {
     logger.error(`[loyalty-kore-canje] No se pudo registrar evento de auditoría (tipo=${tipo}, resultado=${resultado}): ${err.message}`);
+  }
+}
+
+/** Fire-and-forget (mismo criterio que _registrarEvento): solo se llama cuando el envío real tuvo
+ *  éxito Y Meta devolvió un wamid — ver otp-envio.adapter.js. */
+async function _registrarEstadoEntregaInicial(wamid, telefono) {
+  try {
+    await LoyaltyWhatsappDeliveryStatus.create({ wamid, estado: 'enviado', telefono: telefono || null });
+  } catch (err) {
+    logger.error(`[loyalty-kore-canje] No se pudo registrar estado de entrega inicial (wamid=${wamid}): ${err.message}`);
   }
 }
 
@@ -129,11 +141,16 @@ async function solicitarCodigoCanje(telefono) {
   // la base — mismo gate exacto que `codigoDev` más abajo. Remover cuando el envío real esté activo.
   const sufijoCodigoDebug = process.env.NODE_ENV !== 'production' ? ` codigo=${codigo}` : '';
   logger.info(`[loyalty-kore-canje] Código de canje generado tel=${_maskTelefono(telefonoStr)}${sufijoCodigoDebug}`);
-  _registrarEvento('solicitud_codigo_canje', 'exito', null, telefonoStr);
 
   // Envío del código (ver docstring del archivo y otp-envio.adapter.js) — nunca lanza, una falla
   // del proveedor real (o del simulado, que no debería fallar nunca) no debe romper este flujo.
-  await otpEnvioAdapter.enviarCodigo({ telefono: telefonoStr, codigo });
+  // Se espera ANTES de registrar el evento de auditoría (2026-11-30) para poder adjuntarle el
+  // `wamid` real de Meta — ver _registrarEvento/_registrarEstadoEntregaInicial arriba.
+  const envioResultado = await otpEnvioAdapter.enviarCodigo({ telefono: telefonoStr, codigo });
+  _registrarEvento('solicitud_codigo_canje', 'exito', null, telefonoStr, envioResultado.wamid);
+  if (envioResultado.enviado && envioResultado.wamid) {
+    _registrarEstadoEntregaInicial(envioResultado.wamid, telefonoStr);
+  }
 
   const respuesta = { mensaje: 'Código enviado' };
   // Fuera de producción, el código viaja en la respuesta para poder probar el flujo completo sin

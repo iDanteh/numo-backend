@@ -6,27 +6,68 @@
 
 jest.mock('../../../shared/models/postgres', () => ({
   LoyaltySecurityEvent: { findAndCountAll: jest.fn() },
+  LoyaltyWhatsappDeliveryStatus: { findAll: jest.fn() },
 }));
 
 const { Op } = require('sequelize');
-const { LoyaltySecurityEvent } = require('../../../shared/models/postgres');
+const { LoyaltySecurityEvent, LoyaltyWhatsappDeliveryStatus } = require('../../../shared/models/postgres');
 const { listarEventosSeguridad } = require('./loyalty-security-event.service');
 
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+  jest.clearAllMocks();
+  // Default: ningún evento trae wamid — la mayoría de los tests no ejercitan el estado de
+  // entrega (ver describe dedicado más abajo), así que no deberían disparar la segunda query.
+  LoyaltyWhatsappDeliveryStatus.findAll.mockResolvedValue([]);
+});
 
 describe('listarEventosSeguridad', () => {
-  test('sin filtros, devuelve los últimos eventos con el límite default (100)', async () => {
+  test('sin filtros, devuelve los últimos eventos con el límite default (100), sin wamid → estadoEntrega null y sin consultar LoyaltyWhatsappDeliveryStatus', async () => {
     LoyaltySecurityEvent.findAndCountAll.mockResolvedValue({ count: 3, rows: [{ id: 1 }, { id: 2 }, { id: 3 }] });
 
     const resultado = await listarEventosSeguridad();
 
-    expect(resultado).toEqual({ total: 3, eventos: [{ id: 1 }, { id: 2 }, { id: 3 }] });
+    expect(resultado).toEqual({
+      total: 3,
+      eventos: [
+        { id: 1, estadoEntrega: null, codigoErrorEntrega: null },
+        { id: 2, estadoEntrega: null, codigoErrorEntrega: null },
+        { id: 3, estadoEntrega: null, codigoErrorEntrega: null },
+      ],
+    });
+    expect(LoyaltyWhatsappDeliveryStatus.findAll).not.toHaveBeenCalled();
     expect(LoyaltySecurityEvent.findAndCountAll).toHaveBeenCalledWith(expect.objectContaining({
       where: {},
       order: [['createdAt', 'DESC']],
       limit: 100,
       offset: 0,
     }));
+  });
+
+  test('evento con wamid y estado de entrega registrado: lo adjunta por fila', async () => {
+    LoyaltySecurityEvent.findAndCountAll.mockResolvedValue({
+      count: 2,
+      rows: [{ id: 1, wamid: 'wamid.a' }, { id: 2, wamid: null }],
+    });
+    LoyaltyWhatsappDeliveryStatus.findAll.mockResolvedValue([
+      { wamid: 'wamid.a', estado: 'delivered', codigoError: null },
+    ]);
+
+    const resultado = await listarEventosSeguridad();
+
+    expect(resultado.eventos).toEqual([
+      { id: 1, wamid: 'wamid.a', estadoEntrega: 'delivered', codigoErrorEntrega: null },
+      { id: 2, wamid: null, estadoEntrega: null, codigoErrorEntrega: null },
+    ]);
+    expect(LoyaltyWhatsappDeliveryStatus.findAll).toHaveBeenCalledWith({ where: { wamid: ['wamid.a'] } });
+  });
+
+  test('wamid sin ningún estado de entrega recibido todavía: estadoEntrega null', async () => {
+    LoyaltySecurityEvent.findAndCountAll.mockResolvedValue({ count: 1, rows: [{ id: 1, wamid: 'wamid.sin-webhook' }] });
+    LoyaltyWhatsappDeliveryStatus.findAll.mockResolvedValue([]);
+
+    const resultado = await listarEventosSeguridad();
+
+    expect(resultado.eventos[0]).toEqual({ id: 1, wamid: 'wamid.sin-webhook', estadoEntrega: null, codigoErrorEntrega: null });
   });
 
   test('filtra por teléfono, tipo y resultado', async () => {

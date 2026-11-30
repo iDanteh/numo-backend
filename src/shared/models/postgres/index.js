@@ -47,6 +47,7 @@ const LoyaltyKoreFormaPago    = require('./LoyaltyKoreFormaPago');
 const LoyaltyKoreNivel        = require('./LoyaltyKoreNivel');
 const LoyaltyKoreVentaFallida = require('./LoyaltyKoreVentaFallida');
 const LoyaltyKoreVentaLog     = require('./LoyaltyKoreVentaLog');
+const LoyaltyWhatsappDeliveryStatus = require('./LoyaltyWhatsappDeliveryStatus');
 const PolizaAuditLog    = require('./PolizaAuditLog');
 
 // ── Asociaciones ──────────────────────────────────────────────────────────────
@@ -679,6 +680,15 @@ async function syncModels() {
   // Auditoría append-only del flujo OTP de la ruta pública de consulta
   // (2026-10-26, ver LoyaltySecurityEvent.js) — tabla nueva sin FKs.
   await LoyaltySecurityEvent.sync({ force: false });
+  // Columna `wamid` (2026-11-30, webhook de estado de entrega de Meta) — `sync({force:false})`
+  // NUNCA altera una tabla que ya existe, mismo patrón idempotente que el resto de este archivo.
+  await LoyaltySecurityEvent.sequelize.query(`
+    ALTER TABLE loyalty_security_events
+      ADD COLUMN IF NOT EXISTS wamid VARCHAR(100)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN wamid (loyalty_security_events):', e.message));
+  // Estado de entrega real de WhatsApp (2026-11-30, ver LoyaltyWhatsappDeliveryStatus.js) — tabla
+  // nueva sin FKs, se actualiza (a diferencia de LoyaltySecurityEvent).
+  await LoyaltyWhatsappDeliveryStatus.sync({ force: false });
 
   // Catálogos de Kore (conceptos/formas de pago) espejados para configurar qué
   // ventas acumulan puntos (2026-10-26, ver LoyaltyKoreConcepto/
@@ -948,4 +958,4 @@ async function syncModels() {
   `).catch(e => console.warn('[syncModels] ADD COLUMN canje_codigo_* (loyalty_cards):', e.message));
 }
 
-module.exports = { User, BankConfig, BankRule, AccountPlan, Entity, PeriodoFiscal, CierreMesHistorico, ReportePorFacturar, Permission, Role, Poliza, PolizaMovimiento, CfdiMappingRule, CentroCosto, Terminal, ClienteCatalogo, CobroSucursalPendiente, CobroSucursalPendienteCobranza, Notificacion, ConfigSection, GlobalConfig, ConfigAuditLog, PolizaAuditLog, LoyaltyCard, LoyaltyPointsLedger, LoyaltyTierHistory, LoyaltyCardAuditLog, LoyaltyAdjustmentReason, LoyaltyPendingEnrollment, LoyaltyPromotion, LoyaltySecurityEvent, LoyaltyKoreConcepto, LoyaltyKoreFormaPago, LoyaltyKoreNivel, LoyaltyKoreVentaFallida, LoyaltyKoreVentaLog, syncModels };
+module.exports = { User, BankConfig, BankRule, AccountPlan, Entity, PeriodoFiscal, CierreMesHistorico, ReportePorFacturar, Permission, Role, Poliza, PolizaMovimiento, CfdiMappingRule, CentroCosto, Terminal, ClienteCatalogo, CobroSucursalPendiente, CobroSucursalPendienteCobranza, Notificacion, ConfigSection, GlobalConfig, ConfigAuditLog, PolizaAuditLog, LoyaltyCard, LoyaltyPointsLedger, LoyaltyTierHistory, LoyaltyCardAuditLog, LoyaltyAdjustmentReason, LoyaltyPendingEnrollment, LoyaltyPromotion, LoyaltySecurityEvent, LoyaltyKoreConcepto, LoyaltyKoreFormaPago, LoyaltyKoreNivel, LoyaltyKoreVentaFallida, LoyaltyKoreVentaLog, LoyaltyWhatsappDeliveryStatus, syncModels };

@@ -99,6 +99,14 @@ const bankMovementSchema = new mongoose.Schema({
           // ni ningún otro campo; ver _montoSaldoLink en erp.routes.js, que sigue basándose
           // solo en `total`). Se pisa completo en cada corrida junto con el resto de
           // movimientosKore — no es una bitácora acumulativa como desglosePorFormaPago.
+          // koreId — conciliacion-manual-cxc-tags-identidad (2026-11-27): `movimientos[].id`
+          // crudo de Kore para esta línea del kardex (disponible desde 2026-09-10, ver
+          // _aportesPorErpIdCronologico). Aditivo — se llena desde _movimientosKoreDesde junto
+          // con el resto de movimientosKore; sirve de `key` estable para que el frontend
+          // premarque la selección manual guardada en abonosSeleccionadosKore (más abajo) al
+          // reabrir el modal "Vincular CxC". String(m.id) — null si Kore no trae `id` para
+          // esta línea (kardex antiguo).
+          koreId: { type: String, default: null },
           formasPago: {
             type: [{
               formaPagoId:          { type: String, default: null },
@@ -117,12 +125,35 @@ const bankMovementSchema = new mongoose.Schema({
         }],
         default: [],
       },
-      // Monto real aportado por esta CxC a saldoErp — solo se calcula cuando Kore confirma
-      // saldoActual===0 (CxC saldada) Y el vínculo fue hecho por un humano (los vínculos de
-      // motores automáticos se cierran igual, ver conciliacionFinalizadaAt, pero nunca aportan
-      // aquí). Suma solo movimientos con forma de pago bancaria real — transferencia, cheque,
-      // depósito en efectivo — nunca formasPago[].monto (ver _montoSaldoLink en erp.routes.js).
+      // Monto real aportado por esta CxC a saldoErp. Para vínculos de motor automático
+      // (origen distinto de humano) se calcula por autorización bancaria (ver
+      // _montoSaldoLinkPorAutorizacion); para vínculos humanos, por _montoSaldoLinkPorMovimiento
+      // una vez que Kore confirma saldoActual===0 (CxC saldada) — ver conciliacionFinalizadaAt.
+      // Corrección (2026-11-27): este campo suma TODAS las formas de pago (transferencia,
+      // efectivo, cheque, tarjeta, etc.), igual que saldoPagadoTotal — el comentario anterior
+      // ("solo formas de pago bancarias, nunca formasPago[].monto") describía el criterio
+      // bancario-only que tenía el _montoSaldoLink original ANTES del cambio del 2026-07-17,
+      // ya deprecado (ver _montoSaldoLinkBancario en erp.routes.js). Desde la feature de
+      // vinculación manual con tags de identidad configurables, también puede llegar
+      // directamente del PUT /movements/:id/erp-ids (client-supplied, sanitizado en
+      // bank.service.js#cleanLinks) cuando aporteFuente es 'kore-tag' o 'seleccion-manual'.
       saldoErpAportado: { type: Number, default: null },
+      // Selección de pagos Kore confirmada para este link — conciliacion-manual-cxc-tags-
+      // identidad (2026-11-27). Guarda las `key` (ver movimientosKore[].koreId, con fallback
+      // `${serie}-${folio}`) de las entradas de movimientosKore que el usuario eligió (o que
+      // la inferencia por tag preseleccionó y el usuario confirmó) al vincular manualmente
+      // esta CxC — permite premarcar esa misma selección si se reabre el modal más adelante.
+      // Nunca se usa para RECALCULAR saldoErpAportado/saldoPagadoTotal (esos siguen viniendo
+      // del PUT ya sanitizado) — es solo el rastro de qué líneas eligió el usuario.
+      abonosSeleccionadosKore: { type: [String], default: [] },
+      // Procedencia del monto confirmado en este link — conciliacion-manual-cxc-tags-identidad
+      // (2026-11-27): 'kore-tag' cuando el PUT llegó con el resultado de la inferencia
+      // automática por tag de identidad (confirmada o editada por el usuario); 'seleccion-
+      // manual' cuando el usuario eligió los pagos a mano (sin match confiable). null para
+      // links que nunca pasaron por este flujo (vínculos preexistentes, o resueltos por un
+      // motor automático). bank.service.js#cleanLinks solo acepta saldoErpAportado/
+      // abonosSeleccionadosKore del PUT cuando aporteFuente es uno de estos 2 valores.
+      aporteFuente: { type: String, enum: ['kore-tag', 'seleccion-manual', null], default: null },
       // Checkpoint de conciliación por CxC (job "Sync ERP-Kore"): se marca SOLO cuando Kore
       // confirma que la CxC ya está saldada (saldoActual===0) — ya no hay nada más que Kore
       // pueda reportar para ella, así que deja de reconsultarse. Mientras sea null (CxC
@@ -174,7 +205,10 @@ const bankMovementSchema = new mongoose.Schema({
     default: null,
   },
 
-  // Suma de erpLinks[].saldoErpAportado de los links ya finalizados; null cuando no hay vínculos
+  // Output de aplicarLogicaErp (bank.service.js) — por link: saldoPagadoTotal ?? saldoPagado
+  // ?? (saldoActual>0 ? saldoActual : total). _syncErpKoreJob/_recomputeErpKoreJob
+  // (erp.routes.js) lo sobreescriben con la suma de saldoErpAportado ?? saldoPagadoTotal de
+  // todos los links cuando alguno tiene una contribución determinada. null = sin vínculos.
   saldoErp: { type: Number, default: null },
 
   // Última vez que saldoErp se sincronizó contra el ERP externo

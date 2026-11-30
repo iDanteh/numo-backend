@@ -51,7 +51,9 @@ const configService = require('../domains/config/loyalty-config.service');
 // es una decisión de mantenimiento de este adapter, no una config operativa del día a día, mismo
 // criterio que WHATSAPP_GRAPH_VERSION no vive en GlobalConfig en ningún otro cliente de este
 // repo (ver loyalty-kore-monedero.client.js, las URLs sí son config pero las versiones de API no).
-const WHATSAPP_GRAPH_VERSION = 'v21.0';
+// Bump 2026-11-30: v21.0 fue marcada deprecada por Meta (ver memoria del pendiente) — Meta la
+// sigue auto-actualizando por ahora, pero conviene no depender de eso indefinidamente.
+const WHATSAPP_GRAPH_VERSION = 'v27.0';
 const WHATSAPP_TIMEOUT_MS = 10000;
 
 // Código de país de México — los teléfonos en Numo se guardan como 10 dígitos planos sin código
@@ -108,14 +110,19 @@ async function _enviarWhatsapp(telefono, codigo) {
   const payload = _armarPayloadWhatsapp(telefono, codigo, cfg);
 
   try {
-    await axios.post(url, payload, {
+    const response = await axios.post(url, payload, {
       headers: {
         Authorization: `Bearer ${cfg.token}`,
         'Content-Type': 'application/json',
       },
       timeout: WHATSAPP_TIMEOUT_MS,
     });
-    return { enviado: true };
+    // `message id` (wamid) — único dato que permite correlacionar el webhook de estado de entrega
+    // de Meta (sent/delivered/read/failed, ver loyalty-whatsapp-webhook.routes.js) con ESTE envío.
+    // `?? null` defensivo: nunca observado ausente en la API real, pero un payload inesperado acá
+    // no debe romper un envío que Meta ya aceptó.
+    const wamid = response?.data?.messages?.[0]?.id ?? null;
+    return { enviado: true, wamid };
   } catch (err) {
     // Nunca filtrar detalle interno (token, payload, stack completo de la respuesta de Meta) al
     // llamador público — se loguea completo acá, el caller solo recibe éxito/fracaso + un motivo

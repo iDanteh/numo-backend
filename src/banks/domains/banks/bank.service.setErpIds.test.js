@@ -174,6 +174,103 @@ describe('setErpIds — opts.guardSinVinculos (concurrencia, netpay-evaluacion.s
   });
 });
 
+// conciliacion-manual-cxc-tags-identidad (PR2, Phase 4.1): cleanLinks() es la ÚNICA puerta
+// de entrada por la que saldoErpAportado/abonosSeleccionadosKore pueden llegar del PUT
+// (client-supplied, ver design.md "Trust of amounts") — gateado por aporteFuente para que
+// NINGÚN otro caller existente (cobro-panel, Solicitudes de Cobro, Netpay, transferencias
+// de caja) que nunca manda aporteFuente pueda, ni por accidente, pisar saldoErpAportado con
+// un valor arbitrario del body.
+describe('setErpIds — cleanLinks: gating de saldoErpAportado/abonosSeleccionadosKore/aporteFuente', () => {
+  test('aporteFuente "kore-tag": persiste saldoErpAportado/abonosSeleccionadosKore tal cual', async () => {
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{
+        erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'kore-tag',
+        saldoErpAportado: 150.5, abonosSeleccionadosKore: ['123-456', '789-012'],
+      }],
+      { _id: 'user-1', role: 'admin' },
+    );
+
+    expect(updated.erpLinks[0]).toEqual(expect.objectContaining({
+      aporteFuente: 'kore-tag', saldoErpAportado: 150.5, abonosSeleccionadosKore: ['123-456', '789-012'],
+    }));
+  });
+
+  test('aporteFuente "seleccion-manual": persiste igual que "kore-tag"', async () => {
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'seleccion-manual', saldoErpAportado: 75, abonosSeleccionadosKore: ['111-222'] }],
+      { _id: 'user-1', role: 'admin' },
+    );
+
+    expect(updated.erpLinks[0]).toEqual(expect.objectContaining({
+      aporteFuente: 'seleccion-manual', saldoErpAportado: 75, abonosSeleccionadosKore: ['111-222'],
+    }));
+  });
+
+  test('sin aporteFuente (callers existentes: cobro-panel/Solicitudes de Cobro/Netpay/transferencias de caja): saldoErpAportado/abonosSeleccionadosKore se ignoran aunque el body los traiga', async () => {
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, saldoErpAportado: 999, abonosSeleccionadosKore: ['no-deberia-persistir'] }],
+      { _id: 'user-1', role: 'admin' },
+    );
+
+    expect(updated.erpLinks[0]).toEqual(expect.objectContaining({
+      aporteFuente: null, saldoErpAportado: null, abonosSeleccionadosKore: [],
+    }));
+  });
+
+  test('aporteFuente con valor arbitrario (no kore-tag/seleccion-manual): se trata como null, igual que sin aporteFuente', async () => {
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'otra-cosa', saldoErpAportado: 50 }],
+      { _id: 'user-1', role: 'admin' },
+    );
+
+    expect(updated.erpLinks[0]).toEqual(expect.objectContaining({
+      aporteFuente: null, saldoErpAportado: null, abonosSeleccionadosKore: [],
+    }));
+  });
+
+  test('aporteFuente válido pero saldoErpAportado negativo o no finito: se guarda null', async () => {
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'kore-tag', saldoErpAportado: -5 }],
+      { _id: 'user-1', role: 'admin' },
+    );
+
+    expect(updated.erpLinks[0].saldoErpAportado).toBeNull();
+  });
+
+  test('aporteFuente válido sin abonosSeleccionadosKore en el body: se guarda arreglo vacío (no undefined)', async () => {
+    const mov = fakeMov();
+    BankMovement.findById.mockReturnValue(fakeQuery(mov));
+
+    const updated = await bankService.setErpIds(
+      'mov-1',
+      [{ erpId: 'CXC-1', saldoActual: 0, aporteFuente: 'kore-tag', saldoErpAportado: 20 }],
+      { _id: 'user-1', role: 'admin' },
+    );
+
+    expect(updated.erpLinks[0].abonosSeleccionadosKore).toEqual([]);
+  });
+});
+
 describe('setErpIds — opts.session (multi-bank-movement, D5, comportamiento nuevo)', () => {
   test('con session: BankMovement.findById().session(session), mov.save({session}), emit DIFERIDO (no se llama)', async () => {
     const mov = fakeMov();

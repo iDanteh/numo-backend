@@ -10,6 +10,7 @@
 jest.mock('../../../shared/models/postgres', () => ({
   LoyaltyCard: { scope: jest.fn(), findOne: jest.fn() },
   LoyaltySecurityEvent: { create: jest.fn() },
+  LoyaltyWhatsappDeliveryStatus: { create: jest.fn() },
 }));
 jest.mock('../../shared/nip.util', () => ({
   generarNip: jest.fn(),
@@ -67,6 +68,7 @@ const {
 } = require('../../shared/nip.util');
 const { logger } = require('../../../shared/utils/logger');
 const otpEnvioAdapter = require('../../shared/otp-envio.adapter');
+const { LoyaltyWhatsappDeliveryStatus } = require('../../../shared/models/postgres');
 const ledgerService = require('../ledger/loyalty-ledger.service');
 const { registrarCambioTarjeta } = require('../cards/loyalty-card-audit.service');
 const configService = require('../config/loyalty-config.service');
@@ -279,6 +281,43 @@ describe('solicitarCodigo — envío del código vía otp-envio.adapter.js (2026
     const resultado = await solicitarCodigo(TELEFONO);
 
     expect(resultado).toEqual({ mensaje: expect.any(String), codigoDev: CODIGO_REAL });
+  });
+
+  // 2026-11-30 (webhook de estado de entrega de Meta): el wamid que devuelve el adapter se
+  // adjunta al evento de auditoría Y arranca el tracking de estado de entrega.
+  test('envío real con wamid: LoyaltySecurityEvent.create lleva el wamid Y se registra el estado inicial "enviado"', async () => {
+    const card = makeCard();
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+    otpEnvioAdapter.enviarCodigo.mockResolvedValue({ enviado: true, wamid: 'wamid.abc' });
+
+    await solicitarCodigo(TELEFONO, { ip: '10.0.0.9' });
+
+    expect(LoyaltySecurityEvent.create).toHaveBeenCalledWith({
+      tipo: 'solicitud_codigo', resultado: 'exito', motivo: null, telefono: TELEFONO, ip: '10.0.0.9',
+      wamid: 'wamid.abc',
+    });
+    expect(LoyaltyWhatsappDeliveryStatus.create).toHaveBeenCalledWith({
+      wamid: 'wamid.abc', estado: 'enviado', telefono: TELEFONO,
+    });
+  });
+
+  test('modo simulado (sin wamid): no registra estado de entrega ni agrega la clave wamid al evento', async () => {
+    const card = makeCard();
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+    // Default del beforeEach ({ enviado: true, simulado: true }, sin wamid) ya cubre este caso —
+    // se re-setea acá a propósito para que el test sea explícito, no implícito en el default.
+    otpEnvioAdapter.enviarCodigo.mockResolvedValue({ enviado: true, simulado: true });
+
+    await solicitarCodigo(TELEFONO, { ip: '10.0.0.9' });
+
+    expect(LoyaltySecurityEvent.create).toHaveBeenCalledWith({
+      tipo: 'solicitud_codigo', resultado: 'exito', motivo: null, telefono: TELEFONO, ip: '10.0.0.9',
+    });
+    expect(LoyaltyWhatsappDeliveryStatus.create).not.toHaveBeenCalled();
   });
 });
 

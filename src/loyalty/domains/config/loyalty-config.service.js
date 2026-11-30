@@ -342,8 +342,9 @@ async function obtenerOtpWhatsappConfig() {
   const claves = [
     'OTP_WHATSAPP_PHONE_NUMBER_ID', 'OTP_WHATSAPP_WABA_ID', 'OTP_WHATSAPP_TOKEN',
     'OTP_WHATSAPP_APP_SECRET', 'OTP_WHATSAPP_TEMPLATE_NOMBRE', 'OTP_WHATSAPP_TEMPLATE_IDIOMA',
+    'OTP_WHATSAPP_WEBHOOK_VERIFY_TOKEN',
   ];
-  const [phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma] = await Promise.all(
+  const [phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma, webhookVerifyToken] = await Promise.all(
     claves.map((clave) => globalConfigService.getValue(SECTION, clave).catch(() => null)),
   );
   return {
@@ -353,6 +354,10 @@ async function obtenerOtpWhatsappConfig() {
     appSecret: appSecret || null,
     templateNombre: templateNombre || OTP_WHATSAPP_TEMPLATE_NOMBRE_DEFAULT,
     templateIdioma: templateIdioma || OTP_WHATSAPP_TEMPLATE_IDIOMA_DEFAULT,
+    // Webhook de estado de entrega de Meta (2026-11-30, ver loyalty-whatsapp-webhook.routes.js) —
+    // valor elegido por Numo (no por Meta) para el handshake GET `hub.verify_token`. `esSecreto:true`
+    // mismo criterio que token/appSecret: no tiene valor filtrarlo en un GET/audit log.
+    webhookVerifyToken: webhookVerifyToken || null,
   };
 }
 
@@ -360,7 +365,7 @@ async function obtenerOtpWhatsappConfig() {
  *  presentes (`undefined` se omite), para poder cargar un dato a la vez a medida que Meta los
  *  vaya liberando (ej. hoy solo Phone Number ID, después el token, etc.). */
 async function guardarOtpWhatsappConfig({
-  phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma,
+  phoneNumberId, wabaId, token, appSecret, templateNombre, templateIdioma, webhookVerifyToken,
 } = {}, user) {
   const { usuarioId, usuarioNombre } = _userLabel(user);
   const base = { usuarioId, usuarioNombre };
@@ -382,6 +387,9 @@ async function guardarOtpWhatsappConfig({
   }
   if (templateIdioma !== undefined) {
     await globalConfigService.setValue(SECTION, 'OTP_WHATSAPP_TEMPLATE_IDIOMA', String(templateIdioma ?? '').trim(), { tipo: 'texto', ...base });
+  }
+  if (webhookVerifyToken !== undefined) {
+    await globalConfigService.setValue(SECTION, 'OTP_WHATSAPP_WEBHOOK_VERIFY_TOKEN', String(webhookVerifyToken ?? '').trim(), { tipo: 'texto', esSecreto: true, ...base });
   }
 
   return obtenerOtpWhatsappConfig();

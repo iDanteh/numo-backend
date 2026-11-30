@@ -48,6 +48,12 @@ describe('LoyaltySecurityEvent — modelo Sequelize (loyalty_security_events)', 
     expect(attr.defaultValue).toBeDefined();
   });
 
+  test('wamid: STRING(100) nullable (solo solicitud_codigo/solicitud_codigo_canje con envío real, 2026-11-30)', () => {
+    const attr = LoyaltySecurityEvent.getAttributes().wamid;
+    expect(attr.type.options.length).toBe(100);
+    expect(attr.allowNull).toBe(true);
+  });
+
   test('índices por telefono e ip', () => {
     const indexNames = LoyaltySecurityEvent.options.indexes.map((i) => i.name);
     expect(indexNames).toContain('loyalty_security_events_telefono');

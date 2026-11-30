@@ -21,7 +21,7 @@
  */
 
 const { Op } = require('sequelize');
-const { LoyaltySecurityEvent } = require('../../../shared/models/postgres');
+const { LoyaltySecurityEvent, LoyaltyWhatsappDeliveryStatus } = require('../../../shared/models/postgres');
 const { BadRequestError } = require('../../../shared/errors/AppError');
 
 const LIMITE_DEFAULT = 100;
@@ -73,7 +73,35 @@ async function listarEventosSeguridad({
     offset: offsetFinal,
   });
 
-  return { total: count, eventos: rows };
+  const eventos = await _conEstadoEntrega(rows);
+  return { total: count, eventos };
+}
+
+/**
+ * Adjunta `estadoEntrega`/`codigoErrorEntrega` (ver LoyaltyWhatsappDeliveryStatus.js, webhook de
+ * estado de Meta) a cada evento que tenga un `wamid` (solo `solicitud_codigo`/
+ * `solicitud_codigo_canje` con envío real exitoso lo tienen) — `null` en el resto, incluidos
+ * eventos sin wamid y wamid sin ningún estado de entrega todavía recibido. Segunda query en vez de
+ * un JOIN de Sequelize: no hay una asociación real entre los 2 modelos (LoyaltySecurityEvent es
+ * append-only y nunca referencia la fila de entrega), y el universo de wamids por página es chico
+ * (acotado por `limit`), no justifica modelar la asociación solo para esto.
+ */
+async function _conEstadoEntrega(rows) {
+  const wamids = [...new Set(rows.map((r) => r.wamid).filter(Boolean))];
+  let mapaEntrega = new Map();
+  if (wamids.length > 0) {
+    const entregas = await LoyaltyWhatsappDeliveryStatus.findAll({ where: { wamid: wamids } });
+    mapaEntrega = new Map(entregas.map((e) => [e.wamid, e]));
+  }
+
+  return rows.map((evento) => {
+    const entrega = evento.wamid ? mapaEntrega.get(evento.wamid) : null;
+    return {
+      ...evento,
+      estadoEntrega:      entrega ? entrega.estado : null,
+      codigoErrorEntrega: entrega ? entrega.codigoError : null,
+    };
+  });
 }
 
 module.exports = { listarEventosSeguridad };

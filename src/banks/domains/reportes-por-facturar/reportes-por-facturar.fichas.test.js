@@ -414,3 +414,20 @@ test('_mostradorKoreEfectivo: global propia el día de sus ventas, total menos l
   expect(filas.map(f => f.mostradorKoreEfectivo)).toEqual([850, 0]);
   expect(erp.obtenerDesglosesCobroPorFactura).toHaveBeenCalledTimes(1);
 });
+
+// 2026-11-30 (pedido del usuario, CEDIS 21-nov): hoja CONTADO FACTURADO = efectivo del día con factura
+// individual; ni globales, ni PPD (cobranza), ni otras sucursales, ni cobrado días anteriores.
+test('_contadoFacturado: solo efectivo del día con factura individual', () => {
+  const filas = [{ serie: 'A0', dia: '2026-11-21' }, { serie: 'A0', dia: '2026-11-22' }];
+  const detalle = [
+    { serie: 'A0', dia: '2026-11-21', concepto: 'efectivoFacturado', factura: 'A0-1', esGlobal: false, importe: 476.69 },
+    { serie: 'A0', dia: '2026-11-21', concepto: 'consignacionFacturada', factura: 'A0-2', esGlobal: false, importe: 13800.07 },
+    { serie: 'A0', dia: '2026-11-21', concepto: 'consignacionFacturada', factura: 'A0-G', esGlobal: true, importe: 999 },
+    { serie: 'A0', dia: '2026-11-21', concepto: 'cobranzaEfectivo', factura: 'A0-3', esGlobal: false, importe: 50 },
+    { serie: 'A0', dia: '2026-11-21', concepto: 'cobroOtraSucursal', factura: 'B0-4', esGlobal: false, importe: 70 },
+    { serie: 'A0', dia: '2026-11-21', concepto: 'efectivoFacturado', factura: 'A0-5', esGlobal: null, importe: 80 },
+    { serie: 'A0', dia: '2026-11-22', concepto: 'efectivoFacturado', factura: 'A0-6', esGlobal: false, importe: 10, cobradoEl: '2026-11-21' },
+  ];
+  fichas._contadoFacturado({ filas, detalle });
+  expect(filas.map(f => f.contadoFacturadoEfectivo)).toEqual([14276.76, 0]);
+});

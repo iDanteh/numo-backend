@@ -115,15 +115,15 @@ const _periodoDeFecha = (fecha, porDefecto) => {
 
 // ── Helper: derivar fechas de inicio/fin de un periodo ────────────────────────
 const derivarFechasERP = (ejercicio, periodo) => {
-  // Mes completo en hora de México (UTC-6): del día 1 00:00 MX al último día 23:59:59 MX.
-  // Antes fechaFin era el último día a las 06:00Z (= 00:00 MX) y el ERP filtra por
-  // FechaGeneracion → el último día del mes nunca se descargaba (30-nov-2026).
-  const mes      = String(periodo).padStart(2, '0');
-  const sigAnio  = periodo === 12 ? ejercicio + 1 : ejercicio;
-  const sigMes   = String(periodo === 12 ? 1 : periodo + 1).padStart(2, '0');
+  // OJO: el ERP ignora la hora — filtra por DÍA de FechaGeneracion (hora MX) con
+  // ambos extremos incluidos. Este rango ya cubre del día 1 al último día completo;
+  // poner fechaFin el día 1 del mes siguiente metería CFDIs de ese día en este
+  // periodo (verificado contra el ERP el 2026-12-01).
+  const mes       = String(periodo).padStart(2, '0');
+  const ultimoDia = new Date(Date.UTC(ejercicio, periodo, 0)).getUTCDate();
   return {
     fechaInicio: `${ejercicio}-${mes}-01T06:00:00Z`,
-    fechaFin:    `${sigAnio}-${sigMes}-01T05:59:59Z`,
+    fechaFin:    `${ejercicio}-${mes}-${String(ultimoDia).padStart(2, '0')}T06:00:00Z`,
   };
 };
 
@@ -2171,8 +2171,9 @@ let _jobERP               = null;
 let _jobComparacion       = null;
 
 // Días del mes nuevo en los que la nocturna vuelve a bajar también el mes anterior:
-// el día 1 el "mes actual" ya es el nuevo y las facturas del último día del mes
-// anterior (y las que se timbraron tarde) se quedaban sin descargar.
+// la nocturna corre de madrugada (antes de que se facture el día) y baja el "mes
+// actual"; el día 1 eso ya es el mes nuevo, así que lo facturado el último día del
+// mes anterior (y lo que Kore timbra tarde) nunca se descargaba solo (30-nov-2026).
 const DIAS_REPASO_MES_ANTERIOR = 3;
 
 const _mesAnteriorSiInicioDeMes = (ahora = new Date()) => {

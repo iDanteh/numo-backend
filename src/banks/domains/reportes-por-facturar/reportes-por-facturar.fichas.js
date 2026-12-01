@@ -720,14 +720,18 @@ function _sumar(montos, detalle, mov) {
   montos[mov.concepto] += mov._monto;
   if (!ENTRADAS.includes(mov.concepto) && !SIN_FACTURA.includes(mov.concepto)) return;
   // Resumen "Recibí efectivo" (2026-11-27): lo cobrado ESTE día por tipo; lo de días anteriores aparte.
+  let recibi = null;
   if (mov.cobradoEl) {
     if (ENTRADAS.includes(mov.concepto)) montos.recibidoDiasAnteriores += mov._monto;
   } else {
     const k = mov.concepto === 'cobranzaEfectivo' ? 'recibidoCobranza'
       : !mov.deJunta && (mov.concepto === 'cobroOtraSucursal' || mov.concepto === 'cobroOtraSucursalSinFactura') ? 'recibidoOtrasSucursales' : 'recibidoMostrador';
     montos[k] += mov._monto;
+    recibi = k;
   }
   const d = { dia: mov.dia, serie: mov.serie, concepto: mov.concepto, remision: mov.remision, factura: mov.factura, cobro: mov.cobro, fecha: mov.fecha, importe: mov.importe };
+  // Renglón de "Recibí efectivo" al que pertenece (2026-12-01, desglose con facturado sí/no).
+  if (recibi) d.recibi = recibi;
   if (mov.tipoVenta) d.tipoVenta = mov.tipoVenta;
   if (mov.saldoDespues != null) d.saldoDespues = mov.saldoDespues;
   if (mov.cobradoEl) d.cobradoEl = mov.cobradoEl;
@@ -789,7 +793,9 @@ function _clasificar({ facturada, cobro, info }) {
  * Una consulta a Kore por global (con caché); sin la global en NUMO no se cuenta.
  */
 async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
-  for (const f of filas) f.mostradorKoreEfectivo = 0;
+  // mostradorGlobales (2026-12-01, pedido del usuario: desglose de "Recibí efectivo"): cada global
+  // que suma en la caja, con su total, lo no efectivo y lo que queda.
+  for (const f of filas) { f.mostradorKoreEfectivo = 0; f.mostradorGlobales = []; }
   const candidatas = new Map(); // factura → cajas (serie + día) con cobros del día amparados por ella
   for (const d of detalle) {
     if (d.cobradoEl || d.saldoFavorDe) continue;
@@ -828,7 +834,10 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
     const diaGlobal = [...porDia].sort(([a, n], [b, m]) => m - n || b.localeCompare(a))[0]?.[0];
     const caja = cajas.find(x => x.dia === diaGlobal);
     const f = caja && filas.find(x => x.serie === caja.serie && x.dia === caja.dia);
-    if (f) f.mostradorKoreEfectivo = _r2(f.mostradorKoreEfectivo + totalDe.get(factura) - noEfectivo);
+    if (f) {
+      f.mostradorKoreEfectivo = _r2(f.mostradorKoreEfectivo + totalDe.get(factura) - noEfectivo);
+      f.mostradorGlobales.push({ factura, total: _r2(totalDe.get(factura)), noEfectivo: _r2(noEfectivo), efectivo: _r2(totalDe.get(factura) - noEfectivo) });
+    }
   }
   return avisos;
 }
@@ -844,7 +853,7 @@ function _contadoFacturado({ filas, detalle }) {
   for (const d of detalle) {
     if (d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false || !CONCEPTOS_CONTADO.has(d.concepto)) continue;
     const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
-    if (f) f.contadoFacturadoEfectivo = _r2(f.contadoFacturadoEfectivo + (Number(d.importe) || 0));
+    if (f) { f.contadoFacturadoEfectivo = _r2(f.contadoFacturadoEfectivo + (Number(d.importe) || 0)); d.recibi = 'contadoFacturadoEfectivo'; }
   }
 }
 

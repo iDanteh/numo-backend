@@ -3928,6 +3928,99 @@ router.post('/sync-erp-kore/reset-recompute', authenticate, permit('banks:admin'
   res.json({ ok: true, modo: 'puntual', folio: mov.folio, reiniciados });
 }));
 
+// POST backfill puntual — reconstruye `desglosePorFormaPago` reconsultando Kore, para links
+// de selección manual (conciliacion-manual-cxc-tags-identidad) creados ANTES del fix de
+// 2026-12-01 que lo completa desde el frontend (el PUT /movements/:id/erp-ids SOLO acepta
+// lo que el frontend manda — ver setErpIds en bank.service.js — así que un build viejo sin
+// ese fix deja `abonosSeleccionadosKore` guardado pero `desglosePorFormaPago: []` vacío).
+// Caso real confirmado: folio 062121. El dato sigue disponible en Kore (reconsultable por
+// serie+folioExterno), no hace falta desvincular/re-vincular nada.
+// Mismo criterio de "nunca pisa un desglose ya existente" que el resto de este archivo —
+// solo actúa sobre links con selección manual guardada (`abonosSeleccionadosKore` no vacío)
+// y SIN desglose todavía.
+router.post('/backfill-desglose-por-folio', authenticate, permit('banks:admin'), asyncHandler(async (req, res) => {
+  const { folio, erpId } = req.body;
+  if (!folio) return res.status(400).json({ error: 'Se requiere folio' });
+
+  const mov = await BankMovement.findOne({ folio: String(folio) });
+  if (!mov) return res.status(404).json({ error: `No existe un movimiento con folio ${folio}` });
+
+  const links = mov.erpLinks ?? [];
+  if (erpId && !links.some(l => String(l.erpId) === String(erpId))) {
+    return res.status(404).json({ error: 'erpId no encontrado en este movimiento' });
+  }
+
+  let actualizados = 0;
+  const detalle = [];
+
+  for (const link of links) {
+    if (erpId && String(link.erpId) !== String(erpId)) continue;
+    // Solo links con selección manual guardada y SIN desglose — nunca pisa un desglose ya existente.
+    if (!Array.isArray(link.abonosSeleccionadosKore) || link.abonosSeleccionadosKore.length === 0) continue;
+    if (Array.isArray(link.desglosePorFormaPago) && link.desglosePorFormaPago.length > 0) continue;
+    if (!link.serie || !link.folioExterno) continue;
+
+    const rango = _rangoDesdeFollo(link.folioExterno);
+    if (!rango) continue;
+
+    let raw;
+    try {
+      ({ raw } = await _sincronizarConRetry({
+        serieExterna: link.serie,
+        folioExterno: String(link.folioExterno),
+        fechaDesde:   rango.fechaDesde,
+        fechaHasta:   rango.fechaHasta,
+      }));
+      if (raw.length === 0) {
+        const spillover = _rangoSpilloverSiguienteMes(link.folioExterno);
+        if (spillover) {
+          await _sleep(SYNC_DELAY_MS);
+          const retryRes = await _sincronizarConRetry({
+            serieExterna: link.serie,
+            folioExterno: String(link.folioExterno),
+            fechaDesde:   spillover.fechaDesde,
+            fechaHasta:   spillover.fechaHasta,
+          });
+          if (retryRes.raw.length > 0) raw = retryRes.raw;
+        }
+      }
+    } catch {
+      detalle.push({ erpId: link.erpId, resultado: 'kore_no_disponible' });
+      continue;
+    }
+
+    const raw0 = raw[0];
+    if (!raw0) { detalle.push({ erpId: link.erpId, resultado: 'cxc_no_encontrada' }); continue; }
+
+    const movimientosKore = _movimientosKoreDesde(raw0);
+    const seleccionados = movimientosKore.filter(m => link.abonosSeleccionadosKore.includes(m.koreId));
+
+    const desglose = [];
+    for (const m of seleccionados) {
+      for (const fp of m.formasPago) {
+        const monto = Math.abs(fp.monto ?? 0);
+        if (monto <= 0) continue;
+        desglose.push({
+          formaPagoId:          fp.formaPagoId,
+          formaPagoDescripcion: fp.formaPagoDescripcion,
+          monto,
+          fecha: m.fecha ?? new Date(),
+        });
+      }
+    }
+
+    if (desglose.length === 0) { detalle.push({ erpId: link.erpId, resultado: 'sin_formas_pago' }); continue; }
+
+    link.desglosePorFormaPago = desglose;
+    actualizados++;
+    detalle.push({ erpId: link.erpId, resultado: 'actualizado', entradas: desglose.length });
+  }
+
+  if (actualizados > 0) await mov.save();
+
+  res.json({ ok: true, folio: mov.folio, actualizados, detalle });
+}));
+
 // ── Barrido: desvincular CxC cerradas por CANCELACIÓN/DEVOLUCIÓN sin pago real ──
 // Pedido del usuario (2026-07-29), tras confirmar con casos reales que estas CxC
 // están correctamente en saldoErpAportado:0 pero SIGUEN ocupando el depósito

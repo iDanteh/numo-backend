@@ -1,10 +1,10 @@
 jest.mock('../../config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }), { virtual: true });
 const { derivarFechasERP, _mesAnteriorSiInicioDeMes } = require('./satSyncJob');
 
-test('derivarFechasERP cubre el último día completo del mes (hora MX)', () => {
-  expect(derivarFechasERP(2026, 11)).toEqual({ fechaInicio: '2026-11-01T06:00:00Z', fechaFin: '2026-12-01T05:59:59Z' });
-  expect(derivarFechasERP(2026, 12)).toEqual({ fechaInicio: '2026-12-01T06:00:00Z', fechaFin: '2027-01-01T05:59:59Z' });
-  expect(derivarFechasERP(2028, 2)).toEqual({ fechaInicio: '2028-02-01T06:00:00Z', fechaFin: '2028-03-01T05:59:59Z' });
+test('derivarFechasERP: fin = último día del mismo mes (el ERP filtra por día, extremos incluidos)', () => {
+  expect(derivarFechasERP(2026, 11)).toEqual({ fechaInicio: '2026-11-01T06:00:00Z', fechaFin: '2026-11-30T06:00:00Z' });
+  expect(derivarFechasERP(2026, 12)).toEqual({ fechaInicio: '2026-12-01T06:00:00Z', fechaFin: '2026-12-31T06:00:00Z' });
+  expect(derivarFechasERP(2028, 2)).toEqual({ fechaInicio: '2028-02-01T06:00:00Z', fechaFin: '2028-02-29T06:00:00Z' });
 });
 
 test('_mesAnteriorSiInicioDeMes: días 1–3 MX repasan el mes anterior', () => {

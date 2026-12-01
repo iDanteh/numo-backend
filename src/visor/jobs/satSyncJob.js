@@ -94,6 +94,26 @@ const repararSubtotalesDesdeXml = async ({ source, ejercicio, periodo } = {}) =>
   if (reparados > 0) logger.info(`[SatSyncJob] repararSubtotalesDesdeXml: ${reparados}/${cfdis.length} CFDIs reparados.`);
 };
 
+// ── Helper: mes de un CFDI SAT según su propia fecha de emisión ──────────────
+// La Fecha del CFDI viene sin zona (hora de México): si es texto se toma el
+// "AAAA-MM" del inicio; si ya es Date (parseCFDI hace new Date(attrs.Fecha), que
+// la interpreta en hora local) se leen los componentes locales, que son los
+// mismos del texto original sin importar la zona del proceso. Sin fecha válida
+// se usa el mes de la descarga. Antes todos los CFDIs de una corrida tomaban el
+// mes de "ayer": la nocturna del 2-dic (29-nov → 1-dic) creaba en diciembre los
+// del 29 y 30-nov que no hubieran entrado antes (2026-12-01).
+const _periodoDeFecha = (fecha, porDefecto) => {
+  if (typeof fecha === 'string') {
+    const m = fecha.match(/^(\d{4})-(\d{2})/);
+    if (m) return { ejercicio: parseInt(m[1], 10), periodo: parseInt(m[2], 10) };
+    fecha = new Date(fecha);
+  }
+  if (fecha instanceof Date && !Number.isNaN(fecha.getTime())) {
+    return { ejercicio: fecha.getFullYear(), periodo: fecha.getMonth() + 1 };
+  }
+  return porDefecto;
+};
+
 // ── Helper: derivar fechas de inicio/fin de un periodo ────────────────────────
 const derivarFechasERP = (ejercicio, periodo) => {
   // Mes completo en hora de México (UTC-6): del día 1 00:00 MX al último día 23:59:59 MX.
@@ -1422,7 +1442,7 @@ const procesarDescarga = async ({ rfc, fechaInicio, fechaFin, tipoComprobante, t
                         lastComparisonAt:     new Date(),
                       },
                       // ejercicio/periodo solo en inserción — preserva reclasificaciones previas
-                      $setOnInsert: { ejercicio, periodo },
+                      $setOnInsert: _periodoDeFecha(row.fecha, { ejercicio, periodo }),
                     },
                     upsert: true,
                   },
@@ -1469,7 +1489,7 @@ const procesarDescarga = async ({ rfc, fechaInicio, fechaFin, tipoComprobante, t
                         lastComparisonAt:     new Date(),
                       },
                       // ejercicio/periodo solo en inserción — preserva reclasificaciones previas
-                      $setOnInsert: { ejercicio, periodo },
+                      $setOnInsert: _periodoDeFecha(c.fecha, { ejercicio, periodo }),
                     },
                     upsert: true,
                   },
@@ -1542,7 +1562,7 @@ const procesarDescarga = async ({ rfc, fechaInicio, fechaFin, tipoComprobante, t
                         cfdiRelacionados:    c.cfdiRelacionados ?? [],
                       },
                       // ejercicio/periodo solo en inserción — preserva reclasificaciones previas
-                      $setOnInsert: { ejercicio, periodo, satStatus: 'Vigente' },
+                      $setOnInsert: { ..._periodoDeFecha(c.fecha, { ejercicio, periodo }), satStatus: 'Vigente' },
                     },
                     upsert: true,
                   },
@@ -1653,7 +1673,7 @@ const procesarDescarga = async ({ rfc, fechaInicio, fechaFin, tipoComprobante, t
                           lastComparisonStatus: erpUuids.has((row.uuid || '').toUpperCase()) ? 'match' : (esRecibidos ? null : 'not_in_erp'),
                           lastComparisonAt:     new Date(),
                         },
-                        $setOnInsert: { ejercicio, periodo },
+                        $setOnInsert: _periodoDeFecha(row.fecha, { ejercicio, periodo }),
                       },
                       upsert: true,
                     },
@@ -2471,4 +2491,4 @@ const reprogramarJobs = ({
   }
 })();
 
-module.exports = { derivarFechasERP, _mesAnteriorSiInicioDeMes, ejecutarDescargaMasiva, recuperarSolicitudesPendientes, liberarVerificandoHuerfanos,ejecutarDescargaERP, ejecutarComparacionAuto, ejecutarVerificacionPeriodo, ejecutarVerificacionEstadosCriticos, procesarDescarga, reprogramarJobs, _uuidsConciliadosPrevios, _restaurarConciliados };
+module.exports = { _periodoDeFecha, derivarFechasERP, _mesAnteriorSiInicioDeMes, ejecutarDescargaMasiva, recuperarSolicitudesPendientes, liberarVerificandoHuerfanos,ejecutarDescargaERP, ejecutarComparacionAuto, ejecutarVerificacionPeriodo, ejecutarVerificacionEstadosCriticos, procesarDescarga, reprogramarJobs, _uuidsConciliadosPrevios, _restaurarConciliados };

@@ -95,11 +95,15 @@ const repararSubtotalesDesdeXml = async ({ source, ejercicio, periodo } = {}) =>
 
 // ── Helper: derivar fechas de inicio/fin de un periodo ────────────────────────
 const derivarFechasERP = (ejercicio, periodo) => {
-  const mes       = String(periodo).padStart(2, '0');
-  const ultimoDia = new Date(Date.UTC(ejercicio, periodo, 0)).getUTCDate();
+  // Mes completo en hora de México (UTC-6): del día 1 00:00 MX al último día 23:59:59 MX.
+  // Antes fechaFin era el último día a las 06:00Z (= 00:00 MX) y el ERP filtra por
+  // FechaGeneracion → el último día del mes nunca se descargaba (30-nov-2026).
+  const mes      = String(periodo).padStart(2, '0');
+  const sigAnio  = periodo === 12 ? ejercicio + 1 : ejercicio;
+  const sigMes   = String(periodo === 12 ? 1 : periodo + 1).padStart(2, '0');
   return {
     fechaInicio: `${ejercicio}-${mes}-01T06:00:00Z`,
-    fechaFin:    `${ejercicio}-${mes}-${String(ultimoDia).padStart(2, '0')}T06:00:00Z`,
+    fechaFin:    `${sigAnio}-${sigMes}-01T05:59:59Z`,
   };
 };
 
@@ -2146,7 +2150,24 @@ let _jobDescargaHoy       = null;
 let _jobERP               = null;
 let _jobComparacion       = null;
 
+// Días del mes nuevo en los que la nocturna vuelve a bajar también el mes anterior:
+// el día 1 el "mes actual" ya es el nuevo y las facturas del último día del mes
+// anterior (y las que se timbraron tarde) se quedaban sin descargar.
+const DIAS_REPASO_MES_ANTERIOR = 3;
+
+const _mesAnteriorSiInicioDeMes = (ahora = new Date()) => {
+  const hoyMX = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit' }).format(ahora);
+  const [a, m, d] = hoyMX.split('-').map(n => parseInt(n, 10));
+  if (d > DIAS_REPASO_MES_ANTERIOR) return null;
+  return m === 1 ? { ejercicio: a - 1, periodo: 12 } : { ejercicio: a, periodo: m - 1 };
+};
+
 const jobDescargaERP = async () => {
+  const anterior = _mesAnteriorSiInicioDeMes();
+  if (anterior) {
+    try { await ejecutarDescargaERP({ ejercicioParam: anterior.ejercicio, periodoParam: anterior.periodo }); }
+    catch (err) { logger.error(`[ERPSyncJob] Error fatal en descarga ERP (mes anterior ${anterior.periodo}/${anterior.ejercicio}): ${err.message}`); }
+  }
   try { await ejecutarDescargaERP(); }
   catch (err) { logger.error(`[ERPSyncJob] Error fatal en descarga ERP: ${err.message}`); }
 };
@@ -2425,4 +2446,4 @@ const reprogramarJobs = ({
   }
 })();
 
-module.exports = { ejecutarDescargaMasiva, recuperarSolicitudesPendientes, liberarVerificandoHuerfanos,ejecutarDescargaERP, ejecutarComparacionAuto, ejecutarVerificacionPeriodo, ejecutarVerificacionEstadosCriticos, procesarDescarga, reprogramarJobs, _uuidsConciliadosPrevios, _restaurarConciliados };
+module.exports = { derivarFechasERP, _mesAnteriorSiInicioDeMes, ejecutarDescargaMasiva, recuperarSolicitudesPendientes, liberarVerificandoHuerfanos,ejecutarDescargaERP, ejecutarComparacionAuto, ejecutarVerificacionPeriodo, ejecutarVerificacionEstadosCriticos, procesarDescarga, reprogramarJobs, _uuidsConciliadosPrevios, _restaurarConciliados };

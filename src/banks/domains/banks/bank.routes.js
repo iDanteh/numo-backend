@@ -768,7 +768,7 @@ router.post('/rules/apply',
   asyncHandler(async (req, res) => {
     const { banco, soloSinCategoria = false } = req.body;
     if (!banco) return res.status(400).json({ error: 'banco requerido' });
-    res.json(await rulesService.applyRules(banco, soloSinCategoria));
+    res.json(await rulesService.applyRules(banco, { soloSinCategoria }));
   }),
 );
 

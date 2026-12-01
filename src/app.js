@@ -302,6 +302,7 @@ const startServer = async () => {
     require('./banks/jobs/estadisticaPorFacturarCron');
     require('./banks/jobs/cajaTransferenciaSyncCron');
     require('./banks/jobs/anticipoGeneradoReconciliacionCron');
+    require('./banks/jobs/bankNuevoReclasificacionCron');
     require('./visor/jobs/credencialesAlertJob');
     require('./visor/jobs/cfdiCanceladoNotificacionJob');
     require('./system-monitor/system-monitor.cron');

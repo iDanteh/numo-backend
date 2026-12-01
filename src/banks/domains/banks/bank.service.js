@@ -26,7 +26,7 @@ const BANCOS_VALIDOS = [
   'BanBajío', 'Afirme', 'Intercam', 'Nu',
   'Spin', 'Hey Banco', 'Albo',
 ];
-const STATUS_VALIDOS = ['no_identificado', 'identificado', 'otros', 'reclasificado'];
+const STATUS_VALIDOS = ['nuevo', 'no_identificado', 'identificado', 'otros', 'reclasificado'];
 
 const BANK_PREFIX = {
   bbva:       'BBVA',
@@ -1495,10 +1495,11 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
         const ops = [];
         for (const mov of docsInsertados) {
           const $set = {};
+          let estadoDestino = null;
           for (const rule of catRules) {
             if (matchRegla(mov, rule)) {
               $set.categoria = rule.nombre;
-              if (rule.estadoDestino) $set.status = rule.estadoDestino;
+              if (rule.estadoDestino) estadoDestino = rule.estadoDestino;
               break;
             }
           }
@@ -1506,11 +1507,15 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
           for (const rule of ocultarRules) {
             if (matchRegla(mov, rule)) { $set.oculto = true; break; }
           }
-          if (!$set.status) {
+          if (!estadoDestino) {
             for (const rule of cambiarEstadoRules) {
-              if (matchRegla(mov, rule)) { $set.status = rule.estadoDestino; break; }
+              if (matchRegla(mov, rule)) { estadoDestino = rule.estadoDestino; break; }
             }
           }
+          // Conciliación Bancaria fase 1 (2026-12-01): solo 'otros' se aplica de inmediato al
+          // importar — 'no_identificado'/'reclasificado' (o ningún match) quedan en 'nuevo' (el
+          // default del schema) hasta que el cron de reclasificación los resuelva.
+          if (estadoDestino === 'otros') $set.status = 'otros';
           if (Object.keys($set).length > 0) {
             ops.push({ updateOne: { filter: { _id: mov._id }, update: { $set } } });
           }
@@ -1604,11 +1609,11 @@ async function importIndividual(mov, banco, userId, { auth0Sub } = {}) {
       bankRuleRepo.listByBanco(bancoValidado, { accion: 'cambiar_estado' }),
     ]);
 
-    let catEstadoAplicado = false;
+    let estadoDestino = null;
     for (const rule of catRules) {
       if (matchRegla(nuevo, rule)) {
         nuevo.categoria = rule.nombre;
-        if (rule.estadoDestino) { nuevo.status = rule.estadoDestino; catEstadoAplicado = true; }
+        if (rule.estadoDestino) estadoDestino = rule.estadoDestino;
         categorizado = true;
         break;
       }
@@ -1616,12 +1621,15 @@ async function importIndividual(mov, banco, userId, { auth0Sub } = {}) {
     for (const rule of ocultarRules) {
       if (matchRegla(nuevo, rule)) { nuevo.oculto = true; break; }
     }
-    let estadoCambiado = catEstadoAplicado;
-    if (!catEstadoAplicado) {
+    if (!estadoDestino) {
       for (const rule of cambiarEstadoRules) {
-        if (matchRegla(nuevo, rule)) { nuevo.status = rule.estadoDestino; estadoCambiado = true; break; }
+        if (matchRegla(nuevo, rule)) { estadoDestino = rule.estadoDestino; break; }
       }
     }
+    // Conciliación Bancaria fase 1 (2026-12-01): mismo criterio que importFile() arriba —
+    // solo 'otros' se aplica de inmediato, el resto queda en 'nuevo' (default del schema).
+    const estadoCambiado = estadoDestino === 'otros';
+    if (estadoCambiado) nuevo.status = 'otros';
     if (categorizado || nuevo.oculto || estadoCambiado) await nuevo.save();
   }
 

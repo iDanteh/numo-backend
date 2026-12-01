@@ -52,3 +52,23 @@ test('Kore no responde → regresa el error sin tronar', async () => {
   expect(r.error).toMatch(/timeout/);
   expect(aplicarReclasificacion).not.toHaveBeenCalled();
 });
+
+test('factura del día siguiente (Kore incluye ambos extremos) se guarda en SU mes', async () => {
+  const ahora = new Date('2026-12-01T16:30:00Z'); // 1-dic 10:30 México; reporte del 30-nov
+  fetchTodasLasFacturas.mockResolvedValue([
+    { uuid: 'N30', serie: 'A0', tipoDeComprobante: 'I', fecha: new Date('2026-11-30T18:00:00Z') },
+    { uuid: 'D01', serie: 'A0', tipoDeComprobante: 'I', fecha: new Date('2026-12-01T10:09:34Z') },
+  ]);
+  CFDI.exists.mockResolvedValue(null);
+  await traerFacturasRecientes({ series: ['A0'], fechaInicio: '2026-11-30', fechaFin: '2026-11-30', ahora });
+  const guardadas = Object.fromEntries(upsertFromERP.mock.calls.map(c => [c[0].uuid, [c[0].ejercicio, c[0].periodo]]));
+  expect(guardadas).toEqual({ N30: [2026, 11], D01: [2026, 12] });
+  expect(aplicarReclasificacion).toHaveBeenCalledWith({ ejercicio: 2026, periodo: 12, source: 'ERP' });
+});
+
+test('periodoDeFechaErp lee la fecha MX guardada en UTC; sin fecha → por defecto', () => {
+  const { periodoDeFechaErp } = require('./reportes-por-facturar.facturas-kore');
+  expect(periodoDeFechaErp(new Date('2026-12-01T00:10:00Z'), { ejercicio: 2026, periodo: 11 })).toEqual({ ejercicio: 2026, periodo: 12 });
+  expect(periodoDeFechaErp(new Date('2026-11-30T23:59:00Z'), { ejercicio: 2026, periodo: 12 })).toEqual({ ejercicio: 2026, periodo: 11 });
+  expect(periodoDeFechaErp(undefined, { ejercicio: 2026, periodo: 11 })).toEqual({ ejercicio: 2026, periodo: 11 });
+});

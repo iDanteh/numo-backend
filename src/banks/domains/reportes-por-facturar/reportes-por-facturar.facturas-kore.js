@@ -28,6 +28,16 @@ const _hoyMx = (ahora = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZo
 const _sumarDias = (dia, n) => new Date(new Date(`${dia}T00:00:00Z`).getTime() + n * 86400000).toISOString().slice(0, 10);
 
 /**
+ * Mes de una factura de Kore. `fecha` ya viene en hora de México guardada en
+ * los campos UTC (parseFechaFacturaERP le resta 6 h), así que se leen los UTC.
+ */
+function periodoDeFechaErp(fecha, porDefecto) {
+  const d = fecha instanceof Date ? fecha : new Date(fecha);
+  if (!fecha || Number.isNaN(d.getTime())) return porDefecto;
+  return { ejercicio: d.getUTCFullYear(), periodo: d.getUTCMonth() + 1 };
+}
+
+/**
  * Días del rango que la descarga nocturna todavía no pudo traer: hoy y ayer.
  * @returns {string[]} YYYY-MM-DD
  */
@@ -51,16 +61,23 @@ async function traerFacturasRecientes({ series, fechaInicio, fechaFin, ahora = n
   const periodos = new Set();
   try {
     for (const dia of dias) {
-      const [ejercicio, periodo] = dia.split('-').map(Number);
+      const [ejercicioDia, periodoDia] = dia.split('-').map(Number);
       // Día completo en hora de México (mismo huso que la descarga nocturna).
+      // OJO: Kore filtra por DÍA con ambos extremos incluidos, así que este
+      // rango regresa `dia` Y el día siguiente; por eso el mes se toma de la
+      // fecha de cada factura (2026-12-01: 13 facturas del 1-dic quedaron en
+      // noviembre al generar Por facturar del 30-nov).
       const facturas = await fetchTodasLasFacturas({ fechaInicio: `${dia}T06:00:00Z`, fechaFin: `${_sumarDias(dia, 1)}T05:59:59Z` });
       for (const factura of facturas) {
         let doc;
         try {
-          ({ doc } = transformarTolerante(factura, { ejercicio, periodo, uploadedBy: 'system' }));
+          ({ doc } = transformarTolerante(factura, { ejercicio: ejercicioDia, periodo: periodoDia, uploadedBy: 'system' }));
         } catch {
           continue;
         }
+        const { ejercicio, periodo } = periodoDeFechaErp(doc.fecha, { ejercicio: ejercicioDia, periodo: periodoDia });
+        doc.ejercicio = ejercicio;
+        doc.periodo = periodo;
         if (doc.tipoDeComprobante !== 'I' || !seriesSet.has(String(doc.serie ?? '').trim().toUpperCase())) continue;
         // Ya guardada → no se toca (la descarga nocturna la mantiene).
         if (await CFDI.exists({ uuid: doc.uuid, source: 'ERP' })) continue;
@@ -83,4 +100,4 @@ async function traerFacturasRecientes({ series, fechaInicio, fechaFin, ahora = n
   return { dias, nuevas, error: null };
 }
 
-module.exports = { traerFacturasRecientes, diasRecientes };
+module.exports = { traerFacturasRecientes, diasRecientes, periodoDeFechaErp };

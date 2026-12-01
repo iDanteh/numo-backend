@@ -1371,7 +1371,12 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     const ops = batch.map((m) => ({
       updateOne: {
         filter: { hash: m.hash },
-        update: { $setOnInsert: { ...m, categoria: null, uploadedBy: userId, isActive: true } },
+        // `status: 'nuevo'` explícito (bug real 2026-12-01) — este bulkWrite es una
+        // operación nativa de Mongo, NO pasa por los defaults del schema de Mongoose.
+        // Sin esto, el documento se insertaba SIN el campo `status` (no con el valor
+        // 'nuevo'), y cualquier filtro status:'nuevo' (listMovements, dashboard, etc.)
+        // no lo encontraba porque el campo no existía, no porque valiera otra cosa.
+        update: { $setOnInsert: { ...m, categoria: null, uploadedBy: userId, isActive: true, status: 'nuevo' } },
         upsert: true,
       },
     }));
@@ -2542,6 +2547,7 @@ async function exportMovements(filters) {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
   const STATUS_LABELS = {
+    nuevo:           'Nuevo',
     no_identificado: 'No identificado',
     identificado:    'Identificado',
     otros:           'Otros',

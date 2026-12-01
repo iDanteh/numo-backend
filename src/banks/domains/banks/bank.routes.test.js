@@ -68,6 +68,7 @@ jest.mock('./bank-indicadores.service', () => ({
   buildReporteCortes: jest.fn(),
   listarDescargasCorte: jest.fn(),
   descargarReporteCorteHistorico: jest.fn(),
+  buildReporteIdentificadosDetalle: jest.fn(),
   getPeriodoCortePorRol: jest.fn(),
   buildReporteCorte: jest.fn(),
   buildReporteIdentificacion: jest.fn(),
@@ -1166,6 +1167,53 @@ describe('GET /cortes/descargar (2026-11-06: Excel de todo Cortes + registro en 
 
     expect(indicadoresService.buildReporteCortes).toHaveBeenCalledWith({
       banco: null, usuario: { userId: 'user-test', nombre: undefined },
+    });
+  });
+});
+
+describe('GET /cortes/identificados-detalle (2026-12-01: drill-down de exportación de Identificados)', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    indicadoresService.buildReporteIdentificadosDetalle.mockResolvedValue(Buffer.from('fake-xlsx'));
+    app = express();
+    app.use(express.json());
+    app.use('/', router);
+  });
+
+  test('responde 403 sin banks:read', async () => {
+    const res = await request(app)
+      .get('/cortes/identificados-detalle')
+      .query({ granularidad: 'diario', periodo: '2026-12-01' })
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(indicadoresService.buildReporteIdentificadosDetalle).not.toHaveBeenCalled();
+  });
+
+  test('con banks:read pasa banco/granularidad/periodo y responde con headers de descarga (filename incluye granularidad+periodo)', async () => {
+    const res = await request(app)
+      .get('/cortes/identificados-detalle')
+      .query({ banco: 'BBVA', granularidad: 'diario', periodo: '2026-12-01' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    expect(res.headers['content-disposition']).toBe('attachment; filename="Identificados-diario-2026-12-01.xlsx"');
+    expect(indicadoresService.buildReporteIdentificadosDetalle).toHaveBeenCalledWith({
+      banco: 'BBVA', granularidad: 'diario', periodo: '2026-12-01',
+    });
+  });
+
+  test('sin ?banco: se pasa null', async () => {
+    await request(app)
+      .get('/cortes/identificados-detalle')
+      .query({ granularidad: 'mensual', periodo: '2026-11' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(indicadoresService.buildReporteIdentificadosDetalle).toHaveBeenCalledWith({
+      banco: null, granularidad: 'mensual', periodo: '2026-11',
     });
   });
 });

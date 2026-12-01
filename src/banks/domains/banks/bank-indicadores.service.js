@@ -1143,7 +1143,7 @@ function _fechaMexicoStr(fechaReal) {
  * @param {Date} [opts.mesOrigenInicio]
  * @param {Date} [opts.mesOrigenFin]
  */
-async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, mesOrigenInicio = null, mesOrigenFin = null }) {
+async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, mesOrigenInicio = null, mesOrigenFin = null, incluirDetalle = false }) {
   // Capturado UNA sola vez y pasado a cada llamada de _estadoAlCierre: así "¿fin es ahora mismo?"
   // se evalúa con el mismo instante para todo este cálculo (periodoInicio y periodoFin de TODOS
   // los movimientos), en vez de llamar new Date() de nuevo en cada invocación (fix 2026-11-12).
@@ -1157,7 +1157,7 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
     ...baseMatch,
     createdAt: createdAtMatch,
     status: { $in: ['no_identificado', 'identificado'] },
-  }).select('deposito createdAt status saldoErp primeraIdentificacionAt historialVinculacion identificadoPor fichaAt').lean();
+  }).select('banco folio fecha deposito createdAt status saldoErp primeraIdentificacionAt historialVinculacion identificadoPor fichaAt concepto numeroAutorizacion referenciaNumerica').lean();
 
   let inicialesCount = 0, inicialesSaldo = 0;
   let nuevosCount = 0, nuevosSaldo = 0;
@@ -1171,6 +1171,10 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
   // Para un corte histórico (no en vivo) este acumulador se ignora — `total.saldo` sigue siendo
   // la resta de los 3 de siempre, sin neteo (no hay forma confiable de saber el saldoErp pasado).
   let totalSaldoNetoEnVivo = 0;
+  // 2026-12-01 (drill-down de exportación "Identificados"): detalle por movimiento, solo cuando
+  // se pide explícito — nunca cambia el resto del cálculo ni se agrega al payload normal de
+  // getLedgerDiario/getLedgerMensual (ningún caller existente pasa incluirDetalle:true).
+  const identificadosDetalle = incluirDetalle ? [] : null;
 
   for (const mov of candidatos) {
     const importe = mov.deposito ?? 0;
@@ -1181,8 +1185,10 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
       // llamada a _estadoAlCierre(mov, periodoInicio).
       const identificadoAlFin = _estadoAlCierre(mov, periodoFin, ahora).identificado;
       nuevosCount++; nuevosSaldo += importe;
-      if (identificadoAlFin) { idDeNuevosCount++; idDeNuevosSaldo += importe; }
-      else totalSaldoNetoEnVivo += importeNeto;
+      if (identificadoAlFin) {
+        idDeNuevosCount++; idDeNuevosSaldo += importe;
+        if (incluirDetalle) identificadosDetalle.push({ ...mov, origen: 'nuevos' });
+      } else totalSaldoNetoEnVivo += importeNeto;
       continue;
     }
 
@@ -1197,8 +1203,10 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
     }
 
     inicialesCount++; inicialesSaldo += importe;
-    if (identificadoAlFin) { idDeInicialesCount++; idDeInicialesSaldo += importe; }
-    else totalSaldoNetoEnVivo += importeNeto;
+    if (identificadoAlFin) {
+      idDeInicialesCount++; idDeInicialesSaldo += importe;
+      if (incluirDetalle) identificadosDetalle.push({ ...mov, origen: 'iniciales' });
+    } else totalSaldoNetoEnVivo += importeNeto;
   }
 
   const identificadosCount = idDeInicialesCount + idDeNuevosCount;
@@ -1215,6 +1223,7 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
       count: inicialesCount + nuevosCount - identificadosCount,
       saldo: _esPeriodoEnVivo(periodoFin, ahora) ? totalSaldoNetoEnVivo : totalSaldoHistorico,
     },
+    ...(incluirDetalle ? { identificadosDetalle } : {}),
   };
 }
 
@@ -2149,6 +2158,92 @@ async function buildReporteCortes({ banco = null, usuario = null } = {}) {
   return buffer;
 }
 
+// Resuelve {periodoInicio, periodoFin} de UN período puntual (día o mes) pedido desde el
+// drill-down de exportación "Identificados" de Mensual/Diario — reusa los mismos enumeradores
+// que ya arman esas tablas (_enumerarDiasEnRango/_enumerarMesesParaLedger), nunca aritmética de
+// fecha nueva. Para el período EN CURSO (hoy / mes actual) da fin=ahora (en vivo), igual que la
+// tabla ya muestra; para uno pasado, fin=cierre real de ese día/mes.
+function _resolverPeriodoIdentificadosDetalle(granularidad, periodo) {
+  if (granularidad === 'diario') {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(periodo || '')) throw new BadRequestError('periodo inválido para granularidad diario (YYYY-MM-DD)');
+    const dias = _enumerarDiasEnRango({ desde: periodo, hasta: periodo, cantidad: 1 });
+    const dia = dias.find((d) => _fechaMexicoStr(d.inicio) === periodo);
+    if (!dia) throw new BadRequestError(`No se pudo resolver el día "${periodo}"`);
+    return dia;
+  }
+  if (granularidad === 'mensual') {
+    if (!/^\d{4}-\d{2}$/.test(periodo || '')) throw new BadRequestError('periodo inválido para granularidad mensual (YYYY-MM)');
+    const esMesActual = periodo === _hoyMexicoStr().slice(0, 7);
+    const meses = esMesActual
+      ? _enumerarMesesParaLedger({ desde: `${periodo}-01`, cantidad: 1 })
+      : _enumerarMesesParaLedger({ desde: `${periodo}-01`, hasta: `${periodo}-28`, cantidad: 1 });
+    const mes = meses.find((m) => m.mes === periodo);
+    if (!mes) throw new BadRequestError(`No se pudo resolver el mes "${periodo}"`);
+    return mes;
+  }
+  throw new BadRequestError('granularidad inválida (debe ser "diario" o "mensual")');
+}
+
+/**
+ * Excel del detalle de movimientos detrás de la celda "Identificados" de UNA fila puntual de
+ * Mensual o Diario (2026-12-01, pedido explícito del usuario tras auditar un caso real de
+ * producción: "102 movimientos, $9,777,468.23 — ¿a qué corresponden exactamente?"). Reusa
+ * _calcularLedgerBacklog({incluirDetalle:true}) — la MISMA función/loop que ya arma el agregado
+ * que ve el usuario en pantalla, nunca una query paralela que pueda desincronizarse.
+ *
+ * @param {object} opts
+ * @param {string} [opts.banco]
+ * @param {'diario'|'mensual'} opts.granularidad
+ * @param {string} opts.periodo `YYYY-MM-DD` (diario) o `YYYY-MM` (mensual).
+ */
+async function buildReporteIdentificadosDetalle({ banco = null, granularidad, periodo }) {
+  const { inicio: periodoInicio, fin: periodoFin } = _resolverPeriodoIdentificadosDetalle(granularidad, periodo);
+  const baseMatch = buildBaseMatch({ banco });
+  const { identificadosDetalle } = await _calcularLedgerBacklog({
+    baseMatch, periodoInicio, periodoFin, incluirDetalle: true,
+  });
+
+  const ORIGEN_LABEL = { iniciales: 'Backlog previo', nuevos: 'Nuevo del período' };
+
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Numo — Cortes de conciliación';
+  wb.created = new Date();
+
+  const ws = wb.addWorksheet('Detalle identificados');
+  ws.columns = [
+    { header: 'Folio', key: 'folio', width: 12 },
+    { header: 'Banco', key: 'banco', width: 14 },
+    { header: 'Fecha del depósito', key: 'fecha', width: 18 },
+    { header: 'Importe', key: 'importe', width: 16 },
+    { header: 'Fecha de importación a Numo', key: 'createdAt', width: 22 },
+    { header: 'Origen', key: 'origen', width: 18 },
+    { header: 'Concepto', key: 'concepto', width: 40 },
+    { header: 'Autorización', key: 'numeroAutorizacion', width: 16 },
+    { header: 'Referencia numérica', key: 'referenciaNumerica', width: 18 },
+  ];
+
+  const filas = identificadosDetalle
+    .map((mov) => ({
+      folio:               mov.folio ?? '',
+      banco:               mov.banco ?? '',
+      fecha:               mov.fecha ? _fechaMexicoStr(mov.fecha) : '',
+      importe:             mov.deposito ?? 0,
+      createdAt:           mov.createdAt ? new Date(mov.createdAt).toLocaleString('es-MX') : '',
+      origen:              ORIGEN_LABEL[mov.origen] ?? mov.origen,
+      concepto:            mov.concepto ?? '',
+      numeroAutorizacion:  mov.numeroAutorizacion ?? '',
+      referenciaNumerica:  mov.referenciaNumerica ?? '',
+      _importeOrden:       mov.deposito ?? 0,
+    }))
+    .sort((a, b) => b._importeOrden - a._importeOrden);
+
+  for (const fila of filas) { const { _importeOrden, ...resto } = fila; ws.addRow(resto); }
+  ws.getColumn('importe').numFmt = '#,##0.00';
+  _estilizarHojaCorte(ws);
+
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
 /**
  * Descarga el archivo real de una fila del historial de Cortes (ver listarDescargasCorte) desde
  * Drive — permite volver a bajar cualquier reporte generado en el pasado, no solo ver su delta.
@@ -2474,4 +2569,8 @@ module.exports = {
   buildReporteCortes,
   listarDescargasCorte,
   descargarReporteCorteHistorico,
+  // Drill-down de exportación "Identificados" de Mensual/Diario (2026-12-01) — exportadas para
+  // testearlas directo.
+  buildReporteIdentificadosDetalle,
+  _resolverPeriodoIdentificadosDetalle,
 };

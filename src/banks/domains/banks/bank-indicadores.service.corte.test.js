@@ -37,6 +37,7 @@ const {
   getTiempoIdentificacionGlobal, getTiempoIdentificacionPorPeriodo, _claveSemanaIso,
   getTiempoIdentificacionCobranzaGlobal, getTiempoIdentificacionCobranzaPorPeriodo,
   buildReporteCortes, listarDescargasCorte, descargarReporteCorteHistorico,
+  buildReporteIdentificadosDetalle, _resolverPeriodoIdentificadosDetalle,
 } = require('./bank-indicadores.service');
 
 // "Ahora" fijo para que los tests sean deterministas: miércoles 2026-10-07, 15:00 México
@@ -692,6 +693,27 @@ describe('_calcularLedgerBacklog (2026-10-30: ledger genérico, misma fórmula p
     // Partido por origen (2026-10-30): B viene de iniciales, E viene de nuevos — nunca mezclados.
     expect(ledger.identificadosDeIniciales).toEqual({ count: 1, saldo: 200 }); // B
     expect(ledger.identificadosDeNuevos).toEqual({ count: 1, saldo: 500 });    // E
+    // Sin incluirDetalle (default) no agrega la clave — shape IDÉNTICO al de siempre, ningún
+    // caller existente (getLedgerDiario/getLedgerMensual) debe ver un campo nuevo sin pedirlo.
+    expect(ledger.identificadosDetalle).toBeUndefined();
+  });
+
+  test('incluirDetalle:true agrega identificadosDetalle con exactamente los movimientos identificados en el periodo, con su origen', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { deposito: 100, createdAt: new Date('2026-09-01T12:00:00.000Z'), primeraIdentificacionAt: null, historialVinculacion: [] },
+      { deposito: 200, createdAt: new Date('2026-09-01T12:00:00.000Z'), primeraIdentificacionAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 2 * 86400000), historialVinculacion: [] },
+      { deposito: 300, createdAt: new Date('2026-09-01T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-08-01T12:00:00.000Z'), historialVinculacion: [] },
+      { deposito: 400, createdAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 3 * 86400000), primeraIdentificacionAt: null, historialVinculacion: [] },
+      { deposito: 500, createdAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 1 * 86400000), primeraIdentificacionAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 4 * 86400000), historialVinculacion: [] },
+    ]) }) });
+
+    const ledger = await _calcularLedgerBacklog({
+      baseMatch: {}, periodoInicio: INICIO_CORTE_ESPERADO, periodoFin: CIERRE_ESPERADO, incluirDetalle: true,
+    });
+
+    expect(ledger.identificadosDetalle).toHaveLength(2);
+    const porDeposito = Object.fromEntries(ledger.identificadosDetalle.map((d) => [d.deposito, d.origen]));
+    expect(porDeposito).toEqual({ 200: 'iniciales', 500: 'nuevos' }); // B y E, mismo criterio que identificadosDeIniciales/identificadosDeNuevos arriba
   });
 
   test('una identificación revertida ANTES del fin del periodo no cuenta como identificados — sigue pendiente', async () => {
@@ -1896,5 +1918,94 @@ describe('listarDescargasCorte', () => {
     await listarDescargasCorte({ banco: 'BBVA' });
 
     expect(CorteDescarga.find).toHaveBeenCalledWith({ banco: 'BBVA' });
+  });
+});
+
+// Drill-down de exportación "Identificados" de Mensual/Diario (2026-12-01, pedido explícito del
+// usuario tras auditar un caso real de producción). AHORA_MX = miércoles 2026-10-07 15:00 México.
+describe('_resolverPeriodoIdentificadosDetalle', () => {
+  test('granularidad diario, día de HOY -> fin en vivo (= ahora)', () => {
+    const { inicio, fin } = _resolverPeriodoIdentificadosDetalle('diario', '2026-10-07');
+    expect(inicio).toEqual(new Date(Date.UTC(2026, 9, 7, 6, 0, 0))); // medianoche México de hoy
+    expect(fin).toEqual(AHORA_MX); // en vivo, no medianoche
+  });
+
+  test('granularidad diario, día PASADO -> fin cerrado (fin de ese día, no "ahora")', () => {
+    const { inicio, fin } = _resolverPeriodoIdentificadosDetalle('diario', '2026-10-05');
+    expect(inicio).toEqual(new Date(Date.UTC(2026, 9, 5, 6, 0, 0)));
+    expect(fin).not.toEqual(AHORA_MX);
+    expect(fin.getTime()).toBeLessThan(AHORA_MX.getTime());
+  });
+
+  test('granularidad mensual, mes EN CURSO -> fin en vivo (= ahora)', () => {
+    const { inicio, fin, mes } = _resolverPeriodoIdentificadosDetalle('mensual', '2026-10');
+    expect(mes).toBe('2026-10');
+    expect(inicio).toEqual(INICIO_MES_ESPERADO);
+    expect(fin).toEqual(AHORA_MX);
+  });
+
+  test('granularidad mensual, mes PASADO -> fin cerrado (cierre real de ese mes, no "ahora")', () => {
+    const { fin, mes } = _resolverPeriodoIdentificadosDetalle('mensual', '2026-09');
+    expect(mes).toBe('2026-09');
+    expect(fin).not.toEqual(AHORA_MX);
+    expect(fin.getTime()).toBeLessThan(AHORA_MX.getTime());
+  });
+
+  test('granularidad inválida -> BadRequestError', () => {
+    expect(() => _resolverPeriodoIdentificadosDetalle('semanal', '2026-10-07')).toThrow(BadRequestError);
+  });
+
+  test('periodo mal formado -> BadRequestError (diario exige YYYY-MM-DD, mensual exige YYYY-MM)', () => {
+    expect(() => _resolverPeriodoIdentificadosDetalle('diario', '2026-10')).toThrow(BadRequestError);
+    expect(() => _resolverPeriodoIdentificadosDetalle('mensual', '2026-10-07')).toThrow(BadRequestError);
+  });
+});
+
+describe('buildReporteIdentificadosDetalle', () => {
+  test('arma 1 hoja con exactamente los movimientos identificados en el período, ordenados por importe descendente', async () => {
+    // Período PASADO (2026-10-01, antes de AHORA_MX=2026-10-07) a propósito — así
+    // _estadoAlCierre usa reconstrucción histórica vía primeraIdentificacionAt, no `mov.status`
+    // (que no viene seteado en estos fixtures, igual que el resto de este describe).
+    const INICIO_DIA = new Date(Date.UTC(2026, 9, 1, 6, 0, 0)); // medianoche México 2026-10-01
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      // No identificado en el período -> no debe aparecer en el detalle.
+      {
+        folio: '000001', banco: 'BBVA', deposito: 100, fecha: new Date('2026-09-01T12:00:00.000Z'), createdAt: new Date('2026-09-01T12:00:00.000Z'),
+        primeraIdentificacionAt: null, historialVinculacion: [],
+      },
+      // Nuevo del período (createdAt dentro del día) e identificado el mismo día -> "Nuevo del período".
+      {
+        folio: '000002', banco: 'Banamex', deposito: 500, fecha: new Date(INICIO_DIA.getTime() + 2 * 3600000), createdAt: new Date(INICIO_DIA.getTime() + 2 * 3600000),
+        primeraIdentificacionAt: new Date(INICIO_DIA.getTime() + 3 * 3600000), historialVinculacion: [],
+        concepto: 'SPEI RECIBIDO', numeroAutorizacion: 'A1', referenciaNumerica: 'R1',
+      },
+      // Backlog previo (createdAt de un mes antes), identificado DENTRO del período -> "Backlog previo".
+      {
+        folio: '000003', banco: 'BBVA', deposito: 2000, fecha: new Date('2026-09-01T12:00:00.000Z'), createdAt: new Date('2026-09-01T12:00:00.000Z'),
+        primeraIdentificacionAt: new Date(INICIO_DIA.getTime() + 1 * 3600000), historialVinculacion: [],
+      },
+    ]) }) });
+
+    const buffer = await buildReporteIdentificadosDetalle({ banco: null, granularidad: 'diario', periodo: '2026-10-01' });
+    const wb = await leerWorkbook(buffer);
+    const ws = wb.getWorksheet('Detalle identificados');
+
+    expect(ws.getRow(1).values.filter(Boolean)).toEqual([
+      'Folio', 'Banco', 'Fecha del depósito', 'Importe', 'Fecha de importación a Numo',
+      'Origen', 'Concepto', 'Autorización', 'Referencia numérica',
+    ]);
+    // Importe descendente: 2000 (000003) primero, 500 (000002) después — 100 (000001) nunca aparece.
+    expect(ws.getRow(2).getCell(1).value).toBe('000003');
+    expect(ws.getRow(2).getCell(6).value).toBe('Backlog previo');
+    expect(ws.getRow(3).getCell(1).value).toBe('000002');
+    expect(ws.getRow(3).getCell(6).value).toBe('Nuevo del período');
+    expect(ws.rowCount).toBe(3); // header + 2 filas, 000001 excluido
+  });
+
+  test('pasa `banco` al filtro de BankMovement', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([]) }) });
+    await buildReporteIdentificadosDetalle({ banco: 'BBVA', granularidad: 'diario', periodo: '2026-10-01' });
+    const [filtro] = BankMovement.find.mock.calls[0];
+    expect(filtro.banco).toBe('BBVA');
   });
 });

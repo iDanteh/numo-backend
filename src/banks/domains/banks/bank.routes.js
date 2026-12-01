@@ -388,6 +388,21 @@ router.get('/cortes/descargas/:id/descargar', authenticate, permit(PERMISSIONS.B
   res.send(buffer);
 }));
 
+// GET /api/banks/cortes/identificados-detalle — drill-down de exportación (2026-12-01, pedido
+// explícito del usuario): Excel con el detalle exacto de movimientos detrás de la celda
+// "Identificados" de UNA fila puntual de Mensual/Diario (pasada o en curso). Mismo permiso que
+// el resto de /cortes/*. No deja registro en CorteDescarga — ese historial es solo del Excel
+// completo del panel (buildReporteCortes), este es un drill-down puntual, fuera de ese alcance.
+router.get('/cortes/identificados-detalle', authenticate, permit(PERMISSIONS.BANKS_READ), asyncHandler(async (req, res) => {
+  const { banco, granularidad, periodo } = req.query;
+  const buffer = await indicadoresService.buildReporteIdentificadosDetalle({
+    banco: banco || null, granularidad, periodo,
+  });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="Identificados-${granularidad}-${periodo}.xlsx"`);
+  res.send(buffer);
+}));
+
 // GET /api/banks/cortes/reporte — Excel descargable del corte (2026-10-02), con el detalle
 // de movimientos involucrados. Mismo permiso/criterio que /indicadores/reporte: es la MISMA
 // data ya visible en pantalla (incluido el scope por rol de /cortes, 2026-10-09), solo en

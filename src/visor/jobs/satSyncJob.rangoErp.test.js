@@ -14,3 +14,17 @@ test('_mesAnteriorSiInicioDeMes: días 1–3 MX repasan el mes anterior', () => 
   // 1-dic 03:00Z todavía es 30-nov en México
   expect(_mesAnteriorSiInicioDeMes(new Date('2026-12-01T03:00:00Z'))).toBeNull();
 });
+
+test('_periodoDeFecha: mes de la fecha propia del CFDI SAT (hora MX sin zona)', () => {
+  const { _periodoDeFecha } = require('./satSyncJob');
+  const def = { ejercicio: 2026, periodo: 12 };
+  // Metadata SAT (texto)
+  expect(_periodoDeFecha('2026-11-30 23:50:00', def)).toEqual({ ejercicio: 2026, periodo: 11 });
+  // XML: parseCFDI hace new Date(attrs.Fecha) sin zona → componentes locales
+  expect(_periodoDeFecha(new Date('2026-11-30T23:50:00'), def)).toEqual({ ejercicio: 2026, periodo: 11 });
+  expect(_periodoDeFecha(new Date('2026-12-01T00:10:00'), def)).toEqual({ ejercicio: 2026, periodo: 12 });
+  // Sin fecha válida → mes de la descarga
+  expect(_periodoDeFecha('', def)).toBe(def);
+  expect(_periodoDeFecha(new Date(''), def)).toBe(def);
+  expect(_periodoDeFecha(undefined, def)).toBe(def);
+});

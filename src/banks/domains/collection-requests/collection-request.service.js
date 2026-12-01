@@ -716,7 +716,11 @@ async function identificar(id, body, user) {
   // 'otros' sí deben excluirlo. buildErpLinksParaCobro() (collection-request-erp-links.js)
   // ya acumulaba correctamente sobre erpLinks existentes del mismo erpId — el
   // único bloqueo real estaba acá.
-  const movs = await BankMovement.find({ _id: { $in: movIds }, status: { $in: ['no_identificado', 'reclasificado'] } });
+  // 'nuevo' (2026-12-01, Conciliación Bancaria fase 1): mismo criterio que 'no_identificado' —
+  // un depósito recién importado es candidato igual, no hay que esperar a que el cron lo
+  // reclasifique para poder aplicarle un cobro. Sin esto, el frontend ya lo muestra como
+  // candidato pero el backend lo rechazaría acá con 404.
+  const movs = await BankMovement.find({ _id: { $in: movIds }, status: { $in: ['nuevo', 'no_identificado', 'reclasificado'] } });
   if (movs.length !== movIds.length) throw new NotFoundError('Movimiento bancario');
   const movPorId = new Map(movs.map(m => [String(m._id), m]));
   const movsOrdenados = movIds.map(movId => movPorId.get(movId));

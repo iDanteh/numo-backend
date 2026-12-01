@@ -455,7 +455,7 @@ describe('identificar() — guard de disponibilidad del movimiento (status, no u
 
     expect(BankMovement.find).toHaveBeenCalledWith({
       _id: { $in: ['mov-1'] },
-      status: { $in: ['no_identificado', 'reclasificado'] },
+      status: { $in: ['nuevo', 'no_identificado', 'reclasificado'] },
     });
   });
 

@@ -2529,6 +2529,108 @@ describe('GET /cxc-abonos', () => {
   });
 });
 
+// POST /backfill-desglose-por-folio — backfill puntual de desglosePorFormaPago para links
+// de selección manual creados antes del fix de 2026-12-01 (folio real 062121). Mismo patrón
+// de mock de BankMovement/Kore que GET /cxc-abonos arriba.
+describe('POST /backfill-desglose-por-folio', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use(router);
+  });
+
+  test('responde 403 sin banks:admin', async () => {
+    const res = await request(app)
+      .post('/backfill-desglose-por-folio')
+      .send({ folio: '062121' })
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(BankMovement.findOne).not.toHaveBeenCalled();
+  });
+
+  test('responde 400 sin folio', async () => {
+    const res = await request(app)
+      .post('/backfill-desglose-por-folio')
+      .send({})
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ADMIN]));
+
+    expect(res.status).toBe(400);
+    expect(BankMovement.findOne).not.toHaveBeenCalled();
+  });
+
+  test('responde 404 si el folio no existe', async () => {
+    BankMovement.findOne.mockResolvedValue(null);
+
+    const res = await request(app)
+      .post('/backfill-desglose-por-folio')
+      .send({ folio: '062121' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ADMIN]));
+
+    expect(res.status).toBe(404);
+  });
+
+  test('sin links calificables (sin abonosSeleccionadosKore, o ya con desglose): 0 actualizados y no llama a Kore', async () => {
+    const mov = {
+      folio: '062121',
+      erpLinks: [
+        { erpId: 'erp-1', serie: 'A0', folioExterno: '260800216', abonosSeleccionadosKore: [], desglosePorFormaPago: [] },
+        { erpId: 'erp-2', serie: 'A0', folioExterno: '260800217', abonosSeleccionadosKore: ['m1'], desglosePorFormaPago: [{ formaPagoId: '1', monto: 100 }] },
+      ],
+      save: jest.fn(),
+    };
+    BankMovement.findOne.mockResolvedValue(mov);
+
+    const res = await request(app)
+      .post('/backfill-desglose-por-folio')
+      .send({ folio: '062121' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ADMIN]));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, folio: '062121', actualizados: 0, detalle: [] });
+    expect(sincronizarCuentasPendientes).not.toHaveBeenCalled();
+    expect(mov.save).not.toHaveBeenCalled();
+  });
+
+  test('caso feliz: reconstruye desglosePorFormaPago desde Kore para un link con selección manual sin desglose', async () => {
+    const link = {
+      erpId: 'erp-1', serie: 'A0', folioExterno: '260800216',
+      abonosSeleccionadosKore: ['m1'], desglosePorFormaPago: [],
+    };
+    const mov = { folio: '062121', erpLinks: [link], save: jest.fn().mockResolvedValue(undefined) };
+    BankMovement.findOne.mockResolvedValue(mov);
+    sincronizarCuentasPendientes.mockResolvedValue({
+      raw: [{
+        id: 'erp-1', serie: 'A0', folio: '1', serieExterna: 'A0', folioExterno: '260800216',
+        total: 1000, saldoActual: 0,
+        movimientos: [
+          { id: 'm0', serie: 'A0', folio: '1', total: 1000 },
+          { id: 'm1', serie: 'ABO', folio: '2', fecha: '2026-11-20T12:00:00Z', total: -1000, formasPago: [
+            { formasPago: 'FP-1', nombreFormaPago: 'TRANSFERENCIA', monto: -1000 },
+          ] },
+        ],
+      }],
+    });
+
+    const res = await request(app)
+      .post('/backfill-desglose-por-folio')
+      .send({ folio: '062121' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_ADMIN]));
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.actualizados).toBe(1);
+    expect(res.body.detalle).toEqual([{ erpId: 'erp-1', resultado: 'actualizado', entradas: 1 }]);
+    expect(link.desglosePorFormaPago).toEqual([
+      { formaPagoId: 'FP-1', formaPagoDescripcion: 'TRANSFERENCIA', monto: 1000, fecha: new Date('2026-11-20T12:00:00Z') },
+    ]);
+    expect(mov.save).toHaveBeenCalledTimes(1);
+  });
+});
+
 // _resolverCuentaDesdeCfdiLiquidado — función pura del fallback nuevo (2026-08-10),
 // testeada aislada sin pasar por la ruta ni mockear Mongo.
 describe('_resolverCuentaDesdeCfdiLiquidado', () => {

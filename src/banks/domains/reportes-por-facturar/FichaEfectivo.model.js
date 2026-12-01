@@ -84,6 +84,8 @@ const detalleSchema = new mongoose.Schema({
   devolucionReembolsada: Number,
   saldoFavorPendiente:   Number,
   saldoFavorDe:          String,
+  // 2026-12-01: renglón de "Recibí efectivo" (recibidoCobranza, recibidoOtrasSucursales, contadoFacturadoEfectivo…).
+  recibi:                String,
 }, { _id: false });
 
 const denominacionSchema = new mongoose.Schema({

@@ -318,7 +318,7 @@ describe('cobro sin factura que ampara una global de un día posterior', () => {
     erp.obtenerDesglosesCobroAlmacenPorCentro.mockResolvedValue([cuenta]);
     const r = await fichas.calcularFicha({ rfc: 'X', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31' });
     expect(r.totales).toMatchObject({ consignacionFacturada: 0, efectivoPorFacturar: 500, totalEntregar: 0, efectivoCobrado: 500, recibidoMostrador: 500, recibidoCobranza: 0, recibidoOtrasSucursales: 0 });
-    expect(r.detalle[0]).toMatchObject({ concepto: 'efectivoPorFacturar', factura: null, facturaPosterior: 'C0-G2', facturaPosteriorDia: '2026-11-01', saldoDespues: 0 });
+    expect(r.detalle[0]).toMatchObject({ concepto: 'efectivoPorFacturar', factura: null, facturaPosterior: 'C0-G2', facturaPosteriorDia: '2026-11-01', saldoDespues: 0, recibi: 'recibidoMostrador' });
   });
 
   test('día de la global: suma como consignación facturada con el día del cobro', async () => {
@@ -412,6 +412,8 @@ test('_mostradorKoreEfectivo: global propia el día de sus ventas, total menos l
   const avisos = await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle, propias: new Set(['A0', 'I0']) });
   expect(avisos).toEqual([]);
   expect(filas.map(f => f.mostradorKoreEfectivo)).toEqual([850, 0]);
+  // 2026-12-01: desglose por global para "Recibí efectivo".
+  expect(filas.map(f => f.mostradorGlobales)).toEqual([[{ factura: 'A0-G1', total: 1000, noEfectivo: 150, efectivo: 850 }], []]);
   expect(erp.obtenerDesglosesCobroPorFactura).toHaveBeenCalledTimes(1);
 });
 
@@ -430,4 +432,6 @@ test('_contadoFacturado: solo efectivo del día con factura individual', () => {
   ];
   fichas._contadoFacturado({ filas, detalle });
   expect(filas.map(f => f.contadoFacturadoEfectivo)).toEqual([14276.76, 0]);
+  // 2026-12-01: cada renglón que suma queda marcado para el desglose de "Recibí efectivo".
+  expect(detalle.filter(d => d.recibi === 'contadoFacturadoEfectivo').map(d => d.factura)).toEqual(['A0-1', 'A0-2']);
 });

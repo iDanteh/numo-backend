@@ -1925,11 +1925,24 @@ const MINIMO_SOBRANTE_SF = 1;
 // 30-nov $5,839.43 tomaban el depósito BBVA 054314 del 22-oct, $5,000 del abono
 // del 21-oct, porque era el único ligado a la factura): lejos del día de la
 // póliza y sin cuadrar con el cobro → no es su depósito.
+// Efectivo cobrado en la caja propia (forma 01, no EFECTIVO-COS/PXA/DEP.): solo
+// toma un depósito ligado si ese depósito aplicó a la factura lo mismo que este
+// cobro (±$1, como el ajuste de centavos), sin importar la fecha — el efectivo
+// de caja va al efectivo del día; solo un "depósito en efectivo" que el cliente
+// hizo al banco por ese mismo monto es su depósito.
 const DIAS_MAX_DEPOSITO_AJENO = 7;
-function _esDepositoDeOtroAbono(dep, monto) {
-  if (!dep || dep._distanciaDias == null || dep._distanciaDias <= DIAS_MAX_DEPOSITO_AJENO) return false;
+const TOLERANCIA_EFECTIVO_DEPOSITO = 1;
+function _esEfectivoCajaPropia(m) {
+  const serie = String(m?.serie ?? '');
+  return m?.formaPago === '01' && serie !== 'EFECTIVO-COS' && serie !== 'PXA' && !serie.startsWith('DEP. ');
+}
+function _esDepositoDeOtroAbono(dep, monto, { efectivoCajaPropia = false } = {}) {
+  if (!dep) return false;
   const capacidad = dep._montoAplicado ?? (dep._facturasDeposito === 1 ? dep.montoBancoReal : null);
-  return capacidad != null && Math.abs(Number(monto) - capacidad) > TOLERANCIA_CENTAVOS_DEPOSITO;
+  if (capacidad == null) return false;
+  if (efectivoCajaPropia) return Math.abs(Number(monto) - capacidad) > TOLERANCIA_EFECTIVO_DEPOSITO;
+  if (dep._distanciaDias == null || dep._distanciaDias <= DIAS_MAX_DEPOSITO_AJENO) return false;
+  return Math.abs(Number(monto) - capacidad) > TOLERANCIA_CENTAVOS_DEPOSITO;
 }
 
 function anotarCargosPorFacturaSinAgrupar(movs, subcodigoTransferencia, verdadBancaria, nombresClientes = null, { fechaPoliza = null } = {}) {
@@ -2045,7 +2058,8 @@ function anotarCargosPorFacturaSinAgrupar(movs, subcodigoTransferencia, verdadBa
     const bancarioElegido = m.reglaNombre === REGLA_SF_COBRANZA
       ? ([...(bancarioBase?._candidatos ?? []), ...(bancarioBase ? [bancarioBase] : [])].find(c => c.referencia && c.referencia === m.serie) ?? null)
       : (esCargoCajaBanco ? _depositoPorMonto(bancarioBase, llaveBancaria, Number(m.debe)) : bancarioBase);
-    const bancario = (esCargoCajaBanco && m.reglaNombre !== REGLA_SF_COBRANZA && _esDepositoDeOtroAbono(bancarioElegido, m.debe))
+    const bancario = (esCargoCajaBanco && m.reglaNombre !== REGLA_SF_COBRANZA
+      && _esDepositoDeOtroAbono(bancarioElegido, m.debe, { efectivoCajaPropia: _esEfectivoCajaPropia(m) }))
       ? null : bancarioElegido;
     // Cheque con depósito real ligado en Bancos ("Depósito S.B.C.", "DEP
     // CHEQUE BNM") va igual que una transferencia: banco real, folio de Numo
@@ -6204,7 +6218,7 @@ module.exports = {
   // Exports temporales de diagnóstico (solo lectura, sin cambio de comportamiento
   // — expone funciones ya existentes para poder reproducir el pipeline real de
   // exportContpaqXlsx desde un script aislado). Seguro quitarlos después.
-  _construirVerdadBancaria: construirVerdadBancaria, _categorizarAjusteContado: categorizarAjusteContado, _anotarCargosPorFacturaSinAgrupar: anotarCargosPorFacturaSinAgrupar, _esDepositoDeOtroAbono, _enriquecerConceptoConCliente: enriquecerConceptoConCliente, _construirBancoRealPorTicket: construirBancoRealPorTicket,
+  _construirVerdadBancaria: construirVerdadBancaria, _categorizarAjusteContado: categorizarAjusteContado, _anotarCargosPorFacturaSinAgrupar: anotarCargosPorFacturaSinAgrupar, _esDepositoDeOtroAbono, _esEfectivoCajaPropia, _enriquecerConceptoConCliente: enriquecerConceptoConCliente, _construirBancoRealPorTicket: construirBancoRealPorTicket,
   _extraerCobrosSucursal, _ordenarCobrosIngreso, _armarBloqueContado: armarBloqueContado,
   _construirWorkbookPoliza,
   _uuidsSoloCobroOtraSucursal,

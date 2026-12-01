@@ -4358,6 +4358,11 @@ async function exportContpaqXlsx(id, overrides = {}) {
     movimientos.map(m => ({ serieVentaTicket: m.serieVentaTicket, folioVentaTicket: m.folioVentaTicket })),
   );
 
+  // Recepciones de anticipo 'Venta Sin Cobro' con depósito propio en Bancos
+  // (ver `_renglonesDepositoAnticipos`) — antes de que `_extraerCobrosSucursal`
+  // quite su Cargo.
+  const cargosAnticipoSinCobro = poliza.tipo === 'I' ? movimientos.filter(_esCargoAnticipoSinCobro) : [];
+
   // Cobros de sucursal: se sacan ANTES del pipeline de Contado/Crédito (nunca
   // deben pasar por consolidarCargos) y se reinyectan ya armados una vez que
   // `bloques` está listo (ver _inyectarCobrosSucursal más abajo).
@@ -4514,6 +4519,9 @@ async function exportContpaqXlsx(id, overrides = {}) {
   if (rangoContpaq) await _aplicarFoliosContpaqIngreso(poliza, bloques, rangoContpaq, overrides);
 
   _inyectarCobrosSucursal(bloques, filasCobroSucursal, filasTarjetaCobroSucursal);
+  if (cargosAnticipoSinCobro.length) {
+    _inyectarDepositosAnticipo(bloques, await _renglonesDepositoAnticipos(cargosAnticipoSinCobro, nombresClientes));
+  }
   if (poliza.tipo === 'I' && filasOtrosIngresos.length) {
     const cuentaOtrosIngresos = await AccountPlan.findOne({
       where: { codigo: CUENTA_OTROS_INGRESOS_CONSOLIDADO }, attributes: ['id', 'codigo', 'nombre'], raw: true,
@@ -4770,6 +4778,95 @@ function _conservarAdDeEgresosOcultos(bloques, movimientos) {
     const destino = todos.find(m => m.reglaNombre === 'OPA' && m.serie === serie) ?? todos[0];
     if (!destino) continue;
     destino._cfdiUuidsExtra = [...(destino._cfdiUuidsExtra ?? []), uuid];
+  }
+}
+
+/**
+ * Anticipo cobrado con su propio depósito (2026-12-01, pedido del usuario:
+ * CONSTRUCASA 30-nov, ESCUDO GH BIENES RAICES OPA-01555/01556/01557 — SPEI BBVA
+ * 062025/062023/062022). La recepción del anticipo (Reg 22C) se genera con su
+ * Cargo 'Venta Sin Cobro' en Bancos por identificar, y ese Cargo se quita del
+ * export (decisión 2026-08-27, ver `_extraerCobrosSucursal`): solo salían los
+ * abonos 2103010001/2104010002, sin el depósito. En Bancos el depósito se liga
+ * a la cuenta OPA de Kore (erpLinks serie 'OPA' + folioExterno, sin
+ * folioFiscal), así que `construirVerdadBancaria` (por uuid o serie-folio de la
+ * factura) nunca lo encuentra.
+ *
+ * Solo se usa un depósito identificado cuya ÚNICA liga es esa OPA, y la suma
+ * de sus depósitos debe cuadrar con el anticipo ±$1. Un depósito que también
+ * paga facturas ya sale COMPLETO en el renglón de la factura, OPA incluida
+ * (ver `_unificarRenglonesPorDepositoBancario`): agregarlo aquí lo contaría
+ * dos veces. Sin depósito propio (p. ej. el anticipo que nace de una
+ * devolución) todo queda como antes.
+ * @returns {object[]|null} depósitos a usar, o null
+ */
+const TOLERANCIA_DEPOSITO_ANTICIPO = 1;
+const _folioOpaDeConcepto = (concepto) => /^OPA-(\d+)$/.exec(String(concepto ?? '').trim())?.[1] ?? null;
+function _esCargoAnticipoSinCobro(m) {
+  return m?.tipoOrigen === 'Venta Sin Cobro' && esRecepcionAnticipo(m.reglaNombre)
+    && Number(m.debe) > 0 && !(Number(m.haber) > 0) && _folioOpaDeConcepto(m.concepto) != null;
+}
+function _depositosPropiosDeAnticipo(mov, depositos) {
+  const folioOpa = _folioOpaDeConcepto(mov?.concepto);
+  if (folioOpa == null) return null;
+  const ligados = (depositos ?? []).filter(d => d.isActive !== false && (d.erpLinks ?? [])
+    .some(l => l.serie === 'OPA' && String(l.folioExterno ?? '') === folioOpa));
+  if (!ligados.length) return null;
+  const todosPropios = ligados.every(d => d.status === 'identificado'
+    && typeof d.deposito === 'number' && d.deposito > 0 && /^\d{6}$/.test(String(d.folio ?? ''))
+    && (d.erpLinks ?? []).length === 1);
+  if (!todosPropios) return null;
+  const suma = ligados.reduce((s, d) => s + d.deposito, 0);
+  if (Math.abs(suma - Number(mov.debe)) > TOLERANCIA_DEPOSITO_ANTICIPO) return null;
+  return [...ligados].sort((a, b) => String(a.folio).localeCompare(String(b.folio)));
+}
+
+/**
+ * Renglones de Cargo (banco real, columna C el folio del depósito) para las
+ * recepciones de anticipo con depósito propio — ver `_depositosPropiosDeAnticipo`.
+ */
+async function _renglonesDepositoAnticipos(movimientos, nombresClientes) {
+  const candidatos = (movimientos ?? []).filter(_esCargoAnticipoSinCobro);
+  if (!candidatos.length) return [];
+  const folios = [...new Set(candidatos.map(m => _folioOpaDeConcepto(m.concepto)))];
+  const depositos = await BankMovement.find(
+    { erpLinks: { $elemMatch: { serie: 'OPA', folioExterno: { $in: folios } } } },
+    { folio: 1, banco: 1, deposito: 1, status: 1, isActive: 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 },
+  ).lean();
+  if (!depositos.length) return [];
+  const cuentasBanco = await AccountPlan.findAll({
+    where: { codigo: { [Op.in]: Object.values(BANCO_A_CODIGO_CUENTA) } }, attributes: ['id', 'codigo', 'nombre'], raw: true,
+  });
+  const cuentaPorCodigo = new Map(cuentasBanco.map(r => [r.codigo, { id: r.id, codigo: r.codigo, nombre: r.nombre }]));
+
+  const usados = new Set();
+  const renglones = [];
+  for (const m of candidatos) {
+    const propios = _depositosPropiosDeAnticipo(m, depositos);
+    if (!propios || propios.some(d => usados.has(String(d._id)))) continue;
+    for (const d of propios) usados.add(String(d._id));
+    const nombre = nombresClientes?.get((m.cfdiUuid || '').toUpperCase()) || '';
+    for (const d of propios) {
+      renglones.push({
+        cuenta: cuentaPorCodigo.get(BANCO_A_CODIGO_CUENTA[d.banco]) ?? m.cuenta,
+        serie: d.folio,
+        concepto: [nombre, String(m.concepto).trim()].filter(Boolean).join(' / '),
+        centroCosto: m.centroCostoObj?.clave ?? m.centroCosto ?? '',
+        debe: Math.round(d.deposito * 100) / 100, haber: 0,
+        cfdiUuid: m.cfdiUuid ?? null, _subcodigo: 21, _categoria: null,
+        _ordenCobro: ORDEN_COBRO.TRANSFERENCIA,
+      });
+    }
+  }
+  return renglones;
+}
+
+/** Cada renglón va al bloque donde quedaron los abonos de su anticipo. */
+function _inyectarDepositosAnticipo(bloques, renglones) {
+  for (const r of renglones ?? []) {
+    const destino = bloques.find(b => b.movs.some(x => r.cfdiUuid && x.cfdiUuid === r.cfdiUuid && Number(x.haber) > 0))
+      ?? bloques[0];
+    if (destino) destino.movs.push(r);
   }
 }
 
@@ -6218,7 +6315,7 @@ module.exports = {
   // Exports temporales de diagnóstico (solo lectura, sin cambio de comportamiento
   // — expone funciones ya existentes para poder reproducir el pipeline real de
   // exportContpaqXlsx desde un script aislado). Seguro quitarlos después.
-  _construirVerdadBancaria: construirVerdadBancaria, _categorizarAjusteContado: categorizarAjusteContado, _anotarCargosPorFacturaSinAgrupar: anotarCargosPorFacturaSinAgrupar, _esDepositoDeOtroAbono, _esEfectivoCajaPropia, _enriquecerConceptoConCliente: enriquecerConceptoConCliente, _construirBancoRealPorTicket: construirBancoRealPorTicket,
+  _construirVerdadBancaria: construirVerdadBancaria, _categorizarAjusteContado: categorizarAjusteContado, _anotarCargosPorFacturaSinAgrupar: anotarCargosPorFacturaSinAgrupar, _esDepositoDeOtroAbono, _esEfectivoCajaPropia, _depositosPropiosDeAnticipo, _esCargoAnticipoSinCobro, _renglonesDepositoAnticipos, _inyectarDepositosAnticipo, _enriquecerConceptoConCliente: enriquecerConceptoConCliente, _construirBancoRealPorTicket: construirBancoRealPorTicket,
   _extraerCobrosSucursal, _ordenarCobrosIngreso, _armarBloqueContado: armarBloqueContado,
   _construirWorkbookPoliza,
   _uuidsSoloCobroOtraSucursal,

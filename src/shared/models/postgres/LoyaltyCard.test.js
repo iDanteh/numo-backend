@@ -147,4 +147,21 @@ describe('LoyaltyCard — modelo Sequelize (loyalty_cards)', () => {
       expect(LoyaltyCard.options.defaultScope.attributes.exclude).not.toContain('consultaCodigoMesContador');
     });
   });
+
+  describe('backoff incremental al regenerar el código (2026-12-02)', () => {
+    test('recuperacionSolicitudesContador: INTEGER NOT NULL default 0, NO excluido del defaultScope', () => {
+      const attr = LoyaltyCard.getAttributes().recuperacionSolicitudesContador;
+      expect(attr.allowNull).toBe(false);
+      expect(attr.defaultValue).toBe(0);
+
+      expect(LoyaltyCard.options.defaultScope.attributes.exclude).not.toContain('recuperacionSolicitudesContador');
+    });
+
+    test('recuperacionUltimaSolicitudEn: DATE NULL, NO excluido del defaultScope', () => {
+      const attr = LoyaltyCard.getAttributes().recuperacionUltimaSolicitudEn;
+      expect(attr.allowNull).toBe(true);
+
+      expect(LoyaltyCard.options.defaultScope.attributes.exclude).not.toContain('recuperacionUltimaSolicitudEn');
+    });
+  });
 });

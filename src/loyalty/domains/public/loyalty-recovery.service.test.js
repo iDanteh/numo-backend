@@ -321,6 +321,124 @@ describe('solicitarCodigo — envío del código vía otp-envio.adapter.js (2026
   });
 });
 
+describe('solicitarCodigo — backoff incremental al regenerar el código (2026-12-02)', () => {
+  test('1ra solicitud (sin historial previo) nunca espera', async () => {
+    const card = makeCard({ recuperacionSolicitudesContador: 0, recuperacionUltimaSolicitudEn: null });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    expect(hashCodigo).toHaveBeenCalledWith(CODIGO_REAL);
+    expect(resultado.esperaSegundos).toBeUndefined();
+    expect(card.update).toHaveBeenCalledWith(expect.objectContaining({
+      recuperacionSolicitudesContador: 1,
+      recuperacionUltimaSolicitudEn: expect.any(Date),
+    }));
+  });
+
+  test('2da solicitud antes de 30s → bloquea, NO genera código ni persiste nada, informa esperaSegundos', async () => {
+    const card = makeCard({
+      recuperacionSolicitudesContador: 1,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 5 * 1000), // hace 5s
+    });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    expect(hashCodigo).not.toHaveBeenCalled();
+    expect(card.update).not.toHaveBeenCalled();
+    expect(resultado.esperaSegundos).toBeGreaterThanOrEqual(24);
+    expect(resultado.esperaSegundos).toBeLessThanOrEqual(25);
+  });
+
+  test('2da solicitud después de 30s → genera código normalmente, avanza el contador a 2', async () => {
+    const card = makeCard({
+      recuperacionSolicitudesContador: 1,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 31 * 1000),
+    });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    expect(hashCodigo).toHaveBeenCalledWith(CODIGO_REAL);
+    expect(resultado.esperaSegundos).toBeUndefined();
+    expect(card.update).toHaveBeenCalledWith(expect.objectContaining({ recuperacionSolicitudesContador: 2 }));
+  });
+
+  test('progresión completa: 3ra solicitud exige 2min, 4ta exige 10min, 5ta+ exige 30min (tope, no sigue creciendo)', async () => {
+    const casos = [
+      { contadorPrevio: 2, esperaMs: 2 * 60 * 1000 },
+      { contadorPrevio: 3, esperaMs: 10 * 60 * 1000 },
+      { contadorPrevio: 4, esperaMs: 30 * 60 * 1000 },
+      { contadorPrevio: 10, esperaMs: 30 * 60 * 1000 }, // tope — no crece más allá de la 5ta
+    ];
+    for (const { contadorPrevio, esperaMs } of casos) {
+      const card = makeCard({
+        recuperacionSolicitudesContador: contadorPrevio,
+        recuperacionUltimaSolicitudEn: new Date(Date.now() - (esperaMs - 2000)), // falta ~2s
+      });
+      LoyaltyCard.findOne.mockResolvedValue(card);
+
+      const resultado = await solicitarCodigo(TELEFONO);
+
+      expect(resultado.esperaSegundos).toBeGreaterThanOrEqual(1);
+      expect(resultado.esperaSegundos).toBeLessThanOrEqual(2);
+      expect(card.update).not.toHaveBeenCalled();
+    }
+  });
+
+  test('tras 24h sin solicitudes, el contador se trata como 0 — vuelve a no esperar', async () => {
+    const card = makeCard({
+      recuperacionSolicitudesContador: 10,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 25 * 60 * 60 * 1000), // 25h atrás
+    });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    expect(hashCodigo).toHaveBeenCalledWith(CODIGO_REAL);
+    expect(resultado.esperaSegundos).toBeUndefined();
+    expect(card.update).toHaveBeenCalledWith(expect.objectContaining({ recuperacionSolicitudesContador: 1 }));
+  });
+
+  test('el mensaje cuando está bloqueado es distinto del mensaje genérico de siempre (decisión explícita del usuario: SÍ revela que el teléfono existe)', async () => {
+    LoyaltyCard.findOne.mockResolvedValueOnce(null);
+    const { mensaje: mensajeGenerico } = await solicitarCodigo('5500000000');
+
+    const card = makeCard({
+      recuperacionSolicitudesContador: 1,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 5 * 1000),
+    });
+    LoyaltyCard.findOne.mockResolvedValueOnce(card);
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    expect(resultado.mensaje).not.toBe(mensajeGenerico);
+    expect(resultado.esperaSegundos).toBeGreaterThan(0);
+  });
+
+  test('regenerar durante un backoff NO borra un lockout existente por código incorrecto (bypass real cerrado junto con este feature)', async () => {
+    // Antes de este fix, CUALQUIER llamada a solicitarCodigo que llegara a generar un código
+    // reseteaba recuperacionBloqueadaHasta — acá confirmamos que un intento BLOQUEADO por backoff
+    // ni siquiera llega a ese update(), así que el lockout por código incorrecto sigue vigente.
+    const card = makeCard({
+      recuperacionSolicitudesContador: 1,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 5 * 1000),
+      recuperacionBloqueadaHasta: new Date(Date.now() + 10 * 60 * 1000),
+    });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+
+    await solicitarCodigo(TELEFONO);
+
+    expect(card.update).not.toHaveBeenCalled();
+  });
+});
+
 describe('confirmarCodigoConsulta — formato inválido rechaza sin tocar la base de datos', () => {
   test.each([
     ['sin código', TELEFONO, undefined],
@@ -571,13 +689,13 @@ describe('confirmarCodigoConsulta — reemplazo del NIP estático en la ruta pú
     expect(card.update).toHaveBeenCalledWith(expect.objectContaining({ recuperacionIntentosFallidos: expect.any(Number) }));
   });
 
-  test('código correcto pero tarjeta inactiva → 422 genérico, no consume el código ni devuelve saldo', async () => {
+  test('código correcto pero tarjeta inactiva → error DISTINTO (LOYALTY_TARJETA_INACTIVA, 2026-12-02), no consume el código ni devuelve saldo', async () => {
     const card = makeCard({ activa: false });
     LoyaltyCard.findOne.mockResolvedValue(card);
     compararCodigo.mockResolvedValue(true);
 
     await expect(confirmarCodigoConsulta(TELEFONO, CODIGO_REAL)).rejects.toMatchObject({
-      statusCode: 422, code: 'LOYALTY_RECOVERY_FAILED',
+      statusCode: 422, code: 'LOYALTY_TARJETA_INACTIVA',
     });
     expect(card.update).not.toHaveBeenCalled();
   });
@@ -867,12 +985,14 @@ describe('verConsultaSesion — "ver de nuevo" sin pedir un código nuevo (2026-
     await expect(verConsultaSesion(TELEFONO, 'token-malo')).rejects.toMatchObject({ statusCode: 422 });
   });
 
-  test('tarjeta inactiva → 422 genérico aunque el token sea correcto', async () => {
+  test('tarjeta inactiva → error DISTINTO (LOYALTY_TARJETA_INACTIVA, 2026-12-02) aunque el token sea correcto', async () => {
     const card = makeCardConSesion({ activa: false });
     LoyaltyCard.findOne.mockResolvedValue(card);
     compararSesionToken.mockReturnValue(true);
 
-    await expect(verConsultaSesion(TELEFONO, SESION_TOKEN)).rejects.toMatchObject({ statusCode: 422 });
+    await expect(verConsultaSesion(TELEFONO, SESION_TOKEN)).rejects.toMatchObject({
+      statusCode: 422, code: 'LOYALTY_TARJETA_INACTIVA',
+    });
     expect(card.update).not.toHaveBeenCalled();
   });
 
@@ -1046,13 +1166,13 @@ describe('guardarEmailConsulta — correo de contacto futuro, no consume un uso 
     });
   });
 
-  test('tarjeta inactiva → 422 genérico, nunca persiste el email', async () => {
+  test('tarjeta inactiva → error DISTINTO (LOYALTY_TARJETA_INACTIVA, 2026-12-02), nunca persiste el email', async () => {
     const card = makeCardConSesion({ activa: false });
     LoyaltyCard.findOne.mockResolvedValue(card);
     compararSesionToken.mockReturnValue(true);
 
     await expect(guardarEmailConsulta(TELEFONO, SESION_TOKEN, 'cliente@correo.com')).rejects.toMatchObject({
-      statusCode: 422, code: 'LOYALTY_RECOVERY_FAILED',
+      statusCode: 422, code: 'LOYALTY_TARJETA_INACTIVA',
     });
     expect(card.update).not.toHaveBeenCalled();
   });
@@ -1139,13 +1259,13 @@ describe('guardarFechaNacimientoConsulta — fecha de nacimiento certificada por
     });
   });
 
-  test('tarjeta inactiva → 422 genérico, nunca persiste la fecha', async () => {
+  test('tarjeta inactiva → error DISTINTO (LOYALTY_TARJETA_INACTIVA, 2026-12-02), nunca persiste la fecha', async () => {
     const card = makeCardConSesion({ activa: false });
     LoyaltyCard.findOne.mockResolvedValue(card);
     compararSesionToken.mockReturnValue(true);
 
     await expect(guardarFechaNacimientoConsulta(TELEFONO, SESION_TOKEN, '2000-01-15')).rejects.toMatchObject({
-      statusCode: 422, code: 'LOYALTY_RECOVERY_FAILED',
+      statusCode: 422, code: 'LOYALTY_TARJETA_INACTIVA',
     });
     expect(card.update).not.toHaveBeenCalled();
   });
@@ -1240,13 +1360,13 @@ describe('guardarFotoConsulta — foto propia del cliente (2026-11-23)', () => {
     });
   });
 
-  test('tarjeta inactiva → 422 genérico, nunca sube a Drive', async () => {
+  test('tarjeta inactiva → error DISTINTO (LOYALTY_TARJETA_INACTIVA, 2026-12-02), nunca sube a Drive', async () => {
     const card = makeCardConSesion({ activa: false });
     LoyaltyCard.findOne.mockResolvedValue(card);
     compararSesionToken.mockReturnValue(true);
 
     await expect(guardarFotoConsulta(TELEFONO, SESION_TOKEN, BUFFER, MIMETYPE)).rejects.toMatchObject({
-      statusCode: 422, code: 'LOYALTY_RECOVERY_FAILED',
+      statusCode: 422, code: 'LOYALTY_TARJETA_INACTIVA',
     });
     expect(subirFotoCliente).not.toHaveBeenCalled();
   });

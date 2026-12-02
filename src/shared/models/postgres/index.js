@@ -956,6 +956,15 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS canje_intentos_fallidos  INTEGER NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS canje_bloqueada_hasta    TIMESTAMPTZ
   `).catch(e => console.warn('[syncModels] ADD COLUMN canje_codigo_* (loyalty_cards):', e.message));
+
+  // Backoff incremental al regenerar el código OTP (2026-12-02, consulta pública) — columnas
+  // nuevas sobre loyalty_cards, que YA existía con datos reales: idempotente, mismo patrón que
+  // el resto de este archivo. Ver LoyaltyCard.js y loyalty-recovery.service.js#solicitarCodigo.
+  await LoyaltyCard.sequelize.query(`
+    ALTER TABLE loyalty_cards
+      ADD COLUMN IF NOT EXISTS recuperacion_solicitudes_contador INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS recuperacion_ultima_solicitud_en  TIMESTAMPTZ
+  `).catch(e => console.warn('[syncModels] ADD COLUMN recuperacion_solicitudes_contador/recuperacion_ultima_solicitud_en (loyalty_cards):', e.message));
 }
 
 module.exports = { User, BankConfig, BankRule, AccountPlan, Entity, PeriodoFiscal, CierreMesHistorico, ReportePorFacturar, Permission, Role, Poliza, PolizaMovimiento, CfdiMappingRule, CentroCosto, Terminal, ClienteCatalogo, CobroSucursalPendiente, CobroSucursalPendienteCobranza, Notificacion, ConfigSection, GlobalConfig, ConfigAuditLog, PolizaAuditLog, LoyaltyCard, LoyaltyPointsLedger, LoyaltyTierHistory, LoyaltyCardAuditLog, LoyaltyAdjustmentReason, LoyaltyPendingEnrollment, LoyaltyPromotion, LoyaltySecurityEvent, LoyaltyKoreConcepto, LoyaltyKoreFormaPago, LoyaltyKoreNivel, LoyaltyKoreVentaFallida, LoyaltyKoreVentaLog, LoyaltyWhatsappDeliveryStatus, syncModels };

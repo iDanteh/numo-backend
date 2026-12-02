@@ -726,7 +726,10 @@ async function guardarFechaNacimientoConsulta(telefono, token, fechaNacimiento, 
     cardId: card.id,
     antes,
     despues: { fechaNacimientoCliente: fechaStr },
-    accion: 'actualizacion_fecha_nacimiento_publico',
+    // 'actualizacion_nac_publico', NUNCA el nombre completo ('actualizacion_fecha_nacimiento_
+    // publico', 38 caracteres) — accion es VARCHAR(30) en LoyaltyCardAuditLog.js, encontrado con
+    // un 500 real en producción (2026-12-02): "value too long for type character varying(30)".
+    accion: 'actualizacion_nac_publico',
     origen: 'cliente',
   });
   _registrarEvento('guardar_fecha_nacimiento', 'exito', null, card.telefono, ctx.ip);

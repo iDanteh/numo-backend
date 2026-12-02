@@ -694,8 +694,12 @@ const ejecutarDescargaMasiva = async ({ tipos: tiposObjetivo = ['Emitidos'], sol
   const periodo   = parseInt(diaPeriodo.split('-')[1], 10);
 
   // ── Rangos de descarga ───────────────────────────────────────────────────────
-  // Día actual: de las 00:00 a 2 minutos antes de ahora (el SAT no acepta un fin
-  // de rango en el futuro). Nocturna: últimos 3 días, XMLs completos.
+  // Día actual: desde AYER a las 00:00 hasta 2 minutos antes de ahora (el SAT no acepta
+  // un fin de rango en el futuro). Incluye ayer (2026-12-02, pedido del usuario): el SAT
+  // filtra por fecha de EMISIÓN, y una factura con fecha de ayer timbrada hoy en la mañana
+  // (F0-261200014: emitida 1-dic 13:21, timbrada 2-dic 11:17) no la traía ni la nocturna
+  // (aún no estaba timbrada) ni la del día actual (solo hoy). El periodo de cada CFDI sale
+  // de su propia fecha (_periodoDeFecha). Nocturna: últimos 3 días, XMLs completos.
   const horaCorteMX = () => new Intl.DateTimeFormat('en-GB', {
     timeZone: 'America/Mexico_City', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
   }).format(new Date(Date.now() - 2 * 60 * 1000));
@@ -705,10 +709,10 @@ const ejecutarDescargaMasiva = async ({ tipos: tiposObjetivo = ['Emitidos'], sol
   }
   const rangos = soloHoy
     ? [{
-      fechaInicio:   `${hoyMXStr}T00:00:00`,
+      fechaInicio:   `${ayerMXStr}T00:00:00`,
       fechaFin:      `${hoyMXStr}T${horaCorteMX()}`,
       tipoSolicitud: 'CFDI',
-      label: `día actual (${hoyMXStr})`,
+      label: `ayer y día actual (${ayerMXStr} → ${hoyMXStr})`,
     }]
     : [{
       fechaInicio:    `${tresMXStr}T00:00:00`,

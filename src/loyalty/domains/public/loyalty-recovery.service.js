@@ -83,6 +83,22 @@
  * distinto hacia afuera. `confirmarCodigoConsulta` no necesita ningún chequeo nuevo: sin código
  * real generado, cualquier intento de confirmación falla solo en `_validarCodigo` por "sin código
  * vigente", el mismo error de siempre.
+ *
+ * Tarjeta inactiva (2026-12-02, pedido explícito del usuario — rompe el threat model A PROPÓSITO,
+ * decisión confirmada): a diferencia de TODO lo demás en este archivo, `confirmarCodigoConsulta` y
+ * `_validarSesion` SÍ distinguen una tarjeta inactiva (`TarjetaInactivaError`, mensaje "acude a tu
+ * sucursal más cercana") del resto de las fallas. Solo ocurre DESPUÉS de que el cliente ya probó
+ * que controla el teléfono (código OTP correcto o token de sesión válido) — a esa altura revelar
+ * "está inactiva" ya no sirve para enumerar teléfonos que no se controlan.
+ *
+ * Backoff incremental al REGENERAR el código (2026-12-02, pedido explícito del usuario — mismo
+ * criterio de romper el threat model a propósito, con una diferencia importante: esto SÍ es
+ * sondeable sin haber recibido nunca un código real, ver `solicitarCodigo`): pedir un código nuevo
+ * repetidas veces exige esperar cada vez más (0 → 30s → 2min → 10min → 30min, tope), contador que
+ * se reinicia solo tras 24h sin solicitudes (`recuperacionSolicitudesContador`/
+ * `recuperacionUltimaSolicitudEn` en LoyaltyCard.js). Cierra de paso un bug real preexistente:
+ * regenerar un código borraba `recuperacionBloqueadaHasta` (el lockout por ADIVINAR mal el código),
+ * un bypass trivial del lockout que ahora queda mucho más caro de explotar.
  */
 
 const { LoyaltyCard, LoyaltySecurityEvent, LoyaltyWhatsappDeliveryStatus } = require('../../../shared/models/postgres');
@@ -110,6 +126,15 @@ const { subirFotoCliente } = require('../cards/drive-loyalty-foto.service');
 
 const CODIGO_VIGENCIA_MS = 10 * 60 * 1000;
 
+// Backoff incremental al regenerar el código (2026-12-02, pedido explícito del usuario) — ver
+// columnas recuperacionSolicitudesContador/recuperacionUltimaSolicitudEn en LoyaltyCard.js.
+// Índice = número de solicitud (1ra, 2da, 3ra...) MENOS 1; a partir de la 5ta se mantiene en el
+// último valor (tope). La 1ra solicitud (o la 1ra tras el reset de 24h) nunca espera.
+const REGENERACION_ESPERAS_MS = [0, 30 * 1000, 2 * 60 * 1000, 10 * 60 * 1000, 30 * 60 * 1000];
+// Ventana tras la cual una racha de regeneraciones se considera "vieja" y el contador vuelve a 0 —
+// mismo criterio de reset perezoso (de solo lectura) que _consultaCodigoMesContadorActual.
+const REGENERACION_RESET_MS = 24 * 60 * 60 * 1000;
+
 // Sesión de consulta post-código (2026-11-09) — ver docstring de arriba. El número de usos ya NO
 // es fijo (2026-11-20): se resuelve en vivo vía configService.obtenerSesionConsultaUsosMax()
 // dentro de confirmarCodigoConsulta (default 3, 0 deshabilita las vistas extra).
@@ -133,6 +158,15 @@ function _periodoActualMexico() {
  *  persistir nada todavía (eso lo decide cada llamador). */
 function _consultaCodigoMesContadorActual(card) {
   return card.consultaCodigoMesPeriodo === _periodoActualMexico() ? card.consultaCodigoMesContador : 0;
+}
+
+/** Contador efectivo de solicitudes consecutivas para el backoff de regeneración — mismo criterio
+ *  de reset perezoso que _consultaCodigoMesContadorActual: si pasaron más de 24h desde la última
+ *  solicitud real (o nunca hubo una), el contador real es 0. */
+function _regeneracionContadorActivo(card) {
+  if (!card.recuperacionUltimaSolicitudEn) return 0;
+  const transcurrido = Date.now() - new Date(card.recuperacionUltimaSolicitudEn).getTime();
+  return transcurrido > REGENERACION_RESET_MS ? 0 : card.recuperacionSolicitudesContador;
 }
 
 const TELEFONO_RE = /^\d{10}$/;
@@ -160,6 +194,18 @@ class RecoveryFailedError extends UnprocessableError {
   constructor() {
     super('El código no es válido o expiró.');
     this.code = 'LOYALTY_RECOVERY_FAILED';
+  }
+}
+
+/** Distinto de RecoveryFailedError a propósito (2026-12-02, pedido explícito del usuario): una
+ *  tarjeta inactiva solo se revela DESPUÉS de que el cliente ya probó que controla el teléfono
+ *  (código OTP correcto o token de sesión válido) — a esa altura ya no es una señal de
+ *  enumeración útil para quien no tiene el código real. Se usa en confirmarCodigoConsulta y
+ *  _validarSesion, nunca en solicitarCodigo (ese paso sigue 100% genérico). */
+class TarjetaInactivaError extends UnprocessableError {
+  constructor() {
+    super('Tu tarjeta está inactiva. Acude a tu sucursal más cercana.');
+    this.code = 'LOYALTY_TARJETA_INACTIVA';
   }
 }
 
@@ -279,6 +325,28 @@ async function solicitarCodigo(telefono, { ip } = {}) {
     return { mensaje: MENSAJE_SOLICITUD_GENERICO };
   }
 
+  // Backoff incremental al regenerar el código (2026-12-02, pedido explícito del usuario) — a
+  // diferencia de los 2 chequeos de arriba (formato/teléfono desconocido) y del límite mensual,
+  // ACÁ SÍ se revela el tiempo de espera real: decisión explícita del usuario, aceptando que esto
+  // delata que el teléfono existe (sondeable sin haber recibido nunca un código real) a cambio de
+  // poder mostrarle al cliente cuánto falta. Antes de este fix, pedir un código nuevo no tenía
+  // ningún freno — y de paso borraba cualquier lockout existente por código incorrecto
+  // (recuperacionBloqueadaHasta, ver más abajo), un bypass real que este backoff también cierra.
+  const solicitudesPrevias = _regeneracionContadorActivo(card);
+  const proximaSolicitud = solicitudesPrevias + 1;
+  const esperaRequeridaMs = REGENERACION_ESPERAS_MS[Math.min(proximaSolicitud - 1, REGENERACION_ESPERAS_MS.length - 1)];
+  if (esperaRequeridaMs > 0 && card.recuperacionUltimaSolicitudEn) {
+    const transcurridoMs = Date.now() - new Date(card.recuperacionUltimaSolicitudEn).getTime();
+    if (transcurridoMs < esperaRequeridaMs) {
+      const esperaSegundos = Math.ceil((esperaRequeridaMs - transcurridoMs) / 1000);
+      _logFallo('solicitud_codigo', 'backoff regeneracion', telefonoStr, ip);
+      return {
+        mensaje: 'Ya te enviamos un código a este teléfono. Esperá un momento antes de pedir uno nuevo.',
+        esperaSegundos,
+      };
+    }
+  }
+
   const codigo = generarCodigoRecuperacion();
   const recuperacionCodigoHash = await hashCodigo(codigo);
   await card.update({
@@ -286,6 +354,8 @@ async function solicitarCodigo(telefono, { ip } = {}) {
     recuperacionExpiraEn: new Date(Date.now() + CODIGO_VIGENCIA_MS),
     recuperacionIntentosFallidos: 0,
     recuperacionBloqueadaHasta: null,
+    recuperacionSolicitudesContador: proximaSolicitud,
+    recuperacionUltimaSolicitudEn: new Date(),
   });
 
   // El código NUNCA en el log, igual que el NIP — solo confirmamos que se
@@ -402,13 +472,12 @@ async function _validarCodigo(telefono, codigo, { ip } = {}) {
 async function confirmarCodigoConsulta(telefono, codigo, ctx = {}) {
   const card = await _validarCodigo(telefono, codigo, ctx);
 
-  // Mismo criterio que consultaPublica: una tarjeta inactiva no debe
-  // devolver saldo, con el mismo error genérico (nunca distinguir la causa).
-  // No consume el código acá — un código solo se da por usado si el intento
-  // efectivamente tuvo éxito.
+  // 2026-12-02 (pedido explícito del usuario): a diferencia del resto de este archivo, acá SÍ se
+  // distingue — ver docstring de TarjetaInactivaError. No consume el código acá — un código solo
+  // se da por usado si el intento efectivamente tuvo éxito.
   if (!card.activa) {
     _logFallo('confirmacion_codigo', 'tarjeta inactiva', telefono, ctx.ip);
-    throw new RecoveryFailedError();
+    throw new TarjetaInactivaError();
   }
 
   // Sesión corta post-código (2026-11-09) — ver docstring del archivo. El token viaja en texto
@@ -511,11 +580,10 @@ async function _validarSesion(telefono, token, tipoEvento, { ip } = {}) {
     throw new RecoveryFailedError();
   }
 
-  // Mismo criterio que confirmarCodigoConsulta: una tarjeta inactiva no debe devolver saldo ni
-  // dejar guardar un email, con el mismo error genérico.
+  // Mismo criterio que confirmarCodigoConsulta (2026-12-02) — ver docstring de TarjetaInactivaError.
   if (!card.activa) {
     _logFallo(tipoEvento, 'tarjeta inactiva', telefonoStr, ip);
-    throw new RecoveryFailedError();
+    throw new TarjetaInactivaError();
   }
 
   return card;
@@ -722,5 +790,5 @@ async function guardarFotoConsulta(telefono, token, buffer, mimetype, ctx = {}) 
 module.exports = {
   solicitarCodigo, confirmarCodigoConsulta, verConsultaSesion, guardarEmailConsulta,
   guardarFechaNacimientoConsulta, guardarFotoConsulta,
-  RecoveryFailedError, EmailInvalidoError, FechaNacimientoInvalidaError, FotoInvalidaError,
+  RecoveryFailedError, TarjetaInactivaError, EmailInvalidoError, FechaNacimientoInvalidaError, FotoInvalidaError,
 };

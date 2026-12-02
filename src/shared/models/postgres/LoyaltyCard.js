@@ -94,6 +94,23 @@ const LoyaltyCard = sequelize.define('LoyaltyCard', {
     allowNull: true,
     comment:   'Bloqueo temporal tras 5 intentos fallidos del código de recuperación: 15 min desde el 5to fallo.',
   },
+  // ── Backoff incremental al REGENERAR el código (2026-12-02, pedido explícito del usuario) ──────
+  // Distinto de recuperacionIntentosFallidos/recuperacionBloqueadaHasta (ESE es el lockout por
+  // ADIVINAR mal el código, ya existente) — este es el lockout por pedir un código NUEVO muchas
+  // veces seguidas, que antes no tenía ningún freno (y de paso, pedir un código nuevo borraba
+  // cualquier lockout existente de recuperacionBloqueadaHasta — ver solicitarCodigo() en
+  // loyalty-recovery.service.js, bug real cerrado junto con este feature).
+  recuperacionSolicitudesContador: {
+    type:         DataTypes.INTEGER,
+    allowNull:    false,
+    defaultValue: 0,
+    comment:      'Solicitudes de código consecutivas en la ventana activa (ver recuperacionUltimaSolicitudEn) — reset perezoso tras 24h sin solicitudes, mismo criterio de lectura que consultaCodigoMesContador.',
+  },
+  recuperacionUltimaSolicitudEn: {
+    type:      DataTypes.DATE,
+    allowNull: true,
+    comment:   'Timestamp de la última solicitud de código real (no de un intento bloqueado por backoff). Si pasaron más de 24h, recuperacionSolicitudesContador se trata como 0 sin importar su valor guardado.',
+  },
   createdById: {
     type:      DataTypes.STRING(200),
     allowNull: true,

@@ -59,7 +59,15 @@ const BANK_PREFIX = {
 // movimientos nuevos, pero este regex se mantiene igual como defensa adicional para
 // movimientos YA importados antes del fix (con `numeroAutorizacion:'******1014'` guardado
 // tal cual) que todavía puedan pasar por Capas 1c/2/dedup intra-lote.
-const BBVA_PSEUDO_AUTH_RE = /^(BNET|REFBNTC|COMPENSACION|\*+\d+)$/i;
+// `REFBNTC\d*` (2026-12-02): "REFBNTC" ya cubría el token suelto, pero no el caso real
+// donde viene pegado a dígitos, ej. "TRASPASO A TERCEROS / REFBNTC00500224 PAGO FACT 152
+// BMRCASH". Confirmado contra BD: "REFBNTC00500224" se repite idéntico en 13 combinaciones
+// auth+monto distintas de TRASPASO A TERCEROS / PAGO A TERCEROS / TRASPASO ENTRE CUENTAS
+// PROPIAS a facturas y destinatarios distintos — es la referencia fija del servicio de
+// banca en línea BMRCASH, no un folio por transacción. Sin este guard, Capa 1b del dedup
+// (banco+numeroAutorizacion+monto, sin ventana de fecha) perdería una transferencia real
+// el día que otra transferencia distinta, en otro mes, coincida en el monto exacto.
+const BBVA_PSEUDO_AUTH_RE = /^(BNET|REFBNTC\d*|COMPENSACION|\*+\d+)$/i;
 
 function isBBVAPseudoAuth(banco, auth) {
   if (banco !== 'BBVA' || !auth) return false;

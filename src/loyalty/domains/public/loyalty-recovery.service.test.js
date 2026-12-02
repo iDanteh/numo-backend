@@ -59,6 +59,7 @@ jest.mock('../cards/drive-loyalty-foto.service', () => ({
 jest.mock('../config/loyalty-config.service', () => ({
   obtenerConsultaCodigoMaxMes: jest.fn(),
   obtenerSesionConsultaUsosMax: jest.fn(),
+  obtenerBackoffRegeneracionConfig: jest.fn(),
 }));
 
 const { LoyaltyCard, LoyaltySecurityEvent } = require('../../../shared/models/postgres');
@@ -141,6 +142,12 @@ beforeEach(() => {
   // el comportamiento de todos los tests que no ejercitan este límite explícitamente, ver describe
   // dedicado más abajo.
   configService.obtenerSesionConsultaUsosMax.mockResolvedValue(3);
+  // Default: los mismos valores que vivían hardcodeados antes de 2026-12-02 (30s/2min/10min/30min,
+  // reset 24h) — preserva el comportamiento de todos los tests del describe de backoff que no
+  // mockean esta config explícitamente.
+  configService.obtenerBackoffRegeneracionConfig.mockResolvedValue({
+    paso2Seg: 30, paso3Seg: 120, paso4Seg: 600, paso5Seg: 1800, resetHoras: 24,
+  });
 });
 
 afterAll(() => {
@@ -420,6 +427,44 @@ describe('solicitarCodigo — backoff incremental al regenerar el código (2026-
 
     expect(resultado.mensaje).not.toBe(mensajeGenerico);
     expect(resultado.esperaSegundos).toBeGreaterThan(0);
+  });
+
+  test('los tiempos de espera son configurables (2026-12-02) — un valor distinto al default cambia el backoff real', async () => {
+    configService.obtenerBackoffRegeneracionConfig.mockResolvedValue({
+      paso2Seg: 5, paso3Seg: 10, paso4Seg: 15, paso5Seg: 20, resetHoras: 1,
+    });
+    const card = makeCard({
+      recuperacionSolicitudesContador: 1,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 2 * 1000), // hace 2s
+    });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    // Con el default (30s) esto NO hubiera bloqueado (2s < 30s igual bloquea, mal ejemplo) — el
+    // punto real: con paso2Seg=5 configurado, la espera restante es ~3s, no ~28s (default).
+    expect(resultado.esperaSegundos).toBeGreaterThanOrEqual(2);
+    expect(resultado.esperaSegundos).toBeLessThanOrEqual(3);
+  });
+
+  test('reset configurable (resetHoras) distinto de 24 — una racha vieja según el valor custom ya no bloquea', async () => {
+    configService.obtenerBackoffRegeneracionConfig.mockResolvedValue({
+      paso2Seg: 30, paso3Seg: 120, paso4Seg: 600, paso5Seg: 1800, resetHoras: 1, // 1h en vez de 24h
+    });
+    const card = makeCard({
+      recuperacionSolicitudesContador: 10,
+      recuperacionUltimaSolicitudEn: new Date(Date.now() - 2 * 60 * 60 * 1000), // 2h atrás
+    });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    generarCodigoRecuperacion.mockReturnValue(CODIGO_REAL);
+    hashCodigo.mockResolvedValue('hash-nuevo');
+
+    const resultado = await solicitarCodigo(TELEFONO);
+
+    // Con el default (24h) esto SEGUIRÍA bloqueado (solo pasaron 2h) — con resetHoras=1
+    // configurado, el reset ya ocurrió y genera código normalmente.
+    expect(hashCodigo).toHaveBeenCalledWith(CODIGO_REAL);
+    expect(resultado.esperaSegundos).toBeUndefined();
   });
 
   test('regenerar durante un backoff NO borra un lockout existente por código incorrecto (bypass real cerrado junto con este feature)', async () => {

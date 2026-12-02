@@ -126,14 +126,17 @@ const { subirFotoCliente } = require('../cards/drive-loyalty-foto.service');
 
 const CODIGO_VIGENCIA_MS = 10 * 60 * 1000;
 
-// Backoff incremental al regenerar el código (2026-12-02, pedido explícito del usuario) — ver
-// columnas recuperacionSolicitudesContador/recuperacionUltimaSolicitudEn en LoyaltyCard.js.
-// Índice = número de solicitud (1ra, 2da, 3ra...) MENOS 1; a partir de la 5ta se mantiene en el
-// último valor (tope). La 1ra solicitud (o la 1ra tras el reset de 24h) nunca espera.
-const REGENERACION_ESPERAS_MS = [0, 30 * 1000, 2 * 60 * 1000, 10 * 60 * 1000, 30 * 60 * 1000];
-// Ventana tras la cual una racha de regeneraciones se considera "vieja" y el contador vuelve a 0 —
-// mismo criterio de reset perezoso (de solo lectura) que _consultaCodigoMesContadorActual.
-const REGENERACION_RESET_MS = 24 * 60 * 60 * 1000;
+// Backoff incremental al regenerar el código (2026-12-02, pedido explícito del usuario — hecho
+// configurable el mismo día a pedido explícito también: "¿lo podemos hacer incrementable? para
+// poder controlar los tiempos a mi gusto") — ver columnas recuperacionSolicitudesContador/
+// recuperacionUltimaSolicitudEn en LoyaltyCard.js, y obtenerBackoffRegeneracionConfig()/
+// guardarBackoffRegeneracionConfig() en loyalty-config.service.js para los valores reales
+// (Configuración de Tuberos). Índice del array = número de solicitud (1ra, 2da, 3ra...) MENOS 1;
+// a partir de la 5ta se mantiene en el último valor (tope). La 1ra solicitud (o la 1ra tras el
+// reset configurable) nunca espera.
+function _esperasMsDesdeConfig({ paso2Seg, paso3Seg, paso4Seg, paso5Seg }) {
+  return [0, paso2Seg * 1000, paso3Seg * 1000, paso4Seg * 1000, paso5Seg * 1000];
+}
 
 // Sesión de consulta post-código (2026-11-09) — ver docstring de arriba. El número de usos ya NO
 // es fijo (2026-11-20): se resuelve en vivo vía configService.obtenerSesionConsultaUsosMax()
@@ -161,12 +164,13 @@ function _consultaCodigoMesContadorActual(card) {
 }
 
 /** Contador efectivo de solicitudes consecutivas para el backoff de regeneración — mismo criterio
- *  de reset perezoso que _consultaCodigoMesContadorActual: si pasaron más de 24h desde la última
- *  solicitud real (o nunca hubo una), el contador real es 0. */
-function _regeneracionContadorActivo(card) {
+ *  de reset perezoso que _consultaCodigoMesContadorActual: si pasaron más de `resetHoras` desde la
+ *  última solicitud real (o nunca hubo una), el contador real es 0. `resetHoras` configurable, ver
+ *  obtenerBackoffRegeneracionConfig(). */
+function _regeneracionContadorActivo(card, resetHoras) {
   if (!card.recuperacionUltimaSolicitudEn) return 0;
   const transcurrido = Date.now() - new Date(card.recuperacionUltimaSolicitudEn).getTime();
-  return transcurrido > REGENERACION_RESET_MS ? 0 : card.recuperacionSolicitudesContador;
+  return transcurrido > resetHoras * 60 * 60 * 1000 ? 0 : card.recuperacionSolicitudesContador;
 }
 
 const TELEFONO_RE = /^\d{10}$/;
@@ -332,9 +336,11 @@ async function solicitarCodigo(telefono, { ip } = {}) {
   // poder mostrarle al cliente cuánto falta. Antes de este fix, pedir un código nuevo no tenía
   // ningún freno — y de paso borraba cualquier lockout existente por código incorrecto
   // (recuperacionBloqueadaHasta, ver más abajo), un bypass real que este backoff también cierra.
-  const solicitudesPrevias = _regeneracionContadorActivo(card);
+  const backoffConfig = await configService.obtenerBackoffRegeneracionConfig();
+  const esperasMs = _esperasMsDesdeConfig(backoffConfig);
+  const solicitudesPrevias = _regeneracionContadorActivo(card, backoffConfig.resetHoras);
   const proximaSolicitud = solicitudesPrevias + 1;
-  const esperaRequeridaMs = REGENERACION_ESPERAS_MS[Math.min(proximaSolicitud - 1, REGENERACION_ESPERAS_MS.length - 1)];
+  const esperaRequeridaMs = esperasMs[Math.min(proximaSolicitud - 1, esperasMs.length - 1)];
   if (esperaRequeridaMs > 0 && card.recuperacionUltimaSolicitudEn) {
     const transcurridoMs = Date.now() - new Date(card.recuperacionUltimaSolicitudEn).getTime();
     if (transcurridoMs < esperaRequeridaMs) {

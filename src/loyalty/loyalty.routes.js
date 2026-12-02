@@ -222,6 +222,17 @@ router.put('/config/sesion-consulta-usos-max', authenticate, permit(PERMISSIONS.
   res.json({ max: await configService.guardarSesionConsultaUsosMax(req.body?.max, req.user) });
 }));
 
+// Backoff de regeneración del código OTP (2026-12-02, pedido explícito del usuario — hacerlo
+// configurable). Mismo criterio de permisos que el resto. Los 5 campos SIEMPRE viajan juntos (ver
+// docstring de guardarBackoffRegeneracionConfig en el backend) — no hay patch parcial acá.
+router.get('/config/backoff-regeneracion', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+  res.json(await configService.obtenerBackoffRegeneracionConfig());
+}));
+
+router.put('/config/backoff-regeneracion', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
+  res.json(await configService.guardarBackoffRegeneracionConfig(req.body, req.user));
+}));
+
 // Vigencia del código de autorización de canje (2026-11-13) — minutos que dura vigente el código
 // de un solo uso que Numo manda al cliente para autorizar un canje de puntos en una venta de Kore
 // (ver loyalty-kore-canje.service.js). Mismo criterio de permisos que arriba. A diferencia de

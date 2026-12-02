@@ -465,6 +465,18 @@ async function _validarCodigo(telefono, codigo, { ip } = {}) {
   return card;
 }
 
+/** Posición del nivel de la tarjeta dentro del catálogo activo de Kore (2026-12-02, pedido
+ *  explícito del usuario) — reemplaza comparar `nivel` a texto plano (`=== 'Oro'`/`'Plata'`) en
+ *  el frontend, que se rompía en silencio apenas Kore renombraba o agregaba un nivel (Kore es
+ *  dueño del catálogo, ver loyalty-config.service.js#obtenerRangoNivel). Devuelve `{}` (nunca
+ *  `nivelRango`/`nivelTotal`) cuando el nivel no existe entre los activos — el frontend cae a su
+ *  propio fallback en vez de recibir un dato a medias. Reusado por confirmarCodigoConsulta() y
+ *  verConsultaSesion(), los 2 puntos que arman la respuesta pública con `nivel`. */
+async function _rangoNivelParaRespuesta(nombreNivel) {
+  const rango = await configService.obtenerRangoNivel(nombreNivel);
+  return rango ? { nivelRango: rango.rango, nivelTotal: rango.total } : {};
+}
+
 /**
  * Paso 2 (flujo "consulta de puntos", reemplaza al NIP estático): confirma
  * el código y devuelve el mismo payload mínimo que
@@ -473,7 +485,7 @@ async function _validarCodigo(telefono, codigo, { ip } = {}) {
  * @param {string} telefono
  * @param {string} codigo
  * @param {{ip?: string}} [ctx]
- * @returns {Promise<{nombre: string, nivel: string, saldoPuntos: string, movimientos: object[]}>}
+ * @returns {Promise<{nombre: string, nivel: string, saldoPuntos: string, movimientos: object[], nivelRango?: number, nivelTotal?: number}>}
  */
 async function confirmarCodigoConsulta(telefono, codigo, ctx = {}) {
   const card = await _validarCodigo(telefono, codigo, ctx);
@@ -522,6 +534,7 @@ async function confirmarCodigoConsulta(telefono, codigo, ctx = {}) {
   return {
     nombre: card.nombre, nivel: card.nivel, saldoPuntos: card.saldoPuntos, movimientos,
     token: sesionToken, usosRestantes: usosMax,
+    ...(await _rangoNivelParaRespuesta(card.nivel)),
     // Correo ya registrado en una sesión anterior (2026-11-09, si existe) — el frontend lo usa
     // para mostrar el campo ya bloqueado/opaco desde el primer vistazo, sin depender de que haya
     // pasado por guardarEmailConsulta() en ESTA misma sesión de navegador.
@@ -605,7 +618,7 @@ async function _validarSesion(telefono, token, tipoEvento, { ip } = {}) {
  * @param {string} telefono
  * @param {string} token
  * @param {{ip?: string}} [ctx]
- * @returns {Promise<{nombre: string, nivel: string, saldoPuntos: string, movimientos: object[], usosRestantes: number}>}
+ * @returns {Promise<{nombre: string, nivel: string, saldoPuntos: string, movimientos: object[], usosRestantes: number, nivelRango?: number, nivelTotal?: number}>}
  */
 async function verConsultaSesion(telefono, token, ctx = {}) {
   const card = await _validarSesion(telefono, token, 'ver_consulta', ctx);
@@ -629,6 +642,7 @@ async function verConsultaSesion(telefono, token, ctx = {}) {
   return {
     nombre: card.nombre, nivel: card.nivel, saldoPuntos: card.saldoPuntos, movimientos,
     usosRestantes: Math.max(usosRestantes, 0),
+    ...(await _rangoNivelParaRespuesta(card.nivel)),
     emailContacto: card.emailContacto,
     // Mismo criterio que confirmarCodigoConsulta — ver comentarios ahí.
     fechaNacimientoCliente: card.fechaNacimientoCliente,

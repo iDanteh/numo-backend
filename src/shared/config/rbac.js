@@ -58,6 +58,16 @@ const PERMISSIONS = Object.freeze({
   // extraPermissions (pantalla Usuarios), mismo mecanismo que BANKS_COBRANZA_ALL.
   BANKS_COBRANZA_IDENTIFICADOS_ALL: 'banks:cobranza:identificados:all',
 
+  // Ver la columna "Categoría" de la tabla de movimientos y el botón "Reglas" (frontend,
+  // banks.component.html). 2026-12-02: con Conciliación Bancaria (estatus 'nuevo'/'conciliado',
+  // ver architecture_conciliacion_bancaria_nuevo_conciliado) la categorización manual deja de
+  // ser necesaria — se oculta por defecto para que no se le siga dando uso, SIN atarlo a
+  // role==='admin' (quien lo necesite durante la transición lo recibe vía extraPermissions,
+  // igual que BANKS_COBRANZA_ALL). No reemplaza BANKS_MOVEMENT_CATEGORIA (edición inline) ni
+  // BANKS_RULES (backend de banks/rules) — es solo visibilidad de UI, ambos permisos de abajo
+  // siguen siendo los que protegen las rutas reales. Permiso nuevo, sin asignar a ningún rol.
+  BANKS_CATEGORIZACION: 'banks:categorizacion',
+
   // Catálogo de cuentas contables
   ACCOUNT_PLAN_READ:   'account-plan:read',
   ACCOUNT_PLAN_WRITE:  'account-plan:write',

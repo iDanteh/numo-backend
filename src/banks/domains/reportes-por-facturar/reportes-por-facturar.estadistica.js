@@ -281,7 +281,9 @@ const TTL_TRABAJO_MS = 2 * 3600000;
 const _trabajos = new Map();
 const _claveRedis = id => `numo:estadistica-por-facturar:trabajo:${id}`;
 const _redis = () => {
-  const cliente = require('../../../shared/utils/redis-client');
+  let cliente = null;
+  // Ramas sin Redis (Daniel/qa no traen redis-client): solo en memoria.
+  try { cliente = require('../../../shared/utils/redis-client'); } catch { return null; }
   return cliente?.isReady ? cliente : null;
 };
 

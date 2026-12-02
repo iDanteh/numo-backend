@@ -52,6 +52,8 @@ jest.mock('./domains/config/loyalty-config.service', () => ({
   guardarConsultaCodigoMaxMes: jest.fn(),
   obtenerSesionConsultaUsosMax: jest.fn(),
   guardarSesionConsultaUsosMax: jest.fn(),
+  obtenerBackoffRegeneracionConfig: jest.fn(),
+  guardarBackoffRegeneracionConfig: jest.fn(),
   obtenerPermitirSaldoNegativoCanje: jest.fn(),
   guardarPermitirSaldoNegativoCanje: jest.fn(),
   obtenerOtpEnvioModo: jest.fn(),
@@ -146,6 +148,8 @@ describe('matriz de permisos — independencia (specs/loyalty-permissions)', () 
     { metodo: 'put',   ruta: '/config/consulta-codigo-max-mes', permiso: PERMISSIONS.LOYALTY_CONFIG, body: { max: 1 } },
     { metodo: 'get',   ruta: '/config/sesion-consulta-usos-max', permiso: PERMISSIONS.LOYALTY_READ },
     { metodo: 'put',   ruta: '/config/sesion-consulta-usos-max', permiso: PERMISSIONS.LOYALTY_CONFIG, body: { max: 3 } },
+    { metodo: 'get',   ruta: '/config/backoff-regeneracion', permiso: PERMISSIONS.LOYALTY_READ },
+    { metodo: 'put',   ruta: '/config/backoff-regeneracion', permiso: PERMISSIONS.LOYALTY_CONFIG, body: { paso2Seg: 30, paso3Seg: 120, paso4Seg: 600, paso5Seg: 1800, resetHoras: 24 } },
     { metodo: 'get',   ruta: '/config/permitir-saldo-negativo-canje', permiso: PERMISSIONS.LOYALTY_READ },
     { metodo: 'put',   ruta: '/config/permitir-saldo-negativo-canje', permiso: PERMISSIONS.LOYALTY_CONFIG, body: { habilitado: true } },
     { metodo: 'get',   ruta: '/config/otp-envio-modo',       permiso: PERMISSIONS.LOYALTY_READ },
@@ -394,6 +398,26 @@ describe('wiring hacia los servicios (happy path)', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ max: 0 });
     expect(configService.guardarSesionConsultaUsosMax).toHaveBeenCalledWith(0, expect.objectContaining({ dbId: '1' }));
+  });
+
+  test('GET /config/backoff-regeneracion llama a obtenerBackoffRegeneracionConfig', async () => {
+    const config = { paso2Seg: 30, paso3Seg: 120, paso4Seg: 600, paso5Seg: 1800, resetHoras: 24 };
+    configService.obtenerBackoffRegeneracionConfig.mockResolvedValue(config);
+    const res = await request(app).get('/config/backoff-regeneracion').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(config);
+    expect(configService.obtenerBackoffRegeneracionConfig).toHaveBeenCalled();
+  });
+
+  test('PUT /config/backoff-regeneracion llama a guardarBackoffRegeneracionConfig con el body y el usuario', async () => {
+    const config = { paso2Seg: 5, paso3Seg: 10, paso4Seg: 15, paso5Seg: 20, resetHoras: 1 };
+    configService.guardarBackoffRegeneracionConfig.mockResolvedValue(config);
+    const res = await request(app).put('/config/backoff-regeneracion')
+      .set(perms(PERMISSIONS.LOYALTY_CONFIG))
+      .send(config);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(config);
+    expect(configService.guardarBackoffRegeneracionConfig).toHaveBeenCalledWith(config, expect.objectContaining({ dbId: '1' }));
   });
 
   test('GET /config/permitir-saldo-negativo-canje llama a obtenerPermitirSaldoNegativoCanje', async () => {

@@ -396,6 +396,81 @@ async function guardarOtpWhatsappConfig({
 }
 
 /**
+ * BACKOFF de regeneración del código OTP de la consulta pública (2026-12-02, pedido explícito del
+ * usuario — "lo podemos hacer incrementable? para poder controlar los tiempos a mi gusto").
+ * Consumido por `loyalty-recovery.service.js#solicitarCodigo`: cada vez que una tarjeta pide un
+ * código NUEVO (regenera), debe esperar un tiempo creciente — paso2/3/4 son la 2da/3ra/4ta
+ * solicitud consecutiva, paso5 es el tope para la 5ta en adelante. `resetHoras` es la ventana tras
+ * la cual, sin ninguna solicitud nueva, la racha se cuenta de nuevo desde 0.
+ *
+ * 5 config keys separadas (`GlobalConfig` sección `lealtad`, `tipo:'numero'` cada una) en vez de
+ * una sola `tipo:'lista'` (como ESPECIALIDADES) — un campo numérico simple por paso encaja con la
+ * grilla de esta pantalla sin tener que armar un editor de progresión a medida, y cada paso puede
+ * ajustarse independiente del resto. Defaults = los valores que vivían hardcodeados antes de
+ * hacerse configurable (30s/2min/10min/30min, reset 24h) — una instalación que nunca toque esta
+ * config no cambia de comportamiento.
+ */
+const BACKOFF_REGENERACION_DEFAULTS = Object.freeze({
+  paso2Seg: 30, paso3Seg: 2 * 60, paso4Seg: 10 * 60, paso5Seg: 30 * 60, resetHoras: 24,
+});
+
+function _validarBackoffEntero(valor, etiqueta) {
+  const n = Number(valor);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new BadRequestError(`${etiqueta} debe ser un número entero mayor o igual a 0.`);
+  }
+  return n;
+}
+
+async function obtenerBackoffRegeneracionConfig() {
+  const claves = [
+    'BACKOFF_REGENERACION_PASO2_SEG', 'BACKOFF_REGENERACION_PASO3_SEG',
+    'BACKOFF_REGENERACION_PASO4_SEG', 'BACKOFF_REGENERACION_PASO5_SEG',
+    'BACKOFF_REGENERACION_RESET_HORAS',
+  ];
+  const [paso2, paso3, paso4, paso5, reset] = await Promise.all(
+    claves.map((clave) => globalConfigService.getValue(SECTION, clave).catch(() => null)),
+  );
+  // Defensivo (mismo criterio que obtenerSesionConsultaUsosMax): valor guardado inválido cae al
+  // default en vez de propagar NaN — nunca debería pasar (guardarBackoffRegeneracionConfig valida
+  // antes de persistir), pero un dato corrupto no debe tumbar solicitarCodigo.
+  const num = (valor, def) => {
+    const n = Number(valor);
+    return (valor !== null && Number.isInteger(n) && n >= 0) ? n : def;
+  };
+  return {
+    paso2Seg:   num(paso2, BACKOFF_REGENERACION_DEFAULTS.paso2Seg),
+    paso3Seg:   num(paso3, BACKOFF_REGENERACION_DEFAULTS.paso3Seg),
+    paso4Seg:   num(paso4, BACKOFF_REGENERACION_DEFAULTS.paso4Seg),
+    paso5Seg:   num(paso5, BACKOFF_REGENERACION_DEFAULTS.paso5Seg),
+    resetHoras: num(reset, BACKOFF_REGENERACION_DEFAULTS.resetHoras),
+  };
+}
+
+/** Los 5 campos SIEMPRE viajan juntos (a diferencia de guardarOtpWhatsappConfig, acá no hay
+ *  secretos ni patch parcial) — el frontend precarga los 5 desde el GET antes de permitir
+ *  guardar. Sin validación cruzada entre pasos (ej. que paso3 >= paso2): mismo criterio que el
+ *  resto de esta pantalla, se confía en que el admin configure números con sentido. */
+async function guardarBackoffRegeneracionConfig(valores, user) {
+  const { usuarioId, usuarioNombre } = _userLabel(user);
+  const paso2Seg   = _validarBackoffEntero(valores?.paso2Seg,   'La espera del 2do intento');
+  const paso3Seg   = _validarBackoffEntero(valores?.paso3Seg,   'La espera del 3er intento');
+  const paso4Seg   = _validarBackoffEntero(valores?.paso4Seg,   'La espera del 4to intento');
+  const paso5Seg   = _validarBackoffEntero(valores?.paso5Seg,   'La espera tope (5to intento en adelante)');
+  const resetHoras = _validarBackoffEntero(valores?.resetHoras, 'La ventana de reinicio');
+
+  const base = { usuarioId, usuarioNombre, tipo: 'numero' };
+  await Promise.all([
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO2_SEG', String(paso2Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO3_SEG', String(paso3Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO4_SEG', String(paso4Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO5_SEG', String(paso5Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_RESET_HORAS', String(resetHoras), base),
+  ]);
+  return { paso2Seg, paso3Seg, paso4Seg, paso5Seg, resetHoras };
+}
+
+/**
  * ESPECIALIDADES (2026-10-23) — catálogo de referencia para altas futuras de clientes, vive en
  * `GlobalConfig` sección `lealtad` (mismo mecanismo que los %), `tipo:'lista'` (JSON array de
  * strings). Se gestiona DESDE acá (loyalty:config/loyalty:read), nunca desde el `config:manage`
@@ -970,6 +1045,8 @@ module.exports = {
   guardarConsultaCodigoMaxMes,
   obtenerSesionConsultaUsosMax,
   guardarSesionConsultaUsosMax,
+  obtenerBackoffRegeneracionConfig,
+  guardarBackoffRegeneracionConfig,
   obtenerCanjeCodigoVigenciaMin,
   guardarCanjeCodigoVigenciaMin,
   obtenerPermitirSaldoNegativoCanje,

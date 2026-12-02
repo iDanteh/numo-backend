@@ -271,9 +271,42 @@ async function calcular({ rfc, centroCostoId, fechaInicio, fechaFin }, onAvance 
   };
 }
 
-// ── Trabajos en segundo plano (en memoria; se pierden al reiniciar) ──────────
+// ── Trabajos en segundo plano ─────────────────────────────────────────────────
+// En memoria del proceso que calcula Y en Redis (2026-12-02): producción corre
+// en cluster (3 workers, src/cluster.js, desde 27-nov) y la consulta del avance
+// (GET /estadistica/:id) cae en cualquier worker — sin Redis, 2 de cada 3
+// consultas respondían "Cálculo no encontrado" (404). Sin Redis (local, pruebas)
+// queda como antes: solo en memoria.
 const TTL_TRABAJO_MS = 2 * 3600000;
 const _trabajos = new Map();
+const _claveRedis = id => `numo:estadistica-por-facturar:trabajo:${id}`;
+const _redis = () => {
+  const cliente = require('../../../shared/utils/redis-client');
+  return cliente?.isReady ? cliente : null;
+};
+
+/** Copia el trabajo a Redis (los demás workers lo leen de ahí). Si Redis falla, sigue en memoria. */
+function _publicar(t) {
+  const cliente = _redis();
+  if (!cliente) return Promise.resolve();
+  const { id, estado: e, avance, creado, usuario, resultado, error } = t;
+  return cliente.set(_claveRedis(id), JSON.stringify({ id, estado: e, avance, creado, usuario, resultado, error }), { PX: TTL_TRABAJO_MS })
+    .catch(err => logger.warn(`[EstadisticaPorFacturar] No se pudo guardar el cálculo ${id} en Redis: ${err?.message ?? err}`));
+}
+
+async function _trabajo(id) {
+  const local = _trabajos.get(id);
+  if (local) return local;
+  const cliente = _redis();
+  if (!cliente) return null;
+  try {
+    const json = await cliente.get(_claveRedis(id));
+    return json ? JSON.parse(json) : null;
+  } catch (err) {
+    logger.warn(`[EstadisticaPorFacturar] No se pudo leer el cálculo ${id} de Redis: ${err?.message ?? err}`);
+    return null;
+  }
+}
 
 function _limpiar() {
   const limite = Date.now() - TTL_TRABAJO_MS;
@@ -281,19 +314,22 @@ function _limpiar() {
 }
 
 /** Arranca el cálculo y regresa su id; la pantalla consulta `estado(id)`. */
-function iniciar(params, user) {
+async function iniciar(params, user) {
   _limpiar();
   const id = crypto.randomUUID();
   const t = { id, estado: 'calculando', avance: 'Iniciando…', creado: Date.now(), usuario: user?.nombre ?? null, resultado: null, error: null };
   _trabajos.set(id, t);
-  calcular(params, avance => { t.avance = avance; })
+  // Antes de responder: la primera consulta puede caer en otro worker.
+  await _publicar(t);
+  calcular(params, avance => { t.avance = avance; _publicar(t); })
     .then(r => { t.estado = 'listo'; t.resultado = r; t.avance = null; })
-    .catch(err => { t.estado = 'error'; t.error = err?.message ?? String(err); });
+    .catch(err => { t.estado = 'error'; t.error = err?.message ?? String(err); })
+    .then(() => _publicar(t));
   return { id, estado: t.estado, avance: t.avance };
 }
 
-function estado(id) {
-  const t = _trabajos.get(id);
+async function estado(id) {
+  const t = await _trabajo(id);
   if (!t) throw new NotFoundError('Cálculo');
   return { id, estado: t.estado, avance: t.avance, error: t.error, resultado: t.resultado };
 }
@@ -309,7 +345,7 @@ function validar({ rfc, fechaInicio, fechaFin }) {
 
 /** Excel de un cálculo terminado: RESUMEN, FACTURADOS y FALTAN (sin DÍA A DÍA desde 2026-11-04, pedido del usuario). */
 async function excel(id) {
-  const t = _trabajos.get(id);
+  const t = await _trabajo(id);
   if (!t || t.estado !== 'listo') throw new NotFoundError('Cálculo');
   return _excelDe(t.resultado);
 }

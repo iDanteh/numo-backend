@@ -169,7 +169,7 @@ function _rangoAnioMesMexico(year, month) {
  *   saldoInicial/lastImportBy NO se restringen aquí — son datos de configuración/saldo real del
  *   banco que hoy expone la tabla de resumen por banco (`banks-table-wrap`) sin ningún guard de
  *   permiso en el frontend; esa es una exposición aparte, pendiente de decidir por separado.
- * @param {string|number} [year] - si viene, limita movimientos/porStatus/porCategoria a ese año
+ * @param {string|number} [year] - si viene, limita movimientos/porStatus a ese año
  *   (y mes, si también viene). `saldoActualizado` NO se afecta: es el saldo real vigente, no
  *   tiene sentido acotarlo a un periodo pasado. Ignorado por completo si viene `fechaInicio`+
  *   `fechaFin` (ver abajo) — el rango explícito SIEMPRE gana, mismo criterio de precedencia
@@ -185,9 +185,15 @@ function _rangoAnioMesMexico(year, month) {
  * `ocultoRoles`, ocultando las FILAS de un movimiento al rol correspondiente), este endpoint ya
  * NO recibe/aplica `rolActual` — decisión explícita del usuario: una categoría oculta-por-rol
  * ("solo cobranza", oculta para contabilidad) debe seguir sin mostrar sus movimientos en la
- * tabla, pero el DASHBOARD (KPIs + desglose por categoría) sí debe reflejar el panorama completo
- * para cualquier rol — permite "consultar la información" agregada sin exponer el detalle fila
- * por fila. Aplica a cualquier categoría que use ocultar-por-rol, no solo a una en particular.
+ * tabla, pero el DASHBOARD (KPIs) sí debe reflejar el panorama completo para cualquier rol —
+ * permite "consultar la información" agregada sin exponer el detalle fila por fila. Aplica a
+ * cualquier categoría que use ocultar-por-rol, no solo a una en particular.
+ *
+ * 2026-12-02: el desglose `porCategoria` (chips de categoría en la vista de tarjetas + filtro
+ * "Filtrar por categoría" del dashboard) se eliminó junto con la segunda agregación que lo
+ * calculaba — la columna "Categoría" y el motor de reglas dejaron de usarse en el frontend con
+ * Conciliación Bancaria (ver banks:categorizacion, rbac.js), así que mantenerlo ya no se
+ * justificaba: era un `BankMovement.aggregate()` completo adicional en cada carga del dashboard.
  */
 async function getCards(restrictions = null, year = null, month = null, fechaInicio = null, fechaFin = null) {
   // Agregación MongoDB: estadísticas de movimientos por banco.
@@ -229,7 +235,7 @@ async function getCards(restrictions = null, year = null, month = null, fechaIni
     ],
   };
 
-  const [agg, catAgg, configMap] = await Promise.all([
+  const [agg, configMap] = await Promise.all([
     BankMovement.aggregate([
       { $match: match },
       { $sort:  { banco: 1, fecha: 1, _id: 1 } },
@@ -298,69 +304,9 @@ async function getCards(restrictions = null, year = null, month = null, fechaIni
       },
       { $sort: { _id: 1 } },
     ], { allowDiskUse: true }),
-    // Desglose por categoría dentro de cada banco (chips de categoría en la vista de tarjetas).
-    // Mismo `match` que la agregación principal; se excluyen movimientos sin categoría asignada.
-    // 2026-07-31: además de count/monto (ya existentes, alimentan el chip), ahora también trae
-    // el MISMO desglose por estatus/saldo que ya se calcula a nivel banco (líneas arriba) — sin
-    // esto, filtrar el dashboard por categoría solo podía incluir/excluir bancos completos, pero
-    // los KPIs seguían sumando el banco entero en vez del monto real de esa categoría (bug real
-    // reportado por el usuario). Mismas expresiones depositoCond/identificadoCond ya definidas
-    // arriba, solo agrupadas también por categoría.
-    BankMovement.aggregate([
-      { $match: { ...match, categoria: { $nin: [null, ''] } } },
-      {
-        $group: {
-          _id:    { banco: '$banco', categoria: '$categoria' },
-          count:  { $sum: 1 },
-          monto:  { $sum: { $subtract: [{ $ifNull: ['$deposito', 0] }, { $ifNull: ['$retiro', 0] }] } },
-          no_identificado: { $sum: { $cond: [{ $and: [{ $in: ['$status', ['no_identificado', null]] }, depositoCond] }, 1, 0] } },
-          identificado:    { $sum: { $cond: [identificadoCond, 1, 0] } },
-          otros:           { $sum: { $cond: [{ $and: [{ $eq:  ['$status', 'otros'] },          depositoCond] }, 1, 0] } },
-          reclasificado:   { $sum: { $cond: [{ $and: [{ $eq:  ['$status', 'reclasificado'] },  depositoCond] }, 1, 0] } },
-          saldoPendiente: {
-            $sum: {
-              $cond: [
-                { $in: ['$status', ['no_identificado', null]] },
-                saldoRestanteCxC,
-                0,
-              ],
-            },
-          },
-          saldoIdentificado: {
-            $sum: { $cond: [identificadoCond, { $ifNull: ['$deposito', 0] }, 0] },
-          },
-          saldoOtrosSolo: {
-            $sum: { $cond: [{ $eq: ['$status', 'otros'] }, saldoRestanteCxC, 0] },
-          },
-          saldoReclasificado: {
-            $sum: { $cond: [{ $eq: ['$status', 'reclasificado'] }, saldoRestanteCxC, 0] },
-          },
-        },
-      },
-      { $sort: { count: -1 } },
-    ], { allowDiskUse: true }),
     // Join en aplicación: config proviene de PostgreSQL
     bankConfigRepo.findAllAsMap(),
   ]);
-
-  const porCategoriaMap = new Map();
-  for (const c of catAgg) {
-    const list = porCategoriaMap.get(c._id.banco) ?? [];
-    list.push({
-      categoria: c._id.categoria, count: c.count, monto: c.monto,
-      porStatus: {
-        no_identificado: c.no_identificado,
-        identificado:    c.identificado,
-        otros:           c.otros,
-        reclasificado:   c.reclasificado,
-      },
-      saldoPendiente:     c.saldoPendiente     ?? 0,
-      saldoIdentificado:  c.saldoIdentificado  ?? 0,
-      saldoOtrosSolo:     c.saldoOtrosSolo     ?? 0,
-      saldoReclasificado: c.saldoReclasificado ?? 0,
-    });
-    porCategoriaMap.set(c._id.banco, list);
-  }
 
   // ── Saldo actualizado por banco ────────────────────────────────────────────
   // Para cada banco que tiene saldo inicial definido, acumulamos el delta de
@@ -424,7 +370,6 @@ async function getCards(restrictions = null, year = null, month = null, fechaIni
         otros:           b.otros,
         reclasificado:   b.reclasificado,
       },
-      porCategoria: porCategoriaMap.get(b._id) ?? [],
     };
   });
 }

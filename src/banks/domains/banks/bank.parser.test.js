@@ -91,4 +91,69 @@ describe('parseBankFile — BBVA', () => {
       expect(m.numeroAutorizacion).toBeNull();
     }
   });
+
+  test('comisiones mensuales SICOCO: numeroAutorizacion sale null', async () => {
+    // Caso real 2026-12-02: "plantilla-bancos - 2026-12-02T082529.435.xlsx" — 2 de 6
+    // movimientos no se importaron. Confirmado contra BD: el token "00500224" se
+    // repite idéntico en cargos de dic-2025, mar, may, jun, jul, ago y sep 2026, con
+    // los dos cargos recurrentes ($830 y $132.80) de monto IDÉNTICO cada mes. Capa 1b
+    // del dedup (banco+numeroAutorizacion+monto, SIN ventana de fecha) comparó el
+    // cargo de noviembre contra el de un mes anterior y lo descartó como "ya existía".
+    const buffer = await bufferConFilasBBVA([
+      [
+        new Date('2026-12-02T00:00:00.000Z'),
+        'IVA COM SERVICIOS BNTC / 00500224 SICOCO NOV 2026',
+        132.80, null, 3450832.78,
+      ],
+      [
+        new Date('2026-12-02T00:00:00.000Z'),
+        'COM SERV BBVA NET CAS / 00500224 SICOCO NOV 2026',
+        830, null, 3450965.58,
+      ],
+      [
+        new Date('2026-12-02T00:00:00.000Z'),
+        'IVA COM TRANSACCIONE BNTC / 00500224 SICOCO NOV 2026',
+        1111.54, null, 3451795.58,
+      ],
+      [
+        new Date('2026-12-02T00:00:00.000Z'),
+        'COM TRANSACCIONES BNTC / 00500224 SICOCO NOV 2026',
+        6947.15, null, 3452907.12,
+      ],
+    ]);
+    const { movements } = await parseBankFile(buffer, 'BBVA');
+
+    expect(movements).toHaveLength(4);
+    for (const m of movements) {
+      expect(m.numeroAutorizacion).toBeNull();
+    }
+  });
+
+  test('comisiones del contrato de recepción de tarjetas (TPV): numeroAutorizacion sale null', async () => {
+    // Caso real 2026-12-02, mismo archivo que el test de SICOCO. Confirmado contra
+    // BD: el token "005092781" se repite en cargos del mismo contrato TPV.
+    const buffer = await bufferConFilasBBVA([
+      [
+        new Date('2026-12-02T00:00:00.000Z'),
+        'IVA PENA BAJA FACTURACION / 005092781 TARJETAS BANCARIAS (TPV) MES ANTERIOR',
+        57.44, null, 3459854.27,
+      ],
+      [
+        new Date('2026-12-02T00:00:00.000Z'),
+        'PENA BAJA FACTURACION / 005092781 TARJETAS BANCARIAS (TPV) MES ANTERIOR',
+        359, null, 3459911.71,
+      ],
+      [
+        new Date('2026-08-05T00:00:00.000Z'),
+        'CONTRATACI-AFI COMER FIS / 005092781 CONTRATO RECEPCION TARJETAS BANCARIAS',
+        300, null, 1495395.96,
+      ],
+    ]);
+    const { movements } = await parseBankFile(buffer, 'BBVA');
+
+    expect(movements).toHaveLength(3);
+    for (const m of movements) {
+      expect(m.numeroAutorizacion).toBeNull();
+    }
+  });
 });

@@ -363,9 +363,11 @@ bankMovementSchema.index({ fecha: -1, banco: 1 });
 bankMovementSchema.index({ numeroAutorizacion: 1, banco: 1 });
 bankMovementSchema.index({ banco: 1, status: 1 });
 bankMovementSchema.index({ banco: 1, categoria: 1 });
-// Soporta la agregación de porCategoria en getCards() (bank.service.js), que agrupa por
-// banco+categoria SIN acotar por banco en el $match — a diferencia del índice de arriba,
-// aquí categoria va primero porque es el campo que el $match sí filtra (excluye null/'').
+// 2026-12-02: este índice apoyaba la agregación de porCategoria en getCards() (bank.service.js),
+// eliminada junto con la columna "Categoría"/el motor de reglas en el frontend (Conciliación
+// Bancaria). Código de aplicación YA NO la usa — se deja el índice en su lugar (dropearlo es una
+// migración aparte, no un cambio de código) por si otra consulta futura se beneficia del mismo
+// par de campos; si nunca se reusa, candidato a eliminar en una limpieza de índices.
 bankMovementSchema.index({ categoria: 1, isActive: 1 });
 // Índices para el motor Match ERP
 bankMovementSchema.index({ isActive: 1, status: 1, deposito: 1 });

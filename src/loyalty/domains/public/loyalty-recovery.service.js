@@ -347,7 +347,7 @@ async function solicitarCodigo(telefono, { ip } = {}) {
       const esperaSegundos = Math.ceil((esperaRequeridaMs - transcurridoMs) / 1000);
       _logFallo('solicitud_codigo', 'backoff regeneracion', telefonoStr, ip);
       return {
-        mensaje: 'Ya te enviamos un código a este teléfono. Esperá un momento antes de pedir uno nuevo.',
+        mensaje: 'Ya te enviamos un código a este teléfono. Espera un momento antes de pedir uno nuevo.',
         esperaSegundos,
       };
     }

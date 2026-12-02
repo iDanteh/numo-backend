@@ -16,7 +16,7 @@ jest.mock('../../../shared/utils/redis-client', () => ({
   get isReady() { return mockRedis.isReady; },
   set: jest.fn(async (k, v) => { mockRedis.store.set(k, v); }),
   get: jest.fn(async k => mockRedis.store.get(k) ?? null),
-}));
+}), { virtual: true });
 
 const CFDI = require('../../../visor/models/CFDI');
 const BankMovement = require('../banks/BankMovement.model');

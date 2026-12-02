@@ -848,10 +848,15 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
  * detalle (`_completarDetalle`); una factura que NUMO no conoce (esGlobal null) no se cuenta.
  */
 const CONCEPTOS_CONTADO = new Set(['efectivoFacturado', 'consignacionFacturada', 'abonosEfectivo', 'miscelaneaEfectivo']);
+// Remisión de una sucursal JUNTA (PROMOTORIA I0 en CEDIS) cobrada en esta caja: en "Recibí efectivo" es
+// mostrador (_sumar la marca recibidoMostrador), así que con factura individual es contado facturado
+// (2026-12-02, pedido del usuario: I0-261200003 con factura I0-261200000 no salía en ningún renglón).
+const _esJuntaMostrador = d => d.concepto === 'cobroOtraSucursal' && d.recibi === 'recibidoMostrador';
 function _contadoFacturado({ filas, detalle }) {
   for (const f of filas) f.contadoFacturadoEfectivo = 0;
   for (const d of detalle) {
-    if (d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false || !CONCEPTOS_CONTADO.has(d.concepto)) continue;
+    if (d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false) continue;
+    if (!CONCEPTOS_CONTADO.has(d.concepto) && !_esJuntaMostrador(d)) continue;
     const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
     if (f) { f.contadoFacturadoEfectivo = _r2(f.contadoFacturadoEfectivo + (Number(d.importe) || 0)); d.recibi = 'contadoFacturadoEfectivo'; }
   }

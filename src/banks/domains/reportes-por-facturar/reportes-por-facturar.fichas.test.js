@@ -435,3 +435,17 @@ test('_contadoFacturado: solo efectivo del día con factura individual', () => {
   // 2026-12-01: cada renglón que suma queda marcado para el desglose de "Recibí efectivo".
   expect(detalle.filter(d => d.recibi === 'contadoFacturadoEfectivo').map(d => d.factura)).toEqual(['A0-1', 'A0-2']);
 });
+
+// 2026-12-02 (pedido del usuario, CEDIS 1-dic): remisión de PROMOTORIA (I0, junta de CEDIS) cobrada en
+// CEDIS con factura individual → contado facturado; con global u otra sucursal no junta, no.
+test('_contadoFacturado: sucursal junta con factura individual sí cuenta', () => {
+  const filas = [{ serie: 'A0', dia: '2026-12-01' }];
+  const detalle = [
+    { serie: 'A0', dia: '2026-12-01', concepto: 'cobroOtraSucursal', recibi: 'recibidoMostrador', remision: 'I0-261200003', factura: 'I0-261200000', esGlobal: false, importe: 1248.26 },
+    { serie: 'A0', dia: '2026-12-01', concepto: 'cobroOtraSucursal', recibi: 'recibidoMostrador', remision: 'I0-261200002', factura: 'I0-261200013', esGlobal: true, importe: 111.29 },
+    { serie: 'A0', dia: '2026-12-01', concepto: 'cobroOtraSucursal', recibi: 'recibidoOtrasSucursales', remision: 'B0-261200091', factura: 'B0-261200153', esGlobal: false, importe: 2199.65 },
+  ];
+  fichas._contadoFacturado({ filas, detalle });
+  expect(filas[0].contadoFacturadoEfectivo).toBe(1248.26);
+  expect(detalle.map(d => d.recibi)).toEqual(['contadoFacturadoEfectivo', 'recibidoMostrador', 'recibidoOtrasSucursales']);
+});

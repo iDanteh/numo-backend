@@ -9,6 +9,14 @@ jest.mock('../centros-costo/centros-costo.service', () => ({ resolveBySerieMap: 
 jest.mock('../erp/erp-sync.service', () => ({ obtenerDesglosesCobroAlmacen: jest.fn(), obtenerCuentaTicket: jest.fn() }));
 jest.mock('./EstadisticaPorFacturarFoto.model', () => ({ findOneAndUpdate: jest.fn(), updateOne: jest.fn(async () => ({})), findOne: jest.fn(), find: jest.fn() }));
 jest.mock('../erp/KoreRemision.model', () => ({ find: jest.fn(() => ({ lean: async () => [] })), bulkWrite: jest.fn(async () => ({})) }));
+// Redis compartido entre workers (2026-12-02): `mockRedis.store` es el mismo aunque el módulo se
+// cargue otra vez con jest.isolateModules (= otro worker del cluster). Apagado por omisión.
+const mockRedis = { isReady: false, store: new Map() };
+jest.mock('../../../shared/utils/redis-client', () => ({
+  get isReady() { return mockRedis.isReady; },
+  set: jest.fn(async (k, v) => { mockRedis.store.set(k, v); }),
+  get: jest.fn(async k => mockRedis.store.get(k) ?? null),
+}));
 
 const CFDI = require('../../../visor/models/CFDI');
 const BankMovement = require('../banks/BankMovement.model');
@@ -102,9 +110,9 @@ test('valida rango', () => {
 
 test('segundo plano + Excel con RESUMEN, FACTURADOS y FALTAN', async () => {
   const ExcelJS = require('exceljs');
-  const { id } = est.iniciar({ rfc: 'CCO011113663', fechaInicio: '2026-10-20', fechaFin: '2026-10-22' }, { nombre: 'X' });
-  for (let i = 0; i < 50 && est.estado(id).estado === 'calculando'; i++) await new Promise(r => setImmediate(r));
-  expect(est.estado(id).estado).toBe('listo');
+  const { id } = await est.iniciar({ rfc: 'CCO011113663', fechaInicio: '2026-10-20', fechaFin: '2026-10-22' }, { nombre: 'X' });
+  for (let i = 0; i < 50 && (await est.estado(id)).estado === 'calculando'; i++) await new Promise(r => setImmediate(r));
+  expect((await est.estado(id)).estado).toBe('listo');
 
   const { buffer, filename } = await est.excel(id);
   expect(filename).toBe('Estadistica_por_facturar_Todas_2026-10-20_2026-10-22.xlsx');
@@ -113,6 +121,35 @@ test('segundo plano + Excel con RESUMEN, FACTURADOS y FALTAN', async () => {
   expect(wb.worksheets.map(w => w.name)).toEqual(['RESUMEN', 'FACTURADOS', 'FALTAN']);
   expect(wb.getWorksheet('FACTURADOS').rowCount).toBe(3);
   expect(wb.getWorksheet('FALTAN').getRow(2).getCell(8).value).toBe('CLIENTE A02');
+});
+
+// 2026-12-02: producción corre en cluster (3 workers); el GET del avance cae en cualquiera.
+test('cluster: otro worker ve el avance, el resultado y el Excel por Redis', async () => {
+  mockRedis.isReady = true;
+  try {
+    const { id } = await est.iniciar({ rfc: 'CCO011113663', fechaInicio: '2026-10-20', fechaFin: '2026-10-22' }, { nombre: 'X' });
+    let otro;
+    jest.isolateModules(() => { otro = require('./reportes-por-facturar.estadistica'); });
+    // Ya está en Redis antes de responder el POST.
+    expect(['calculando', 'listo']).toContain((await otro.estado(id)).estado);
+    for (let i = 0; i < 50 && (await otro.estado(id)).estado === 'calculando'; i++) await new Promise(r => setImmediate(r));
+    const r = await otro.estado(id);
+    expect(r.estado).toBe('listo');
+    expect(r.resultado.totales).toEqual(JSON.parse(JSON.stringify((await est.estado(id)).resultado.totales)));
+    expect((await otro.excel(id)).filename).toBe('Estadistica_por_facturar_Todas_2026-10-20_2026-10-22.xlsx');
+    await expect(otro.estado('no-existe')).rejects.toThrow(/no encontrado/);
+  } finally {
+    mockRedis.isReady = false;
+  }
+});
+
+test('sin Redis queda como antes: el mismo worker sí lo ve', async () => {
+  const { id } = await est.iniciar({ rfc: 'CCO011113663', fechaInicio: '2026-10-20', fechaFin: '2026-10-22' }, { nombre: 'X' });
+  for (let i = 0; i < 50 && (await est.estado(id)).estado === 'calculando'; i++) await new Promise(r => setImmediate(r));
+  expect((await est.estado(id)).estado).toBe('listo');
+  let otro;
+  jest.isolateModules(() => { otro = require('./reportes-por-facturar.estadistica'); });
+  await expect(otro.estado(id)).rejects.toThrow(/no encontrado/);
 });
 
 test('Excel FALTAN: primero los que deben, luego saldo a favor y al final los saldados', async () => {
@@ -126,8 +163,8 @@ test('Excel FALTAN: primero los que deben, luego saldo a favor y al final los sa
   erp.obtenerCuentaTicket.mockImplementation(async ({ serie, folio }) => ({
     tipoPago: 'PPD', nombreTipoMovimiento: 'POR FACTURAR', saldoActual: saldos[folio], nombre: `CLIENTE ${serie}${folio}`,
   }));
-  const { id } = est.iniciar({ rfc: 'CCO011113663', fechaInicio: '2026-10-20', fechaFin: '2026-10-22' }, { nombre: 'X' });
-  for (let i = 0; i < 50 && est.estado(id).estado === 'calculando'; i++) await new Promise(r => setImmediate(r));
+  const { id } = await est.iniciar({ rfc: 'CCO011113663', fechaInicio: '2026-10-20', fechaFin: '2026-10-22' }, { nombre: 'X' });
+  for (let i = 0; i < 50 && (await est.estado(id)).estado === 'calculando'; i++) await new Promise(r => setImmediate(r));
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load((await est.excel(id)).buffer);
   const ws = wb.getWorksheet('FALTAN');

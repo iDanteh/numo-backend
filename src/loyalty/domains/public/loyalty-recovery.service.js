@@ -208,7 +208,7 @@ class RecoveryFailedError extends UnprocessableError {
  *  _validarSesion, nunca en solicitarCodigo (ese paso sigue 100% genérico). */
 class TarjetaInactivaError extends UnprocessableError {
   constructor() {
-    super('Tu tarjeta está inactiva. Acude a tu sucursal más cercana.');
+    super('Tu tarjeta está inactiva, por eso no podemos mostrarte tu saldo de puntos en este momento. Acude a tu sucursal más cercana para reactivarla y seguir acumulando.');
     this.code = 'LOYALTY_TARJETA_INACTIVA';
   }
 }

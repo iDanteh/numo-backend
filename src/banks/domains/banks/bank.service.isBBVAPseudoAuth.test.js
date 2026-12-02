@@ -41,6 +41,13 @@ describe('isBBVAPseudoAuth', () => {
     expect(isBBVAPseudoAuth('BBVA', '******1014')).toBe(true); // cuenta enmascarada, SÍ tiene dígitos
   });
 
+  test('FIX: "REFBNTC00500224" (referencia fija de BMRCASH pegada a dígitos) ahora es pseudo-auth', () => {
+    // Caso real: mismo token en TRASPASO A TERCEROS / PAGO A TERCEROS / TRASPASO ENTRE
+    // CUENTAS PROPIAS a facturas y destinatarios distintos (confirmado contra BD, 2026-12-02).
+    expect(isBBVAPseudoAuth('BBVA', 'REFBNTC00500224')).toBe(true);
+    expect(isBBVAPseudoAuth('BBVA', 'REFBNTC01075381')).toBe(true);
+  });
+
   test('FIX: "COMP" (token real extraído de "COMP SPEI / COMP SPEI ...") ahora es pseudo-auth', () => {
     expect(isBBVAPseudoAuth('BBVA', 'COMP')).toBe(true);
     expect(isBBVAPseudoAuth('BBVA', 'comp')).toBe(true); // case-insensitive, mismo criterio que el resto

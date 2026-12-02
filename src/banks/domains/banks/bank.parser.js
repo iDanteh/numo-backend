@@ -823,6 +823,32 @@ function parseBBVA(sheet) {
       numeroAutorizacion = null;
     }
 
+    // Caso real 2026-12-02: "COM SERV BBVA NET CAS / 00500224 SICOCO NOV 2026" e
+    // "IVA COM SERVICIOS BNTC / 00500224 SICOCO NOV 2026" — comisiones mensuales del
+    // servicio SICOCO. El token tras '/' ("00500224") NO es un folio de transacción:
+    // es el número de contrato/cliente del servicio, FIJO para todos los cargos
+    // mensuales (confirmado contra BD: mismo token en cargos de dic-2025, mar, may,
+    // jun, jul, ago y sep 2026, con los dos cargos recurrentes de monto IDÉNTICO
+    // cada mes: $830 y $132.80). Sin este guard, Capa 1b del dedup (bank.service.js,
+    // por numeroAutorizacion+monto, SIN ventana de fecha) comparó el cargo de
+    // noviembre contra el de un mes anterior con el mismo monto y lo descartó como
+    // "ya existía" — se perdieron 2 movimientos reales. Mismo guard que los de
+    // arriba: null es más honesto que un "auth" que en realidad identifica el
+    // contrato, no la transacción.
+    if (/\bSICOCO\b/i.test(concepto)) {
+      numeroAutorizacion = null;
+    }
+
+    // Caso real 2026-12-02: "PENA BAJA FACTURACION / 005092781 TARJETAS BANCARIAS
+    // (TPV) MES ANTERIOR" y "CONTRATACI-AFI COMER FIS / 005092781 CONTRATO RECEPCION
+    // TARJETAS BANCARIAS" — comisiones del contrato de recepción de tarjetas (TPV).
+    // El token tras '/' ("005092781") es el número de contrato, no de transacción
+    // (confirmado contra BD: mismo token repetido en cargos del mismo contrato).
+    // Mismo riesgo de falso positivo en Capa 1b que el guard de SICOCO de arriba.
+    if (/\bTARJETAS\s+BANCARIAS\b|\bCONTRATO\s+RECEPCION\s+TARJETAS\b/i.test(concepto)) {
+      numeroAutorizacion = null;
+    }
+
     // Extraer clave de rastreo SPEI para MORA SPEI NORMABANXICO.
     // BBVA incrusta el ID único de la transacción tras "COMPENSACION DE ":
     //   "MORA SPEI NORMABANXICO / COMPENSACION DE 8846APR1202605085280762645"

@@ -57,6 +57,7 @@ const PERM_META = {
   // "todo debe estar descentralizado") — ese controla el dashboard de indicadores, este la
   // tabla de movimientos. Alguien puede tener uno sin el otro.
   'banks:cobranza:identificados:all': { label: 'Ver todos los movimientos identificados (tabla de Bancos)', module: 'Bancos' },
+  'banks:categorizacion': { label: 'Ver columna Categoría y botón Reglas (función legada)', module: 'Bancos' },
   'account-plan:read':  { label: 'Ver catálogo contable',           module: 'Contabilidad' },
   'account-plan:write': { label: 'Editar catálogo contable',        module: 'Contabilidad' },
   'polizas:read':       { label: 'Ver pólizas contables',           module: 'Contabilidad' },

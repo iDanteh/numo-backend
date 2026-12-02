@@ -60,6 +60,7 @@ jest.mock('../config/loyalty-config.service', () => ({
   obtenerConsultaCodigoMaxMes: jest.fn(),
   obtenerSesionConsultaUsosMax: jest.fn(),
   obtenerBackoffRegeneracionConfig: jest.fn(),
+  obtenerRangoNivel: jest.fn(),
 }));
 
 const { LoyaltyCard, LoyaltySecurityEvent } = require('../../../shared/models/postgres');
@@ -148,6 +149,10 @@ beforeEach(() => {
   configService.obtenerBackoffRegeneracionConfig.mockResolvedValue({
     paso2Seg: 30, paso3Seg: 120, paso4Seg: 600, paso5Seg: 1800, resetHoras: 24,
   });
+  // Default: `null` (preserva el comportamiento de todos los tests que no ejercitan el rango de
+  // nivel explícitamente, ver describe dedicado más abajo) — _rangoNivelParaRespuesta() cae a `{}`,
+  // sin nivelRango/nivelTotal en la respuesta, igual que antes de 2026-12-02.
+  configService.obtenerRangoNivel.mockResolvedValue(null);
 });
 
 afterAll(() => {
@@ -982,6 +987,33 @@ describe('Auditoría — eventos de seguridad persistidos en LoyaltySecurityEven
     expect(ledgerService.listarMovimientosPublicos).toHaveBeenCalledWith(card.id);
     expect(resultado.movimientos).toEqual(movimientos);
   });
+
+  // Rango de nivel (2026-12-02, pedido explícito del usuario) — reemplaza comparar `nivel` a texto
+  // plano en el frontend (ver tierRank en lealtad-consulta.component.ts).
+  test('nivelRango/nivelTotal (2026-12-02): se exponen cuando obtenerRangoNivel resuelve un rango', async () => {
+    const card = makeCard({ activa: true, nivel: 'Plata' });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    compararCodigo.mockResolvedValue(true);
+    configService.obtenerRangoNivel.mockResolvedValue({ rango: 2, total: 3 });
+
+    const resultado = await confirmarCodigoConsulta(TELEFONO, CODIGO_REAL);
+
+    expect(configService.obtenerRangoNivel).toHaveBeenCalledWith('Plata');
+    expect(resultado.nivelRango).toBe(2);
+    expect(resultado.nivelTotal).toBe(3);
+  });
+
+  test('nivelRango/nivelTotal (2026-12-02): se omiten (no undefined) cuando el nivel no existe entre los activos', async () => {
+    const card = makeCard({ activa: true, nivel: 'Nivel Huerfano' });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    compararCodigo.mockResolvedValue(true);
+    configService.obtenerRangoNivel.mockResolvedValue(null);
+
+    const resultado = await confirmarCodigoConsulta(TELEFONO, CODIGO_REAL);
+
+    expect('nivelRango' in resultado).toBe(false);
+    expect('nivelTotal' in resultado).toBe(false);
+  });
 });
 
 describe('verConsultaSesion — "ver de nuevo" sin pedir un código nuevo (2026-11-09)', () => {
@@ -1119,6 +1151,19 @@ describe('verConsultaSesion — "ver de nuevo" sin pedir un código nuevo (2026-
     expect(LoyaltySecurityEvent.create).toHaveBeenCalledWith({
       tipo: 'ver_consulta', resultado: 'exito', motivo: null, telefono: TELEFONO, ip: '10.0.0.4',
     });
+  });
+
+  test('nivelRango/nivelTotal (2026-12-02): se exponen cuando obtenerRangoNivel resuelve un rango', async () => {
+    const card = makeCardConSesion({ nivel: 'Oro' });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    compararSesionToken.mockReturnValue(true);
+    configService.obtenerRangoNivel.mockResolvedValue({ rango: 3, total: 3 });
+
+    const resultado = await verConsultaSesion(TELEFONO, SESION_TOKEN);
+
+    expect(configService.obtenerRangoNivel).toHaveBeenCalledWith('Oro');
+    expect(resultado.nivelRango).toBe(3);
+    expect(resultado.nivelTotal).toBe(3);
   });
 });
 

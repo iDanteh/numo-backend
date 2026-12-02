@@ -1179,6 +1179,46 @@ describe('listarNivelesKore', () => {
   });
 });
 
+// Rango de nivel (2026-12-02, pedido explícito del usuario) — reemplaza comparar `nivel` a texto
+// plano (ej. `=== 'Oro'`) en el frontend, ver tierRank en lealtad-consulta.component.ts.
+describe('obtenerRangoNivel', () => {
+  test('nombre vacío/null: null sin consultar la base', async () => {
+    expect(await configService.obtenerRangoNivel(null)).toBeNull();
+    expect(await configService.obtenerRangoNivel('')).toBeNull();
+    expect(LoyaltyKoreNivel.findAll).not.toHaveBeenCalled();
+  });
+
+  test('nivel en el medio del catálogo activo (3 niveles, ordenados por porcentaje ASC)', async () => {
+    LoyaltyKoreNivel.findAll.mockResolvedValue([
+      makeNivel({ nombre: 'Bronce', porcentaje: 1 }),
+      makeNivel({ nombre: 'Plata', porcentaje: 2 }),
+      makeNivel({ nombre: 'Oro', porcentaje: 3 }),
+    ]);
+
+    const resultado = await configService.obtenerRangoNivel('Plata');
+
+    expect(LoyaltyKoreNivel.findAll).toHaveBeenCalledWith({ where: { activo: true }, order: [['porcentaje', 'ASC']] });
+    expect(resultado).toEqual({ rango: 2, total: 3 });
+  });
+
+  test('primer y último nivel del catálogo: rango 1 y rango = total', async () => {
+    LoyaltyKoreNivel.findAll.mockResolvedValue([
+      makeNivel({ nombre: 'Bronce', porcentaje: 1 }),
+      makeNivel({ nombre: 'Plata', porcentaje: 2 }),
+      makeNivel({ nombre: 'Oro', porcentaje: 3 }),
+    ]);
+
+    expect(await configService.obtenerRangoNivel('Bronce')).toEqual({ rango: 1, total: 3 });
+    expect(await configService.obtenerRangoNivel('Oro')).toEqual({ rango: 3, total: 3 });
+  });
+
+  test('nombre que no existe entre los activos (nivel desactivado/huérfano): null', async () => {
+    LoyaltyKoreNivel.findAll.mockResolvedValue([makeNivel({ nombre: 'Plata', porcentaje: 2 })]);
+
+    expect(await configService.obtenerRangoNivel('Nivel Viejo Desactivado')).toBeNull();
+  });
+});
+
 describe('actualizarNivelKore', () => {
   beforeEach(() => {
     sequelize.transaction.mockImplementation(async (cb) => cb({ fake: true }));

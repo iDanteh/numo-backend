@@ -1017,6 +1017,22 @@ async function obtenerPorcentajeNivel(nombre) {
   return Number(fila.porcentaje);
 }
 
+/** Posición de un nivel dentro del catálogo activo, ordenado por `porcentaje` ascendente
+ *  (2026-12-02, pedido explícito del usuario) — reemplaza comparar `nombre` a texto plano (ej.
+ *  `=== 'Oro'`/`'Plata'`) en la consulta pública, que se rompía en silencio apenas Kore renombraba
+ *  o agregaba un nivel (Kore es dueño del catálogo, ver docstring de LoyaltyKoreNivel.js).
+ *  `rango` es 1-based (1 = el de menor `porcentaje`); `total` es la cantidad de niveles activos.
+ *  Devuelve `null` si el nombre no existe entre los activos (tarjeta con un nivel desactivado/
+ *  huérfano) — el caller decide el fallback. Reusa `listarNivelesKore` (misma fuente que ya usa el
+ *  grid de "Niveles de Kore" en Configuración de Tuberos) en vez de duplicar el ORDER BY. */
+async function obtenerRangoNivel(nombre) {
+  if (!nombre) return null;
+  const niveles = await listarNivelesKore({ soloActivos: true });
+  const indice = niveles.findIndex(n => n.nombre === nombre);
+  if (indice === -1) return null;
+  return { rango: indice + 1, total: niveles.length };
+}
+
 /** Único campo editable por Numo. `esInicial:true` limpia cualquier otra fila que ya lo tuviera —
  *  mismo criterio explícito que `esPuntos` en actualizarFormaPagoKore (en vez de dejar que el
  *  índice único parcial tire un error de constraint poco legible). */
@@ -1081,6 +1097,7 @@ module.exports = {
   listarNivelesKore,
   actualizarNivelKore,
   obtenerPorcentajeNivel,
+  obtenerRangoNivel,
   // Reexportada (prefijo `_`, mismo criterio que loyalty-ledger.service.js#_resolverCentroCostoPorSerieFolio)
   // para que loyalty-kore-nivel.service.js (webhook) reuse la MISMA lógica de adopción de fila
   // transicional que el sync, sin duplicarla.

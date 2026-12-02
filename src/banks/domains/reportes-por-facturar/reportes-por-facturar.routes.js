@@ -35,7 +35,7 @@ router.post('/', authenticate, permit(PERM), asyncHandler(async (req, res) => {
 router.post('/estadistica', authenticate, permit(PERM), asyncHandler(async (req, res) => {
   const { rfc, centroCostoId, fechaInicio, fechaFin } = req.body ?? {};
   estadistica.validar({ rfc, fechaInicio, fechaFin });
-  res.status(202).json(estadistica.iniciar({ rfc, centroCostoId, fechaInicio, fechaFin }, req.user));
+  res.status(202).json(await estadistica.iniciar({ rfc, centroCostoId, fechaInicio, fechaFin }, req.user));
 }));
 
 // Mes en curso ya calculado (2026-10-30): se ve al instante al entrar.
@@ -61,7 +61,7 @@ router.get('/estadistica/mes-en-curso/excel', authenticate, permit(PERM), asyncH
 
 // GET /api/reportes-por-facturar/estadistica/:id — avance o resultado
 router.get('/estadistica/:id', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  res.json(estadistica.estado(req.params.id));
+  res.json(await estadistica.estado(req.params.id));
 }));
 
 // GET /api/reportes-por-facturar/estadistica/:id/excel

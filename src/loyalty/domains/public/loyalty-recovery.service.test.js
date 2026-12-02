@@ -1318,9 +1318,23 @@ describe('guardarFechaNacimientoConsulta — fecha de nacimiento certificada por
         cardId: card.id,
         antes: { fechaNacimientoCliente: null },
         despues: { fechaNacimientoCliente: '2000-01-15' },
-        accion: 'actualizacion_fecha_nacimiento_publico',
+        accion: 'actualizacion_nac_publico',
         origen: 'cliente',
       });
+    });
+
+    // 2026-12-02: regresión real en producción — 'actualizacion_fecha_nacimiento_publico' (38
+    // caracteres) excedía accion STRING(30) de LoyaltyCardAuditLog y tiraba 500 (nunca lo atrapa
+    // un mock de Sequelize, solo Postgres real) en CADA guardado de fecha de nacimiento.
+    test('la accion nunca excede VARCHAR(30) de LoyaltyCardAuditLog.accion (regresión real en producción)', async () => {
+      const card = makeCardConSesion({ fechaNacimientoCliente: null });
+      LoyaltyCard.findOne.mockResolvedValue(card);
+      compararSesionToken.mockReturnValue(true);
+
+      await guardarFechaNacimientoConsulta(TELEFONO, SESION_TOKEN, '2000-01-15');
+
+      const [{ accion }] = registrarCambioTarjeta.mock.calls[0];
+      expect(accion.length).toBeLessThanOrEqual(30);
     });
 
     test('actualización (con fecha previa distinta) → antes:la vieja, despues:la nueva', async () => {

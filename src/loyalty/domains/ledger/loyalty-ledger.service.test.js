@@ -17,11 +17,14 @@ jest.mock('../../../shared/models/postgres', () => ({
   LoyaltyCard:             { findByPk: jest.fn() },
   LoyaltyPointsLedger:     { create: jest.fn(), findAndCountAll: jest.fn(), findOne: jest.fn(), findAll: jest.fn() },
   LoyaltyTierHistory:      { findAll: jest.fn() },
-  LoyaltyAdjustmentReason: { findByPk: jest.fn() },
+  LoyaltyAdjustmentReason: { findByPk: jest.fn(), findOne: jest.fn() },
   CentroCosto:             { findByPk: jest.fn() },
 }));
 jest.mock('../../../config/database.postgres', () => ({
-  sequelize: { transaction: jest.fn() },
+  // `query` (2026-12-03) — Pago de comisiones consume `nextval('pago_comisiones_folio_seq')` vía
+  // sequelize.query dentro de la transacción (ver registrarPagoComisiones); el resto de este
+  // archivo nunca llama a `query`, solo a `transaction`.
+  sequelize: { transaction: jest.fn(), query: jest.fn() },
 }));
 // loyalty-config.service.js se mockea completo (no hay require circular real:
 // config no importa nada de ledger, verificado en el código). `obtenerPorcentajeNivel`
@@ -30,6 +33,18 @@ jest.mock('../../../config/database.postgres', () => ({
 jest.mock('../config/loyalty-config.service', () => ({
   obtenerPromocionVigente: jest.fn(),
   obtenerPorcentajeNivel: jest.fn(),
+  // Pago de comisiones (2026-12-03) — "Elaboró"/"Autoriza" ya no vienen del cliente, se resuelven
+  // acá (ver registrarPagoComisiones/generarComprobantePreview/generarComprobanteOficial).
+  obtenerComprobanteComisionesConfig: jest.fn(),
+}));
+// pdfkit arrastra fontkit, que distribuye un archivo ESM que Jest no puede parsear sin
+// transformIgnorePatterns (confirmado empíricamente: cualquier test que ejecute el pdfkit real
+// revienta con "Cannot use import statement outside a module", sin importar qué mock de fontkit
+// se use — linebreak, otra dependencia transitiva de pdfkit, tiene el mismo problema). Se mockea
+// el módulo completo (mismo criterio que centros-costo.service/erp-sync.service arriba) y se
+// prueban los DATOS que se le pasan al renderer, no los bytes del PDF.
+jest.mock('./pago-comisiones-comprobante.pdf', () => ({
+  renderComprobantePagoComisiones: jest.fn().mockResolvedValue(Buffer.from('%PDF-FAKE')),
 }));
 // Serie-Folio (2026-10-21): registrarAcumulacion/registrarCanje ya no reciben
 // centroCostoId directo — resuelven la serie contra este mapa (mismo que usa
@@ -50,6 +65,7 @@ const { sequelize } = require('../../../config/database.postgres');
 const configService = require('../config/loyalty-config.service');
 const centrosCostoService = require('../../../banks/domains/centros-costo/centros-costo.service');
 const erpSyncService = require('../../../banks/domains/erp/erp-sync.service');
+const { renderComprobantePagoComisiones } = require('./pago-comisiones-comprobante.pdf');
 const ledgerService = require('./loyalty-ledger.service');
 
 /** Simula una instancia Sequelize mínima: estado mutable + `.update()`. */
@@ -881,4 +897,216 @@ describe('listarMovimientosGlobal — reporte "Movimientos" (2026-10-29)', () =>
 // confirma que la librería expone la constante que el servicio consumirá.
 test('Transaction.LOCK.UPDATE existe en la librería real de Sequelize', () => {
   expect(Transaction.LOCK.UPDATE).toBeDefined();
+});
+
+// ── Pago de comisiones (2026-12-03) ───────────────────────────────────────────────────────────
+// Tres ajustes sobre lo ya implementado (pedido explícito del usuario): folio propio arrancando
+// en 0001 (secuencia Postgres dedicada), "Elaboró"/"Autoriza" resueltos 100% server-side desde
+// Configuración de Tuberos (ya no aceptados del cliente), y estos tests. Se prioriza lo que mueve
+// dinero/folios real — no cobertura exhaustiva de UI (ver directiva).
+
+function setupComisionesMocks() {
+  centrosCostoService.resolveBySerieMap.mockResolvedValue({ A0: { id: 10, clave: 'D0', sucursal: 'Matriz' } });
+  CentroCosto.findByPk.mockResolvedValue(makeCentroCosto());
+  erpSyncService.sincronizarCuentasPendientes.mockResolvedValue({ raw: [makeCuentaKore({ subtotal: 1000, total: 1160 })] });
+  LoyaltyAdjustmentReason.findOne.mockResolvedValue({ id: 5, activo: true });
+  configService.obtenerComprobanteComisionesConfig.mockResolvedValue({
+    rfc: 'XAXX010101000', telefono: '5555555555', fax: '', correo: '',
+    recibeDefault: '', elabora: 'Ana Admin', autoriza: 'Carlos Jefe',
+  });
+  // `nextval()` simulado: cada llamada a sequelize.query devuelve un folio consecutivo nuevo,
+  // igual que la secuencia real `pago_comisiones_folio_seq` (arranca en 1, nunca se repite).
+  let folioCounter = 0;
+  sequelize.query.mockImplementation(async () => {
+    folioCounter += 1;
+    return [[{ folio: folioCounter }]];
+  });
+}
+
+const PAGO_COMISIONES_PAYLOAD = {
+  cardId: 1,
+  serieFolio: 'A0-260605320',
+  justificacionEfectivo: 'Pago autorizado por el gerente de sucursal',
+  agente: 'Juan Pérez',
+  recibe: 'Cliente de prueba',
+};
+
+describe('previewPagoComisiones', () => {
+  beforeEach(() => setupComisionesMocks());
+
+  test('calcula 2%/8% sobre el SUBTOTAL de Kore sin escribir nada ni tocar el folio', async () => {
+    const preview = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' });
+
+    expect(preview.subtotal).toBe(1000);
+    // fromCents() devuelve string formateado (DECIMAL-like), no number — mismo criterio que el
+    // resto del ledger (ACUMULACION ya hace esto, ver movimiento.puntos arriba en este archivo).
+    expect(preview.bonificacionPuntos).toBe('20.00'); // 2% de 1000
+    expect(preview.efectivo).toBe('80.00'); // 8% de 1000
+    expect(LoyaltyPointsLedger.create).not.toHaveBeenCalled();
+    expect(sequelize.query).not.toHaveBeenCalled();
+  });
+
+  test('llamarlo dos veces nunca mueve el folio real de la secuencia (sequelize.query jamás se invoca)', async () => {
+    await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' });
+    await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' });
+
+    expect(sequelize.query).not.toHaveBeenCalled();
+  });
+
+  test('folio ya con una comisión pagada → 409 (ConflictError), nunca consulta Kore', async () => {
+    LoyaltyPointsLedger.findOne
+      .mockResolvedValueOnce(null) // blindaje "ya procesada por Kore"
+      .mockResolvedValueOnce({ id: 1 }); // blindaje "ya tiene comisión" → sí existe
+
+    await expect(
+      ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(erpSyncService.sincronizarCuentasPendientes).not.toHaveBeenCalled();
+  });
+});
+
+describe('registrarPagoComisiones', () => {
+  beforeEach(() => {
+    setupComisionesMocks();
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard());
+  });
+
+  test('happy path: AJUSTE 2% + COMISION_EFECTIVO 8%, folio inicia en 1, elabora/autoriza salen de Configuración de Tuberos', async () => {
+    const result = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+
+    expect(result.movimientoPuntos.tipo).toBe('AJUSTE');
+    expect(result.movimientoPuntos.puntos).toBe('20.00'); // 2% de 1000
+    expect(result.movimientoEfectivo.tipo).toBe('COMISION_EFECTIVO');
+    expect(result.movimientoEfectivo.montoAsociado).toBe('80.00'); // 8% de 1000
+    // El primer folio pedido en todo el test run es 1 — ver setupComisionesMocks.
+    expect(result.movimientoEfectivo.folioComprobante).toBe(1);
+    expect(result.movimientoEfectivo.elabora).toBe('Ana Admin');
+    expect(result.movimientoEfectivo.autoriza).toBe('Carlos Jefe');
+  });
+
+  test('el folio es estrictamente creciente entre llamadas sucesivas (nunca se repite, nunca baja)', async () => {
+    // Mismo Serie-Folio en las 3 llamadas a propósito: el mock de LoyaltyPointsLedger.findOne no
+    // persiste estado real (siempre null, ver setupComisionesMocks → beforeEach de arriba), así
+    // que el blindaje de idempotencia nunca se dispara acá — lo único bajo prueba es que CADA
+    // llamada pide un folio nuevo a la secuencia (nextval simulado) y que crece estrictamente.
+    const primera = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+    const segunda = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+    const tercera = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+
+    expect(primera.movimientoEfectivo.folioComprobante).toBe(1);
+    expect(segunda.movimientoEfectivo.folioComprobante).toBe(2);
+    expect(tercera.movimientoEfectivo.folioComprobante).toBe(3);
+  });
+
+  test('"Elaboró"/"Autoriza" NUNCA se aceptan del body, aunque el caller los mande', async () => {
+    const result = await ledgerService.registrarPagoComisiones({
+      ...PAGO_COMISIONES_PAYLOAD, elabora: 'Intento desde el cliente', autoriza: 'Otro intento',
+    }, USER);
+
+    expect(result.movimientoEfectivo.elabora).toBe('Ana Admin'); // viene de config, no del body
+    expect(result.movimientoEfectivo.autoriza).toBe('Carlos Jefe');
+  });
+
+  test('justificación del pago en efectivo < 5 caracteres → 400, nunca consulta Kore ni toca el folio', async () => {
+    await expect(
+      ledgerService.registrarPagoComisiones({ ...PAGO_COMISIONES_PAYLOAD, justificacionEfectivo: 'no' }, USER),
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    expect(erpSyncService.sincronizarCuentasPendientes).not.toHaveBeenCalled();
+    expect(sequelize.query).not.toHaveBeenCalled();
+    expect(LoyaltyPointsLedger.create).not.toHaveBeenCalled();
+  });
+
+  // `agente` es opcional a nivel de servicio por diseño (la UI sí lo exige antes de confirmar,
+  // ver pago-comisiones-modal.component.ts#confirmar) — este test documenta ese comportamiento
+  // real, no lo que un lector apresurado asumiría del nombre del campo.
+  test('agente vacío NO rechaza el registro a nivel de servicio (la obligatoriedad vive en el modal)', async () => {
+    await expect(
+      ledgerService.registrarPagoComisiones({ ...PAGO_COMISIONES_PAYLOAD, agente: '' }, USER),
+    ).resolves.toBeDefined();
+  });
+
+  test('folio duplicado (venta con comisión ya pagada) → 409, no se escribe nada ni se consume el folio', async () => {
+    LoyaltyPointsLedger.findOne
+      .mockResolvedValueOnce(null) // blindaje "ya procesada por Kore"
+      .mockResolvedValueOnce({ id: 1 }); // blindaje "ya tiene comisión"
+
+    await expect(
+      ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(LoyaltyPointsLedger.create).not.toHaveBeenCalled();
+    expect(sequelize.query).not.toHaveBeenCalled();
+  });
+});
+
+describe('generarComprobantePreview', () => {
+  beforeEach(() => {
+    setupComisionesMocks();
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard({ nombre: 'Cliente de prueba' }));
+  });
+
+  test('arma el PDF (mockeado) con folio "VISTA PREVIA" y elabora/autoriza de config, sin escribir nada', async () => {
+    const pdf = await ledgerService.generarComprobantePreview(
+      { cardId: 1, serieFolio: 'A0-260605320', agente: 'Juan', recibe: 'Cliente de prueba' }, USER,
+    );
+
+    expect(Buffer.isBuffer(pdf)).toBe(true);
+    expect(renderComprobantePagoComisiones).toHaveBeenCalledWith(expect.objectContaining({
+      folio: 'VISTA PREVIA',
+      esPreview: true,
+      elabora: 'Ana Admin',
+      autoriza: 'Carlos Jefe',
+      rfc: 'XAXX010101000',
+    }));
+    expect(LoyaltyPointsLedger.create).not.toHaveBeenCalled();
+    expect(sequelize.query).not.toHaveBeenCalled();
+  });
+
+  test('llamarlo dos veces nunca mueve el folio real de la secuencia', async () => {
+    await ledgerService.generarComprobantePreview({ cardId: 1, serieFolio: 'A0-260605320' }, USER);
+    await ledgerService.generarComprobantePreview({ cardId: 1, serieFolio: 'A0-260605320' }, USER);
+
+    expect(sequelize.query).not.toHaveBeenCalled();
+  });
+});
+
+describe('generarComprobanteOficial', () => {
+  test('arma el PDF (mockeado) desde la fila persistida: folio zero-padded, elabora/autoriza SNAPSHOT (no la config vigente)', async () => {
+    LoyaltyPointsLedger.findOne
+      .mockResolvedValueOnce({
+        id: 42, cardId: 1, tipo: 'COMISION_EFECTIVO',
+        referenciaExterna: 'A0-260605320:COMISION_EFECTIVO', origen: 'manual',
+        folioComprobante: 7, montoAsociado: '80.00', montoVenta: 1000, montoVentaTotal: 1160,
+        recibe: 'Cliente de prueba', elabora: 'Snapshot Elaboró', autoriza: 'Snapshot Autoriza',
+        agente: 'Juan', centroCostoId: 10, createdAt: new Date('2026-12-03T10:00:00Z'),
+      })
+      .mockResolvedValueOnce({ puntos: '20.00' }); // fila hermana :COMISION_PUNTOS
+    CentroCosto.findByPk.mockResolvedValue(makeCentroCosto());
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard({ nombre: 'Cliente de prueba' }));
+    // Config "vigente" DISTINTA del snapshot a propósito — si el comprobante oficial la usara en
+    // vez del snapshot, este test lo detecta (regresión real: ver orden del spread en el servicio).
+    configService.obtenerComprobanteComisionesConfig.mockResolvedValue({
+      rfc: 'XAXX010101000', telefono: '5555555555', fax: '', correo: '',
+      recibeDefault: '', elabora: 'Config vigente (NO debe aparecer)', autoriza: 'Config vigente (NO debe aparecer)',
+    });
+
+    const pdf = await ledgerService.generarComprobanteOficial({ cardId: 1, movimientoId: 42 });
+
+    expect(Buffer.isBuffer(pdf)).toBe(true);
+    expect(renderComprobantePagoComisiones).toHaveBeenCalledWith(expect.objectContaining({
+      folio: '0007',
+      esPreview: false,
+      elabora: 'Snapshot Elaboró',
+      autoriza: 'Snapshot Autoriza',
+      rfc: 'XAXX010101000', // RFC sigue siendo EN VIVO de config, a diferencia de elabora/autoriza
+    }));
+  });
+
+  test('movimiento inexistente → 404', async () => {
+    LoyaltyPointsLedger.findOne.mockResolvedValueOnce(null);
+
+    await expect(
+      ledgerService.generarComprobanteOficial({ cardId: 1, movimientoId: 999 }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+  });
 });

@@ -24,6 +24,19 @@
  * staff normal, mismo permiso que el resto de Configuración de Lealtad) — sin
  * pantalla de Angular todavía, eso es un paso aparte.
  *
+ * OJO con `GET /ventas-retiradas-con-deposito` (2026-11-27, bug real en test):
+ * este router se monta TAL CUAL en loyalty-gateway (ver loyalty-gateway/app.js),
+ * que es 100% Postgres a propósito — NUNCA conecta a Mongo. Pero
+ * listarVentasRetiradasConDeposito() (loyalty-kore-venta-retiro.service.js) SÍ
+ * consulta CollectionRequest (Mongo) — cualquier request que Nginx mande al
+ * gateway para esta ruta puntual cuelga 10s y revienta con
+ * "buffering timed out" (no hay conexión Mongo en ese proceso, nunca la va a
+ * haber). `ventas-fallidas`/su PATCH son 100% Postgres (loyalty-venta-fallida.
+ * service.js), esos sí funcionan bien en el gateway. Fix real: excepción en el
+ * Nginx del servidor (`location = /api/loyalty/kore/ventas-retiradas-con-deposito`
+ * apuntando al backend principal, puerto 3000) — no es arreglable acá, el router
+ * ya funciona bien en el backend principal, que sí tiene Mongo.
+ *
  * `POST /canje/solicitar-codigo` y `POST /canje/validar-codigo` (2026-11-13, pedido explícito del
  * usuario) — código de autorización de un solo uso para que el cliente autorice canjear sus
  * puntos en una venta. Mismo auth `verifyKoreApiKey` — ver `loyalty-kore-canje.service.js` para el

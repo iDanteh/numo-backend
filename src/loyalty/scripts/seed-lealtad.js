@@ -41,11 +41,16 @@ const svc = require('../../shared/services/global-config.service');
 // Kore controla la cadencia y Numo solo aplica el evento. puntosFijos queda en modo manual
 // (undefined → null) a propósito, igual que 'correccion': el monto a restar es el saldo completo
 // de CADA tarjeta al momento de la cancelación, nunca un valor fijo.
+// 'comision_puntos' (2026-12-03, pedido explícito del usuario) — motivo fijo que usa
+// registrarPagoComisiones() (loyalty-ledger.service.js) para la mitad en puntos (2%) del flujo
+// "Pago de comisiones". puntosFijos queda en modo manual (undefined → null) a propósito: el valor
+// real lo calcula el servicio sobre el subtotal de cada venta, nunca es un número fijo.
 const REASONS = [
   { clave: 'bono',       nombre: 'Bono',       categoria: 'bonificacion' },
   { clave: 'regalo',     nombre: 'Regalo',     categoria: 'bonificacion' },
   { clave: 'correccion', nombre: 'Corrección', categoria: 'ajuste' },
   { clave: 'congelamiento_inactividad', nombre: 'Congelamiento por inactividad', categoria: 'ajuste' },
+  { clave: 'comision_puntos', nombre: 'Comisión por pago (2% puntos)', categoria: 'bonificacion' },
 ];
 
 async function _asegurarSeccionLealtad() {
@@ -92,6 +97,38 @@ async function _asegurarEspecialidadesDefault() {
     usuarioNombre: 'seed-script',
   });
   console.log('[seed-lealtad] lealtad.ESPECIALIDADES = [] (default vacío — agregar valores desde la UI)');
+}
+
+/**
+ * Datos de contacto del comprobante de Pago de comisiones (2026-12-03, pedido explícito del
+ * usuario: "hazlo configurable") — sembramos solo RFC/teléfono/fax, los 3 valores que YA estaban
+ * hardcodeados en pago-comisiones-comprobante.pdf.js y verificados reales contra el PDF de
+ * referencia del usuario ("PAGO DE COMISIÓN.pdf"). `correo` y los 3 defaults de firmantes
+ * (recibe/elabora/autoriza) NO se siembran: nunca existieron como dato real conocido, y D11
+ * prohíbe inventar un default — quedan vacíos hasta que un admin los cargue desde Configuración
+ * de Tuberos. Mismo criterio "solo si no existe" que _asegurarEspecialidadesDefault arriba.
+ */
+const COMPROBANTE_COMISIONES_SEED = {
+  COMPROBANTE_COMISION_RFC:      'CCO011113663',
+  COMPROBANTE_COMISION_TELEFONO: 'TEL. 514 1111',
+  COMPROBANTE_COMISION_FAX:      'FAX 516 6150',
+};
+
+async function _asegurarComprobanteComisionesDefaults() {
+  for (const [clave, valor] of Object.entries(COMPROBANTE_COMISIONES_SEED)) {
+    // eslint-disable-next-line no-await-in-loop -- 3 claves, secuencial sin problema.
+    const yaExiste = await svc.getValue('lealtad', clave).then(() => true).catch(() => false);
+    if (yaExiste) {
+      console.log(`[seed-lealtad] lealtad.${clave} ya existe — no se pisa.`);
+      continue;
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await svc.setValue('lealtad', clave, valor, {
+      esSecreto: false, tipo: 'texto', usuarioNombre: 'seed-script',
+      descripcion: 'Dato de contacto impreso en el comprobante de Pago de comisiones.',
+    });
+    console.log(`[seed-lealtad] lealtad.${clave} = '${valor}' (valor real verificado contra el PDF de referencia)`);
+  }
 }
 
 async function _asegurarReasons() {
@@ -160,6 +197,7 @@ async function seedLealtad() {
   await _asegurarSeccionLealtad();
   await _asegurarReasons();
   await _asegurarEspecialidadesDefault();
+  await _asegurarComprobanteComisionesDefaults();
   await _asegurarNivelesBootstrap();
   console.log('[seed-lealtad] Listo — sección lealtad, catálogo de motivos, catálogo de especialidades y catálogo de niveles (bootstrap) sembrados correctamente.');
 }

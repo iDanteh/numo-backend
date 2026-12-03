@@ -23,10 +23,24 @@ describe('LoyaltyPointsLedger — modelo Sequelize (loyalty_points_ledger)', () 
     expect(attr.onDelete).toBe('RESTRICT');
   });
 
-  test("tipo: STRING(20) NOT NULL, isIn [ACUMULACION,CANJE,AJUSTE,MIGRACION]", () => {
+  test("tipo: STRING(20) NOT NULL, isIn [ACUMULACION,CANJE,AJUSTE,MIGRACION,COMISION_EFECTIVO]", () => {
     const attr = LoyaltyPointsLedger.getAttributes().tipo;
     expect(attr.allowNull).toBe(false);
-    expect(attr.validate.isIn).toEqual([['ACUMULACION', 'CANJE', 'AJUSTE', 'MIGRACION']]);
+    expect(attr.validate.isIn).toEqual([['ACUMULACION', 'CANJE', 'AJUSTE', 'MIGRACION', 'COMISION_EFECTIVO']]);
+  });
+
+  // Pago de comisiones (2026-12-03) — ver docstring de montoAsociado/agente en LoyaltyPointsLedger.js.
+  test('montoAsociado: DECIMAL(14,2) NULLABLE (monto en pesos, solo COMISION_EFECTIVO)', () => {
+    const attr = LoyaltyPointsLedger.getAttributes().montoAsociado;
+    expect(attr.allowNull).toBe(true);
+    expect(attr.type.options.precision).toBe(14);
+    expect(attr.type.options.scale).toBe(2);
+  });
+
+  test('agente: STRING(200) NULLABLE (input manual, solo COMISION_EFECTIVO)', () => {
+    const attr = LoyaltyPointsLedger.getAttributes().agente;
+    expect(attr.allowNull).toBe(true);
+    expect(attr.type.options.length).toBe(200);
   });
 
   test('puntos: DECIMAL(10,2) NOT NULL (con signo); saldoResultante: DECIMAL(12,2) NOT NULL', () => {

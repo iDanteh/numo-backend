@@ -532,13 +532,16 @@ async function guardarFotoFolderId(valor, user) {
 /**
  * COMPROBANTE DE PAGO DE COMISIONES (2026-12-03, pedido explícito del usuario) — datos
  * configurables del comprobante PDF que arma `pago-comisiones-comprobante.pdf.js`: RFC/teléfono/
- * fax/correo de la empresa (antes hardcodeados en el renderer), el nombre DEFAULT de "Recibe"
- * (el modal precarga pero el cajero puede editar por operación) y los nombres de "Elaboró"/
+ * fax/correo de la empresa (antes hardcodeados en el renderer) y los nombres de "Elaboró"/
  * "Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración de Tuberos"
- * — YA NO son overridables por operación, son la única fuente de verdad, por eso ya no llevan
- * sufijo "Default"). Mismo mecanismo que el resto de esta pantalla (`GlobalConfig` sección
- * 'lealtad', D11: nunca se inventa un valor — vacío si nunca se configuró, el renderer ya tolera
- * '—'/blanco).
+ * — NO son overridables por operación, son la única fuente de verdad). Mismo mecanismo que el
+ * resto de esta pantalla (`GlobalConfig` sección 'lealtad', D11: nunca se inventa un valor —
+ * vacío si nunca se configuró, el renderer ya tolera '—'/blanco).
+ *
+ * NO hay un "Recibe (default)" acá (2026-12-04, pedido explícito del usuario: lo sacamos) — ese
+ * campo no tiene sentido como default de empresa, "quien recibe" es siempre el cliente de la
+ * operación puntual. El modal (`pago-comisiones-modal.component.ts`) lo bloquea al nombre real de
+ * la tarjeta elegida, sin pasar por config.
  *
  * Caché de GlobalConfig (ver global-config.service.js): es un Map en memoria POR PROCESO. Este
  * proyecto corre clusterizado en producción (ver src/cluster.js, CLUSTER_WORKERS) — un cambio
@@ -546,13 +549,12 @@ async function guardarFotoFolderId(valor, user) {
  * aceptada en otros consumidores de GlobalConfig (ver memoria del proyecto); no se resuelve acá.
  */
 const COMPROBANTE_COMISIONES_CLAVES = {
-  rfc:           'COMPROBANTE_COMISION_RFC',
-  telefono:      'COMPROBANTE_COMISION_TELEFONO',
-  fax:           'COMPROBANTE_COMISION_FAX',
-  correo:        'COMPROBANTE_COMISION_CORREO',
-  recibeDefault: 'COMPROBANTE_COMISION_RECIBE_DEFAULT',
-  elabora:       'COMPROBANTE_COMISION_ELABORA',
-  autoriza:      'COMPROBANTE_COMISION_AUTORIZA',
+  rfc:      'COMPROBANTE_COMISION_RFC',
+  telefono: 'COMPROBANTE_COMISION_TELEFONO',
+  fax:      'COMPROBANTE_COMISION_FAX',
+  correo:   'COMPROBANTE_COMISION_CORREO',
+  elabora:  'COMPROBANTE_COMISION_ELABORA',
+  autoriza: 'COMPROBANTE_COMISION_AUTORIZA',
 };
 
 /** Todos los valores, '' si nunca se configuró uno (nunca null — el renderer/modal esperan string). */

@@ -783,6 +783,45 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS monto_base_calculo DECIMAL(14,2)
   `).catch(e => console.warn('[syncModels] ADD COLUMN monto_base_calculo (loyalty_points_ledger):', e.message));
 
+  // Pago de comisiones (8% en efectivo, ver loyalty-ledger.service.js#registrarPagoComisiones) —
+  // columna nueva sobre loyalty_points_ledger, que YA existía con datos reales: idempotente, igual
+  // criterio que monto_venta_total/monto_base_calculo arriba.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS monto_asociado DECIMAL(14,2)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN monto_asociado (loyalty_points_ledger):', e.message));
+
+  // Agente del Pago de comisiones (2026-12-03, pedido explícito del usuario, input manual por
+  // ahora) — columna nueva sobre loyalty_points_ledger, que YA existía: idempotente, mismo
+  // criterio que monto_asociado arriba.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS agente VARCHAR(200)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN agente (loyalty_points_ledger):', e.message));
+
+  // Firmantes del comprobante de Pago de comisiones (2026-12-03, pedido explícito del usuario) —
+  // snapshot de RECIBO/ELABORÓ/AUTORIZA al momento de confirmar, mismo criterio idempotente que
+  // agente/monto_asociado arriba.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS recibe VARCHAR(200),
+      ADD COLUMN IF NOT EXISTS elabora VARCHAR(200),
+      ADD COLUMN IF NOT EXISTS autoriza VARCHAR(200)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN recibe/elabora/autoriza (loyalty_points_ledger):', e.message));
+
+  // Folio propio y dedicado de "Pago de comisiones" (2026-12-03, pedido explícito del usuario:
+  // "contador propio... arrancando con el folio 0001") — secuencia nativa de Postgres (atómica por
+  // definición vía nextval(), sin lockear ninguna fila a mano) + columna que la guarda como
+  // snapshot en la fila COMISION_EFECTIVO. `CREATE SEQUENCE IF NOT EXISTS` + `ADD COLUMN IF NOT
+  // EXISTS`: mismo criterio idempotente que el resto de este archivo.
+  await LoyaltyPointsLedger.sequelize.query(`
+    CREATE SEQUENCE IF NOT EXISTS pago_comisiones_folio_seq START WITH 1
+  `).catch(e => console.warn('[syncModels] CREATE SEQUENCE pago_comisiones_folio_seq:', e.message));
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS folio_comprobante INTEGER
+  `).catch(e => console.warn('[syncModels] ADD COLUMN folio_comprobante (loyalty_points_ledger):', e.message));
+
   // Columnas nuevas sobre loyalty_cards, que YA existía con datos reales
   // (2026-10-20, recuperación de NIP en 2 pasos) — mismo motivo que el bloque
   // de loyalty_pending_enrollments de abajo: .sync({force:false}) nunca altera

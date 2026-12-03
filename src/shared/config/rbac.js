@@ -262,6 +262,14 @@ const PERMISSIONS = Object.freeze({
   // persona vía extraPermissions (pantalla Usuarios) si alguien más lo necesita.
   LOYALTY_AUDITORIA:       'loyalty:auditoria',
 
+  // Pago de comisiones (2026-12-03, pedido explícito del usuario) — flujo nuevo que mezcla DOS
+  // riesgos a la vez (acredita puntos Y libera efectivo real de caja sobre una venta), más
+  // sensible que LOYALTY_MOVIMIENTOS (acumulación/canje rutinarios de mostrador). Mismo criterio
+  // que LOYALTY_AJUSTES/LOYALTY_TARJETAS_NIVEL/LOYALTY_CONFIG/LOYALTY_AUDITORIA: exclusivo de
+  // admin a propósito, NUNCA asignado a un rol completo — admin lo tiene por el wildcard '*'; se
+  // extiende por persona vía extraPermissions (pantalla Usuarios) si alguien más lo necesita.
+  LOYALTY_COMISIONES:      'loyalty:comisiones',
+
   // Kiosco de facturación (2026-10-26) — muestra el espacio "Kiosco de facturación" en
   // "Espacios de NUMO" y permite pedir el pase con el que se entra a su panel de
   // administración (ver shared/services/kiosco-pase.service.js). Solo abre la puerta:

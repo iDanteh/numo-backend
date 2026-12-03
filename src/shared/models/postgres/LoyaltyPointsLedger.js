@@ -33,12 +33,24 @@ const LoyaltyPointsLedger = sequelize.define('LoyaltyPointsLedger', {
   tipo: {
     type:      DataTypes.STRING(20),
     allowNull: false,
-    validate:  { isIn: [['ACUMULACION', 'CANJE', 'AJUSTE', 'MIGRACION']] },
+    // 'COMISION_EFECTIVO' (Pago de comisiones, ver loyalty-ledger.service.js#registrarPagoComisiones)
+    // — STRING+validate, no ENUM nativo de Postgres (mismo criterio ya documentado arriba para
+    // `categoria` en LoyaltyAdjustmentReason): agregar un valor nuevo acá no exige ALTER TYPE.
+    validate:  { isIn: [['ACUMULACION', 'CANJE', 'AJUSTE', 'MIGRACION', 'COMISION_EFECTIVO']] },
   },
   puntos: {
     type:      DataTypes.DECIMAL(10, 2),
     allowNull: false,
-    comment:   'Con signo: + abona, - descuenta',
+    comment:   'Con signo: + abona, - descuenta. COMISION_EFECTIVO siempre 0 (no es puntos, ver montoAsociado).',
+  },
+  montoAsociado: {
+    // Pago de comisiones (8% en efectivo): el único movimiento del ledger que mueve PESOS reales
+    // sin tocar el saldo de puntos. `puntos` queda en 0 para este tipo; el monto pagado vive acá,
+    // en una columna propia (nunca solo en `justificacion` texto libre) para que un reporte pueda
+    // sumarlo sin parsear texto.
+    type:      DataTypes.DECIMAL(14, 2),
+    allowNull: true,
+    comment:   'Monto en pesos del movimiento cuando no es puntos (ej. COMISION_EFECTIVO). Null en el resto de los tipos.',
   },
   saldoResultante: {
     type:      DataTypes.DECIMAL(12, 2),
@@ -96,6 +108,51 @@ const LoyaltyPointsLedger = sequelize.define('LoyaltyPointsLedger', {
   },
   justificacion: {
     type:      DataTypes.TEXT,
+    allowNull: true,
+  },
+  agente: {
+    // Pago de comisiones (2026-12-03, pedido explícito del usuario): por ahora un input de texto
+    // manual (no hay vendedor/agente asociado a un cliente en el sistema todavía) — columna propia,
+    // no enterrada en `justificacion`, para que el comprobante y un futuro reporte puedan leerlo
+    // como dato estructurado. Solo se usa en COMISION_EFECTIVO; null en el resto de los tipos.
+    type:      DataTypes.STRING(200),
+    allowNull: true,
+  },
+  recibe: {
+    // Pago de comisiones (2026-12-03, pedido explícito del usuario): firmante "RECIBO" del
+    // comprobante impreso. SNAPSHOT al momento de confirmar (mismo criterio que
+    // porcentajeAplicado/nivelAplicado arriba) — precargado en el modal con el nombre de la
+    // tarjeta o con el default configurado (GlobalConfig sección 'lealtad',
+    // COMPROBANTE_COMISION_RECIBE_DEFAULT), pero editable y guardado tal cual se confirmó, para
+    // que un cambio futuro del default no altere un comprobante ya emitido. Solo COMISION_EFECTIVO.
+    type:      DataTypes.STRING(200),
+    allowNull: true,
+  },
+  elabora: {
+    // Pago de comisiones (2026-12-03): firmante "ELABORÓ". Mismo criterio de snapshot que
+    // `recibe` — ya NO se autocompleta con el usuario logueado (ese dato sigue vivo aparte en
+    // usuarioId/usuarioNombre, para auditoría interna); ahora es el campo editable del modal,
+    // precargado con el default configurado. Solo COMISION_EFECTIVO.
+    type:      DataTypes.STRING(200),
+    allowNull: true,
+  },
+  autoriza: {
+    // Pago de comisiones (2026-12-03): firmante "AUTORIZA". Mismo criterio de snapshot que
+    // `recibe`/`elabora` — no hay ningún dato de "aprobador" real en el sistema, por eso es
+    // editable y opcional (puede quedar en blanco, igual que ya era antes de esta columna). Solo
+    // COMISION_EFECTIVO.
+    type:      DataTypes.STRING(200),
+    allowNull: true,
+  },
+  folioComprobante: {
+    // Pago de comisiones (2026-12-03, pedido explícito del usuario: "contador propio... arrancando
+    // con el folio 0001") — folio IMPRESO, poblado con `nextval('pago_comisiones_folio_seq')`
+    // (secuencia Postgres dedicada, ver migración en shared/models/postgres/index.js) dentro de la
+    // MISMA transacción que inserta esta fila (registrarPagoComisiones). Deliberadamente DISTINTO
+    // de `id` (autoincremental de esta tabla, compartido por TODOS los movimientos de lealtad de
+    // TODAS las tarjetas — tendría huecos grandes entre comisión y comisión, nunca 0001/0002/...).
+    // Null en el resto de los tipos.
+    type:      DataTypes.INTEGER,
     allowNull: true,
   },
   origen: {

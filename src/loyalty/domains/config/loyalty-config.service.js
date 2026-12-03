@@ -530,6 +530,56 @@ async function guardarFotoFolderId(valor, user) {
 }
 
 /**
+ * COMPROBANTE DE PAGO DE COMISIONES (2026-12-03, pedido explícito del usuario) — datos
+ * configurables del comprobante PDF que arma `pago-comisiones-comprobante.pdf.js`: RFC/teléfono/
+ * fax/correo de la empresa (antes hardcodeados en el renderer), el nombre DEFAULT de "Recibe"
+ * (el modal precarga pero el cajero puede editar por operación) y los nombres de "Elaboró"/
+ * "Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración de Tuberos"
+ * — YA NO son overridables por operación, son la única fuente de verdad, por eso ya no llevan
+ * sufijo "Default"). Mismo mecanismo que el resto de esta pantalla (`GlobalConfig` sección
+ * 'lealtad', D11: nunca se inventa un valor — vacío si nunca se configuró, el renderer ya tolera
+ * '—'/blanco).
+ *
+ * Caché de GlobalConfig (ver global-config.service.js): es un Map en memoria POR PROCESO. Este
+ * proyecto corre clusterizado en producción (ver src/cluster.js, CLUSTER_WORKERS) — un cambio
+ * guardado en un worker no se refleja en los demás hasta que reinicien. Deuda ya conocida y
+ * aceptada en otros consumidores de GlobalConfig (ver memoria del proyecto); no se resuelve acá.
+ */
+const COMPROBANTE_COMISIONES_CLAVES = {
+  rfc:           'COMPROBANTE_COMISION_RFC',
+  telefono:      'COMPROBANTE_COMISION_TELEFONO',
+  fax:           'COMPROBANTE_COMISION_FAX',
+  correo:        'COMPROBANTE_COMISION_CORREO',
+  recibeDefault: 'COMPROBANTE_COMISION_RECIBE_DEFAULT',
+  elabora:       'COMPROBANTE_COMISION_ELABORA',
+  autoriza:      'COMPROBANTE_COMISION_AUTORIZA',
+};
+
+/** Todos los valores, '' si nunca se configuró uno (nunca null — el renderer/modal esperan string). */
+async function obtenerComprobanteComisionesConfig() {
+  const entradas = await Promise.all(
+    Object.entries(COMPROBANTE_COMISIONES_CLAVES).map(async ([campo, clave]) => {
+      const valor = await globalConfigService.getValue(SECTION, clave).catch(() => null);
+      return [campo, valor ?? ''];
+    }),
+  );
+  return Object.fromEntries(entradas);
+}
+
+/** Patch parcial — mismo criterio que guardarOtpWhatsappConfig: solo escribe las llaves presentes. */
+async function guardarComprobanteComisionesConfig(valores = {}, user) {
+  const { usuarioId, usuarioNombre } = _userLabel(user);
+  const base = { usuarioId, usuarioNombre, tipo: 'texto' };
+
+  for (const [campo, clave] of Object.entries(COMPROBANTE_COMISIONES_CLAVES)) {
+    if (valores[campo] === undefined) continue;
+    // eslint-disable-next-line no-await-in-loop -- 7 claves como mucho, secuencial sin problema.
+    await globalConfigService.setValue(SECTION, clave, String(valores[campo] ?? '').trim(), base);
+  }
+  return obtenerComprobanteComisionesConfig();
+}
+
+/**
  * Historial de cambios de UN valor de configuración de Lealtad (% por nivel,
  * ESPECIALIDADES, FOTO_CLIENTE_FOLDER_ID — cualquier `clave` de la sección
  * `lealtad`). El audit log YA existe para cada guardado (`ConfigAuditLog`, ver
@@ -1077,6 +1127,8 @@ module.exports = {
   guardarEspecialidades,
   obtenerFotoFolderId,
   guardarFotoFolderId,
+  obtenerComprobanteComisionesConfig,
+  guardarComprobanteComisionesConfig,
   obtenerHistorial,
   listarReasons,
   crearReason,

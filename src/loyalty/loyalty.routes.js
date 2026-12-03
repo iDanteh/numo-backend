@@ -185,6 +185,49 @@ router.post('/cards/:id/ajustes', authenticate, permit(PERMISSIONS.LOYALTY_AJUST
   res.status(201).json(resultado);
 }));
 
+// Pago de comisiones (2026-12-03, pedido explícito del usuario): 2% bonificación de puntos + 8%
+// comisión en efectivo sobre el subtotal de una venta real en Kore. Permiso propio
+// (loyalty:comisiones, nunca loyalty:ajustes) — ver rbac.js, mezcla dos riesgos a la vez.
+// GET /preview es de solo lectura (no escribe nada, divergencia deliberada del patrón
+// ACUMULACION/CANJE — ver docstring de previewPagoComisiones): permite mostrar el monto ANTES de
+// confirmar. El POST nunca confía en lo que el preview mostró — recalcula todo desde cero.
+router.get('/cards/:id/comisiones/preview', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
+  const { serieFolio } = req.query ?? {};
+  res.json(await ledgerService.previewPagoComisiones({ serieFolio }));
+}));
+
+router.post('/cards/:id/comisiones', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
+  // `elabora`/`autoriza` (2026-12-03) YA NO se aceptan del cliente — se resuelven server-side
+  // desde Configuración de Tuberos (ver registrarPagoComisiones), por eso ni se desestructuran acá.
+  const { serieFolio, justificacionEfectivo, agente, recibe } = req.body ?? {};
+  const resultado = await ledgerService.registrarPagoComisiones(
+    { cardId: req.params.id, serieFolio, justificacionEfectivo, agente, recibe }, req.user,
+  );
+  res.status(201).json(resultado);
+}));
+
+// Comprobante PDF (2026-12-03, pedido explícito del usuario) — mismo permiso que el resto del
+// flujo. El de preview es de solo lectura (no escribe nada, ver generarComprobantePreview); el
+// oficial lee una fila YA persistida (su `id` es el folio real, nunca huérfano de una operación
+// no confirmada). `inline` (no `attachment`): el frontend decide cómo mostrarlo/descargarlo —
+// preview se abre en una pestaña nueva, el oficial se fuerza a disco ahí mismo con un <a download>.
+router.get('/cards/:id/comisiones/preview/comprobante', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
+  const { serieFolio, agente, recibe } = req.query ?? {};
+  const pdf = await ledgerService.generarComprobantePreview(
+    { cardId: req.params.id, serieFolio, agente, recibe }, req.user,
+  );
+  res.set('Content-Type', 'application/pdf');
+  res.set('Content-Disposition', 'inline; filename="pago-comision-vista-previa.pdf"');
+  res.send(pdf);
+}));
+
+router.get('/cards/:id/comisiones/:movimientoId/comprobante', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
+  const pdf = await ledgerService.generarComprobanteOficial({ cardId: req.params.id, movimientoId: req.params.movimientoId });
+  res.set('Content-Type', 'application/pdf');
+  res.set('Content-Disposition', `inline; filename="pago-comision-${req.params.movimientoId}.pdf"`);
+  res.send(pdf);
+}));
+
 // ── Configuración ─────────────────────────────────────────────────────────────
 // NOTA (D10): esto es LOYALTY_CONFIG/LOYALTY_READ, nunca el genérico
 // config:manage — ese es admin-only y expone todas las secciones de
@@ -344,6 +387,17 @@ router.get('/config/foto-folder', authenticate, permit(PERMISSIONS.LOYALTY_READ)
 
 router.put('/config/foto-folder', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
   res.json({ folderId: await configService.guardarFotoFolderId(req.body?.folderId, req.user) });
+}));
+
+// Comprobante de Pago de comisiones (2026-12-03, pedido explícito del usuario: "hazlo
+// configurable") — RFC/teléfono/fax/correo de la empresa + defaults de los 3 firmantes impresos.
+// Mismo permiso loyalty:config que el resto de esta pantalla (nunca config:manage genérico).
+router.get('/config/comprobante-comisiones', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+  res.json(await configService.obtenerComprobanteComisionesConfig());
+}));
+
+router.put('/config/comprobante-comisiones', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
+  res.json(await configService.guardarComprobanteComisionesConfig(req.body, req.user));
 }));
 
 // Historial de un valor de configuración de Lealtad (2026-10-29) — el audit log YA se escribe en

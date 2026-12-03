@@ -121,10 +121,11 @@ const LoyaltyPointsLedger = sequelize.define('LoyaltyPointsLedger', {
   recibe: {
     // Pago de comisiones (2026-12-03, pedido explícito del usuario): firmante "RECIBO" del
     // comprobante impreso. SNAPSHOT al momento de confirmar (mismo criterio que
-    // porcentajeAplicado/nivelAplicado arriba) — precargado en el modal con el nombre de la
-    // tarjeta o con el default configurado (GlobalConfig sección 'lealtad',
-    // COMPROBANTE_COMISION_RECIBE_DEFAULT), pero editable y guardado tal cual se confirmó, para
-    // que un cambio futuro del default no altere un comprobante ya emitido. Solo COMISION_EFECTIVO.
+    // porcentajeAplicado/nivelAplicado arriba). BLOQUEADO (2026-12-04, pedido explícito del
+    // usuario): el modal ya no lo deja editar ni lo precarga desde ningún default de config —
+    // siempre es el nombre real de la tarjeta elegida en esa operación. Se sigue guardando como
+    // columna propia (snapshot) por el mismo motivo de siempre: que un cambio futuro no altere un
+    // comprobante ya emitido. Solo COMISION_EFECTIVO.
     type:      DataTypes.STRING(200),
     allowNull: true,
   },

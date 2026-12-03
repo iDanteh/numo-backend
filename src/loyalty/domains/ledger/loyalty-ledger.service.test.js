@@ -912,7 +912,7 @@ function setupComisionesMocks() {
   LoyaltyAdjustmentReason.findOne.mockResolvedValue({ id: 5, activo: true });
   configService.obtenerComprobanteComisionesConfig.mockResolvedValue({
     rfc: 'XAXX010101000', telefono: '5555555555', fax: '', correo: '',
-    recibeDefault: '', elabora: 'Ana Admin', autoriza: 'Carlos Jefe',
+    elabora: 'Ana Admin', autoriza: 'Carlos Jefe',
   });
   // `nextval()` simulado: cada llamada a sequelize.query devuelve un folio consecutivo nuevo,
   // igual que la secuencia real `pago_comisiones_folio_seq` (arranca en 1, nunca se repite).
@@ -1087,7 +1087,7 @@ describe('generarComprobanteOficial', () => {
     // vez del snapshot, este test lo detecta (regresión real: ver orden del spread en el servicio).
     configService.obtenerComprobanteComisionesConfig.mockResolvedValue({
       rfc: 'XAXX010101000', telefono: '5555555555', fax: '', correo: '',
-      recibeDefault: '', elabora: 'Config vigente (NO debe aparecer)', autoriza: 'Config vigente (NO debe aparecer)',
+      elabora: 'Config vigente (NO debe aparecer)', autoriza: 'Config vigente (NO debe aparecer)',
     });
 
     const pdf = await ledgerService.generarComprobanteOficial({ cardId: 1, movimientoId: 42 });

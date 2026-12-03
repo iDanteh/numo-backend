@@ -502,7 +502,7 @@ describe('obtenerFotoFolderId / guardarFotoFolderId', () => {
 });
 
 describe('obtenerComprobanteComisionesConfig / guardarComprobanteComisionesConfig', () => {
-  test('obtenerComprobanteComisionesConfig lee las 7 claves de la sección lealtad y nunca devuelve null (\'\' si no se configuró)', async () => {
+  test('obtenerComprobanteComisionesConfig lee las 6 claves de la sección lealtad y nunca devuelve null (\'\' si no se configuró)', async () => {
     globalConfigService.getValue.mockImplementation(async (section, clave) => {
       if (clave === 'COMPROBANTE_COMISION_RFC') return 'XAXX010101000';
       if (clave === 'COMPROBANTE_COMISION_ELABORA') return 'Ana Admin';
@@ -516,7 +516,7 @@ describe('obtenerComprobanteComisionesConfig / guardarComprobanteComisionesConfi
     expect(globalConfigService.getValue).toHaveBeenCalledWith('lealtad', 'COMPROBANTE_COMISION_AUTORIZA');
     expect(cfg).toEqual({
       rfc: 'XAXX010101000', telefono: '', fax: '', correo: '',
-      recibeDefault: '', elabora: 'Ana Admin', autoriza: '',
+      elabora: 'Ana Admin', autoriza: '',
     });
   });
 
@@ -534,7 +534,7 @@ describe('obtenerComprobanteComisionesConfig / guardarComprobanteComisionesConfi
       'lealtad', 'COMPROBANTE_COMISION_AUTORIZA', 'Carlos Jefe',
       expect.objectContaining({ tipo: 'texto' }),
     );
-    // No se tocó ninguna otra llave (rfc/telefono/fax/correo/recibeDefault) — patch parcial real.
+    // No se tocó ninguna otra llave (rfc/telefono/fax/correo) — patch parcial real.
     expect(globalConfigService.setValue).not.toHaveBeenCalledWith(
       'lealtad', 'COMPROBANTE_COMISION_RFC', expect.anything(), expect.anything(),
     );

@@ -195,6 +195,11 @@ async function _procesarCancelacionPuntos({ koreClienteId, telefono, koreEventoI
   }
 }
 
+// Cap del lote de desactivaciones (2026-12-03, pedido explícito del usuario — Kore necesita dar
+// de baja varias tarjetas a la vez). Mismo valor y mismo criterio que
+// MAX_VENTAS_POR_LOTE (loyalty-kore-venta.service.js).
+const MAX_DESACTIVACIONES_POR_LOTE = 100;
+
 async function _procesarDesactivacionTarjeta({ koreClienteId, telefono }) {
   const card = await _resolverCard({ koreClienteId, telefono });
 
@@ -259,4 +264,47 @@ async function procesarCongelamientoKore(payload) {
   return _procesarDesactivacionTarjeta({ koreClienteId: koreClienteIdTrim, telefono: telefonoNorm });
 }
 
-module.exports = { procesarCongelamientoKore };
+/**
+ * Punto de entrada del webhook `POST /api/loyalty/kore/desactivaciones` — lote de
+ * `desactivacion_tarjeta`, contraparte en lote de `procesarCongelamientoKore` para este único
+ * evento (no aplica a `cancelacion_puntos`, que no se pidió en lote). Mismo criterio exacto que
+ * `procesarLoteVentasKore` (loyalty-kore-venta.service.js): en SERIE (nunca `Promise.all` — cada
+ * ítem hace su propio `.update()` y no hay nada que paralelizar de forma segura), cada ítem
+ * independiente — un error en uno no aborta el resto del lote, el resultado de cada uno viaja en
+ * `resultados[]` en vez de un 4xx/5xx para todo el request.
+ *
+ * A diferencia del evento único de `/congelamiento`, acá NO se exige `koreEventoId`: la
+ * desactivación es idempotente por naturaleza (ver docstring de `_procesarDesactivacionTarjeta`),
+ * nunca tuvo una clave de idempotencia real que lo requiera.
+ */
+async function procesarLoteDesactivacionesKore(desactivaciones) {
+  if (!Array.isArray(desactivaciones) || desactivaciones.length === 0) {
+    throw new BadRequestError('desactivaciones debe ser un arreglo no vacío.');
+  }
+  if (desactivaciones.length > MAX_DESACTIVACIONES_POR_LOTE) {
+    throw new BadRequestError(`No se pueden procesar más de ${MAX_DESACTIVACIONES_POR_LOTE} desactivaciones en un solo lote.`);
+  }
+
+  const resultados = [];
+  for (const item of desactivaciones) {
+    const { koreClienteId, telefono } = item ?? {};
+    try {
+      const koreClienteIdTrim = _requerido(koreClienteId, 'koreClienteId');
+      const telefonoTrim = _requerido(telefono, 'telefono');
+      const telefonoNorm = normalizarTelefono(telefonoTrim);
+      // eslint-disable-next-line no-await-in-loop -- en serie a propósito, ver docstring arriba.
+      const resultado = await _procesarDesactivacionTarjeta({ koreClienteId: koreClienteIdTrim, telefono: telefonoNorm });
+      resultados.push({ koreClienteId: koreClienteIdTrim, success: true, ...resultado });
+    } catch (err) {
+      resultados.push({
+        koreClienteId: koreClienteId ?? null,
+        success: false,
+        error: err.message,
+        statusCode: err.statusCode ?? 500,
+      });
+    }
+  }
+  return { resultados };
+}
+
+module.exports = { procesarCongelamientoKore, procesarLoteDesactivacionesKore };

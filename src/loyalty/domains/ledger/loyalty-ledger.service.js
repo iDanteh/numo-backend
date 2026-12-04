@@ -900,6 +900,45 @@ async function _resolverPuntosComisionPorLote(cardId, rows) {
   return puntosPorEfectivoId;
 }
 
+/**
+ * Variante de `_resolverPuntosComisionPorLote()` para el reporte global de Movimientos
+ * (`listarMovimientosGlobal`) — ese lote puede traer filas de MÁS DE UNA tarjeta, así que no hay
+ * un `cardId` único por el que filtrar la hermana. El índice único real (`loyalty_ledger_origen_ref_uq`,
+ * ver LoyaltyPointsLedger.js) es (origen, referencia_externa) — GLOBAL, no por tarjeta — así que
+ * basta resolver por ese par para que la hermana nunca se cruce entre tarjetas distintas. Mismo
+ * query de un solo `findAll` para todo el lote (nunca N+1).
+ *
+ * Bug real corregido (2026-12-04, reportado por el usuario): el Excel de "Movimientos" mostraba
+ * `puntos: 0` en toda fila `COMISION_EFECTIVO` (correcto por diseño — ese leg nunca toca el saldo),
+ * pero sin ningún rastro del 2% bonificado en la fila hermana `:COMISION_PUNTOS`. Mismo bug ya
+ * corregido en `listarMovimientos` (ver `_resolverPuntosComisionPorLote` arriba), que a este
+ * endpoint nunca llegó.
+ */
+async function _resolverPuntosComisionGlobalPorLote(rows) {
+  const efectivos = rows.filter((r) => r.tipo === 'COMISION_EFECTIVO' && r.referenciaExterna);
+  if (!efectivos.length) return new Map();
+
+  const idPorReferenciaHermana = new Map(
+    efectivos.map((r) => [`${r.referenciaExterna.replace(/:COMISION_EFECTIVO$/, '')}:COMISION_PUNTOS`, r.id]),
+  );
+
+  const hermanas = await LoyaltyPointsLedger.findAll({
+    where: {
+      origen: 'manual',
+      tipo: 'AJUSTE',
+      referenciaExterna: { [Op.in]: [...idPorReferenciaHermana.keys()] },
+    },
+    attributes: ['referenciaExterna', 'puntos'],
+  });
+
+  const puntosPorEfectivoId = new Map();
+  for (const hermana of hermanas) {
+    const efectivoId = idPorReferenciaHermana.get(hermana.referenciaExterna);
+    if (efectivoId != null) puntosPorEfectivoId.set(efectivoId, hermana.puntos);
+  }
+  return puntosPorEfectivoId;
+}
+
 async function listarMovimientos(cardId, { page = 1, limit = 50 } = {}) {
   const p = Math.max(1, Number(page) || 1);
   const l = Math.min(100, Number(limit) || 50);
@@ -1031,7 +1070,7 @@ async function listarMovimientosGlobal(filtros = {}) {
     cardInclude.where = { telefono: { [Op.like]: `${telefonoTrim}%` } };
   }
 
-  return LoyaltyPointsLedger.findAll({
+  const rows = await LoyaltyPointsLedger.findAll({
     where,
     include: [
       cardInclude,
@@ -1051,6 +1090,20 @@ async function listarMovimientosGlobal(filtros = {}) {
     // de PRIMERA aparición de estas filas, así que sin este segundo criterio el orden (y por tanto
     // el color asignado a cada centro) podía variar entre dos exportaciones de los mismos datos.
     order: [['createdAt', 'DESC'], ['id', 'ASC']],
+  });
+
+  // Puntos del 2% bonificado (fila hermana :COMISION_PUNTOS) sobre cada fila COMISION_EFECTIVO —
+  // mismo bug/fix que listarMovimientos (ver _resolverPuntosComisionGlobalPorLote arriba). Se pasa
+  // por `.toJSON()` explícito (si existe — un mock de test plano no lo tiene) porque `res.json()`
+  // serializa instancias Sequelize vía su propio `toJSON()`, que solo conoce `dataValues`: una
+  // propiedad agregada directo sobre la instancia (sin este paso) se perdería en la respuesta real.
+  const puntosComisionPorEfectivoId = await _resolverPuntosComisionGlobalPorLote(rows);
+  return rows.map((row) => {
+    const json = typeof row.toJSON === 'function' ? row.toJSON() : { ...row };
+    if (json.tipo === 'COMISION_EFECTIVO') {
+      json.puntosComisionAbonados = puntosComisionPorEfectivoId.get(json.id) ?? 0;
+    }
+    return json;
   });
 }
 

@@ -939,6 +939,50 @@ describe('listarMovimientosGlobal — reporte "Movimientos" (2026-10-29)', () =>
     const cardInclude = include.find((inc) => inc.as === 'card');
     expect(cardInclude.where).toBeUndefined();
   });
+
+  // Bug real corregido (2026-12-04, reportado por el usuario): el Excel de "Movimientos" mostraba
+  // puntos:0 en toda fila COMISION_EFECTIVO sin rastro del 2% de su hermana :COMISION_PUNTOS —
+  // mismo bug ya corregido en listarMovimientos, nunca aplicado acá. El lote puede traer filas de
+  // más de una tarjeta, así que la hermana se resuelve por (origen, referenciaExterna), no por cardId.
+  test('COMISION_EFECTIVO trae puntosComisionAbonados de su hermana, resuelta sin cardId', async () => {
+    LoyaltyPointsLedger.findAll
+      .mockResolvedValueOnce([
+        { id: 9, tipo: 'COMISION_EFECTIVO', puntos: '0.00', referenciaExterna: 'A0-260605320:COMISION_EFECTIVO' },
+      ])
+      .mockResolvedValueOnce([
+        { referenciaExterna: 'A0-260605320:COMISION_PUNTOS', puntos: '15.00' },
+      ]);
+
+    const resultado = await ledgerService.listarMovimientosGlobal();
+
+    expect(resultado[0].puntosComisionAbonados).toBe('15.00');
+    const { where } = LoyaltyPointsLedger.findAll.mock.calls[1][0];
+    expect(where).toEqual({
+      origen: 'manual',
+      tipo: 'AJUSTE',
+      referenciaExterna: { [Op.in]: ['A0-260605320:COMISION_PUNTOS'] },
+    });
+  });
+
+  test('COMISION_EFECTIVO sin hermana (2% redondeó a $0 y se omitió) cae a puntosComisionAbonados=0', async () => {
+    LoyaltyPointsLedger.findAll
+      .mockResolvedValueOnce([
+        { id: 9, tipo: 'COMISION_EFECTIVO', puntos: '0.00', referenciaExterna: 'A0-260605320:COMISION_EFECTIVO' },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const resultado = await ledgerService.listarMovimientosGlobal();
+
+    expect(resultado[0].puntosComisionAbonados).toBe(0);
+  });
+
+  test('sin ninguna fila COMISION_EFECTIVO en el lote, nunca pega el query de hermanas (no N+1 por gusto)', async () => {
+    LoyaltyPointsLedger.findAll.mockResolvedValueOnce([{ id: 1, tipo: 'ACUMULACION' }]);
+
+    await ledgerService.listarMovimientosGlobal();
+
+    expect(LoyaltyPointsLedger.findAll).toHaveBeenCalledTimes(1);
+  });
 });
 
 // Transaction.LOCK.UPDATE se usa en el servicio real — este `require` solo

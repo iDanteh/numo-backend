@@ -9,6 +9,19 @@
 // cajaTransferenciaSyncCron.js — node-cron con timezone explícito, try/catch por paso para
 // que un error acá jamás escale a uncaughtException.
 //
+// BUG REAL ENCONTRADO Y CORREGIDO (2026-12-04, reportado por el usuario: "sigo viendo el
+// mismo valor de 'nuevo'"): `applyRules()` SOLO cambia `status` cuando una regla
+// `cambiar_estado` matchea explícitamente (ver bank-rules.service.js#applyRules, `statusChanged
+// = matchedEstado !== null && ...`) — fue diseñada para el botón manual "Aplicar reglas"
+// (re-aplicar reglas sobre movimientos que YA tienen un status base), nunca tuvo la noción de
+// "default sin regla". Antes de que existiera 'nuevo', ese default lo ponía el propio schema
+// (`default: 'no_identificado'`) en el momento del import — acá nadie lo reemplazó. Resultado:
+// un movimiento que no matchea NINGUNA regla (la inmensa mayoría — las reglas son para casos
+// puntuales tipo "SPEI COMPENSACION") se quedaba en 'nuevo' para siempre, sin importar cuántos
+// días pasaran. Fix: después de `applyRules()`, un `updateMany` explícito fuerza a
+// 'no_identificado' cualquier movimiento que SIGA en 'nuevo' vencido con el mismo filtro —
+// vuelve a aplicar el mismo default que tenía el schema antes de esta feature.
+//
 // Corte de antigüedad: SOLO fecha (sin horas/minutos, pedido explícito del usuario) — inicio
 // del día de hoy (America/Mexico_City) menos DIAS_GRACIA_NUEVO días. Así, un movimiento
 // importado en cualquier momento de "hace N días" es elegible desde la medianoche de hoy,
@@ -42,15 +55,26 @@ async function reclasificarNuevos() {
     return;
   }
 
-  let totalActualizados = 0;
-  let bancosConError    = 0;
+  let totalActualizados  = 0;
+  let totalPorDefault    = 0;
+  let bancosConError     = 0;
   for (const banco of bancos) {
     try {
+      const matchExtra = { status: 'nuevo', createdAt: { $lt: corte } };
       // eslint-disable-next-line no-await-in-loop
-      const { actualizados } = await rulesService.applyRules(banco, {
-        matchExtra: { status: 'nuevo', createdAt: { $lt: corte } },
-      });
+      const { actualizados } = await rulesService.applyRules(banco, { matchExtra });
       totalActualizados += actualizados;
+
+      // Fix 2026-12-04 (ver comentario arriba): applyRules() no asigna ningún default cuando
+      // ninguna regla matchea — se re-consulta el MISMO filtro que usa internamente applyRules
+      // (banco + isActive + matchExtra; ya sin los movimientos que applyRules() sí resolvió) y
+      // se fuerza 'no_identificado' al resto.
+      // eslint-disable-next-line no-await-in-loop
+      const resultadoDefault = await BankMovement.updateMany(
+        { banco, isActive: true, ...matchExtra },
+        { $set: { status: 'no_identificado' } },
+      );
+      totalPorDefault += resultadoDefault?.modifiedCount ?? 0;
     } catch (err) {
       bancosConError++;
       console.error(`[CronBankNuevoReclasificacion] Error reclasificando banco "${banco}": ${err.message}`);
@@ -59,7 +83,8 @@ async function reclasificarNuevos() {
 
   console.log(
     `[CronBankNuevoReclasificacion] ${bancos.length} banco(s) procesado(s) `
-    + `(${bancosConError} con error), ${totalActualizados} movimiento(s) reclasificado(s). `
+    + `(${bancosConError} con error), ${totalActualizados} movimiento(s) reclasificado(s) por regla, `
+    + `${totalPorDefault} movimiento(s) a 'no_identificado' por default (sin regla). `
     + `Corte: ${corte.toISOString()} (DIAS_GRACIA_NUEVO=${diasGracia}).`,
   );
 }

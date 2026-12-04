@@ -84,15 +84,22 @@ describe('applyRules() — matchExtra (2026-12-01)', () => {
     });
   });
 
-  test('matchExtra con status:"nuevo": reclasifica a no_identificado por defecto cuando ninguna regla matchea', async () => {
+  // BUG REAL encontrado 2026-12-04 (reportado por el usuario: "sigo viendo el mismo valor de
+  // 'nuevo'") a partir de este mismo test: el título original decía "reclasifica a
+  // no_identificado por defecto", pero la aserción de abajo siempre probó lo contrario — nadie
+  // notó que el nombre no coincidía con el cuerpo. Comportamiento de ESTA función confirmado
+  // correcto e intencional (es el motor que usa también el botón manual "Aplicar reglas", que
+  // nunca debe "adivinar" un status sin una regla real); el fix del default vive en el CRON
+  // (bankNuevoReclasificacionCron.js), no acá — ver su test dedicado.
+  test('matchExtra con status:"nuevo": SIN regla que matchee, NO toca el status (no "adivina" un default)', async () => {
     bankRuleRepo.listByBanco.mockResolvedValue([]);
     mockFindOnce([{ _id: 'm1', status: 'nuevo', categoria: null, concepto: 'ALGO SIN REGLA' }]);
 
     const result = await applyRules('BBVA', { matchExtra: { status: 'nuevo' } });
 
     // Sin reglas, estadoDestino nunca se resuelve -> matchedEstado queda null -> statusChanged=false.
-    // El movimiento sigue en 'nuevo' hasta que SÍ exista una regla cambiar_estado, o se le asigne
-    // 'no_identificado' por otra vía — applyRules() nunca "adivina" un default sin regla real.
+    // El movimiento sigue en 'nuevo' hasta que SÍ exista una regla cambiar_estado, o hasta que el
+    // cron (no esta función) le fuerce un default tras vencer la gracia.
     expect(result).toEqual({ actualizados: 0, sinCambio: 1 });
   });
 

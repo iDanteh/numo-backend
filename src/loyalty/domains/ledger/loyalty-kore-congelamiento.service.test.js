@@ -213,30 +213,30 @@ describe('procesarCongelamientoKore — desactivacion_tarjeta', () => {
   });
 });
 
-describe('procesarLoteDesactivacionesKore', () => {
+describe('procesarLoteCongelamientoKore', () => {
   it('400 si no es un arreglo', async () => {
-    await expect(congelamientoService.procesarLoteDesactivacionesKore({})).rejects.toThrow('arreglo no vacío');
+    await expect(congelamientoService.procesarLoteCongelamientoKore({})).rejects.toThrow('arreglo no vacío');
   });
 
   it('400 si el arreglo viene vacío', async () => {
-    await expect(congelamientoService.procesarLoteDesactivacionesKore([])).rejects.toThrow('arreglo no vacío');
+    await expect(congelamientoService.procesarLoteCongelamientoKore([])).rejects.toThrow('arreglo no vacío');
   });
 
   it('400 si supera el máximo de 100 por lote', async () => {
-    const lote = Array.from({ length: 101 }, (_, i) => ({ koreClienteId: `KORE-CLI-${i}`, telefono: TELEFONO }));
-    await expect(congelamientoService.procesarLoteDesactivacionesKore(lote)).rejects.toThrow('No se pueden procesar más de 100');
+    const lote = Array.from({ length: 101 }, (_, i) => ({ evento: 'desactivacion_tarjeta', koreClienteId: `KORE-CLI-${i}`, telefono: TELEFONO }));
+    await expect(congelamientoService.procesarLoteCongelamientoKore(lote)).rejects.toThrow('No se pueden procesar más de 100');
   });
 
-  it('procesa cada tarjeta en serie, un error en una NO aborta el resto del lote', async () => {
+  it('procesa cada tarjeta en serie, un error en una NO aborta el resto del lote (desactivacion_tarjeta)', async () => {
     const cardOk = makeCard({ id: 'card-ok', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO, activa: true });
     const cardConflicto = makeCard({ id: 'card-conflicto', koreClienteId: 'KORE-CLI-CONFLICTO', telefono: '9510000000', activa: true });
     LoyaltyCard.findOne
       .mockResolvedValueOnce(cardOk)
       .mockResolvedValueOnce(cardConflicto);
 
-    const res = await congelamientoService.procesarLoteDesactivacionesKore([
-      { koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
-      { koreClienteId: 'KORE-CLI-CONFLICTO', telefono: TELEFONO }, // no coincide con cardConflicto.telefono
+    const res = await congelamientoService.procesarLoteCongelamientoKore([
+      { evento: 'desactivacion_tarjeta', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
+      { evento: 'desactivacion_tarjeta', koreClienteId: 'KORE-CLI-CONFLICTO', telefono: TELEFONO }, // no coincide con cardConflicto.telefono
     ]);
 
     expect(res.resultados).toHaveLength(2);
@@ -252,12 +252,68 @@ describe('procesarLoteDesactivacionesKore', () => {
     const cardOk = makeCard({ id: 'card-ok', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO, activa: true });
     LoyaltyCard.findOne.mockResolvedValueOnce(cardOk);
 
-    const res = await congelamientoService.procesarLoteDesactivacionesKore([
-      { koreClienteId: '', telefono: TELEFONO },
-      { koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
+    const res = await congelamientoService.procesarLoteCongelamientoKore([
+      { evento: 'desactivacion_tarjeta', koreClienteId: '', telefono: TELEFONO },
+      { evento: 'desactivacion_tarjeta', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
     ]);
 
     expect(res.resultados[0]).toMatchObject({ success: false, statusCode: 400 });
+    expect(res.resultados[1]).toMatchObject({ success: true, cardId: 'card-ok' });
+  });
+
+  it('lote mixto: un ítem cancelacion_puntos exitoso y un ítem desactivacion_tarjeta exitoso, cada uno por su propio camino', async () => {
+    LoyaltyPointsLedger.findOne.mockResolvedValue(null);
+    const cardPuntos = makeCard({ id: 'card-puntos', koreClienteId: 'KORE-CLI-PUNTOS', telefono: TELEFONO, saldoPuntos: '200.00' });
+    const cardTarjeta = makeCard({ id: 'card-tarjeta', koreClienteId: 'KORE-CLI-TARJETA', telefono: TELEFONO, activa: true });
+    LoyaltyCard.findOne
+      .mockResolvedValueOnce(cardPuntos)
+      .mockResolvedValueOnce(cardTarjeta);
+    LoyaltyCard.findByPk.mockResolvedValueOnce(cardPuntos);
+
+    const res = await congelamientoService.procesarLoteCongelamientoKore([
+      {
+        evento: 'cancelacion_puntos', koreClienteId: 'KORE-CLI-PUNTOS', telefono: TELEFONO, koreEventoId: 'KORE-EVT-LOTE-1',
+      },
+      { evento: 'desactivacion_tarjeta', koreClienteId: 'KORE-CLI-TARJETA', telefono: TELEFONO },
+    ]);
+
+    expect(res.resultados).toHaveLength(2);
+    expect(res.resultados[0]).toMatchObject({
+      koreClienteId: 'KORE-CLI-PUNTOS', success: true, evento: 'cancelacion_puntos', cardId: 'card-puntos', puntosCancelados: '200.00',
+    });
+    expect(res.resultados[1]).toMatchObject({
+      koreClienteId: 'KORE-CLI-TARJETA', success: true, evento: 'desactivacion_tarjeta', cardId: 'card-tarjeta',
+    });
+    expect(cardPuntos.saldoPuntos).toBe('0.00');
+    expect(cardTarjeta.activa).toBe(false);
+  });
+
+  it('400 si un ítem cancelacion_puntos no trae koreEventoId, sin abortar el resto del lote', async () => {
+    LoyaltyPointsLedger.findOne.mockResolvedValue(null);
+    const cardOk = makeCard({ id: 'card-ok', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO, activa: true });
+    LoyaltyCard.findOne.mockResolvedValueOnce(cardOk);
+
+    const res = await congelamientoService.procesarLoteCongelamientoKore([
+      { evento: 'cancelacion_puntos', koreClienteId: 'KORE-CLI-SIN-EVENTO', telefono: TELEFONO },
+      { evento: 'desactivacion_tarjeta', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
+    ]);
+
+    expect(res.resultados[0]).toMatchObject({ koreClienteId: 'KORE-CLI-SIN-EVENTO', success: false, statusCode: 400 });
+    expect(res.resultados[0].error).toMatch(/koreEventoId/);
+    expect(res.resultados[1]).toMatchObject({ success: true, cardId: 'card-ok' });
+  });
+
+  it('400 si evento es inválido/desconocido en un ítem del lote, sin abortar el resto', async () => {
+    const cardOk = makeCard({ id: 'card-ok', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO, activa: true });
+    LoyaltyCard.findOne.mockResolvedValueOnce(cardOk);
+
+    const res = await congelamientoService.procesarLoteCongelamientoKore([
+      { evento: 'otracosa', koreClienteId: 'KORE-CLI-RARO', telefono: TELEFONO },
+      { evento: 'desactivacion_tarjeta', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
+    ]);
+
+    expect(res.resultados[0]).toMatchObject({ koreClienteId: 'KORE-CLI-RARO', success: false, statusCode: 400 });
+    expect(res.resultados[0].error).toMatch(/evento inválido/);
     expect(res.resultados[1]).toMatchObject({ success: true, cardId: 'card-ok' });
   });
 });

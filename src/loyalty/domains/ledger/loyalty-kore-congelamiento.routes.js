@@ -110,14 +110,15 @@ router.post('/congelamiento', verifyKoreApiKey, asyncHandler(async (req, res) =>
  * /api/loyalty/kore/desactivaciones:
  *   post:
  *     tags: [Lealtad Kore - Congelamiento]
- *     summary: Lote de desactivaciones de tarjeta (hasta 100 por request)
+ *     summary: Lote de eventos de congelamiento (cancelación de puntos y/o desactivación de tarjeta) — hasta 100 por request
  *     description: >
- *       Contraparte en LOTE del evento `desactivacion_tarjeta` de `POST /congelamiento` — mismo
- *       criterio que `POST /ventas` respecto de `POST /venta`: cada tarjeta se procesa en serie y
- *       de forma independiente, un error en una NO aborta el resto del lote (revisar `success`
- *       de cada resultado, no el status HTTP de la respuesta). No aplica a `cancelacion_puntos`
- *       (no se pidió en lote). No requiere `koreEventoId` por ítem — la desactivación es
- *       idempotente por naturaleza, no tiene una clave de idempotencia real que lo exija.
+ *       Contraparte en LOTE de `POST /congelamiento` — soporta AMBOS eventos (`cancelacion_puntos`
+ *       y `desactivacion_tarjeta`) mezclados en el mismo lote. Mismo criterio que `POST /ventas`
+ *       respecto de `POST /venta`: cada ítem se procesa en serie y de forma independiente, un
+ *       error en uno NO aborta el resto del lote (revisar `success` de cada resultado, no el
+ *       status HTTP de la respuesta). `evento` es requerido por ítem. `koreEventoId` es requerido
+ *       SOLO si `evento` es `cancelacion_puntos` (mueve puntos reales, necesita una clave de
+ *       idempotencia real) — `desactivacion_tarjeta` no lo exige, es idempotente por naturaleza.
  *     security:
  *       - apiKeyAuth: []
  *     requestBody:
@@ -133,21 +134,38 @@ router.post('/congelamiento', verifyKoreApiKey, asyncHandler(async (req, res) =>
  *                 maxItems: 100
  *                 items:
  *                   type: object
- *                   required: [koreClienteId, telefono]
+ *                   required: [evento, koreClienteId, telefono]
  *                   properties:
+ *                     evento:
+ *                       type: string
+ *                       enum: [cancelacion_puntos, desactivacion_tarjeta]
+ *                       description: Requerido por ítem — sin default implícito, para no introducir ambigüedad antes de compartir el contrato con Kore.
+ *                       example: "desactivacion_tarjeta"
  *                     koreClienteId:
  *                       type: string
  *                       description: ID del cliente en Kore — identidad estable, mismo criterio que /congelamiento.
  *                       example: "KORE-CLI-00981"
+ *                     koreEventoId:
+ *                       type: string
+ *                       description: Requerido SOLO si evento es cancelacion_puntos — clave de idempotencia real, mismo criterio que /congelamiento. No aplica a desactivacion_tarjeta.
+ *                       example: "KORE-EVT-00123"
  *                     telefono:
  *                       type: string
  *                       description: Verificación obligatoria (10 dígitos) — mismo criterio que /congelamiento, se rechaza el ítem (no todo el lote) si no coincide con el teléfono registrado.
  *                       example: "9511771923"
+ *                     motivo:
+ *                       type: string
+ *                       description: Opcional, solo aplica a cancelacion_puntos — para auditoría/justificación, no es un campo de LoyaltyCard.
+ *                       example: "Sin ventas en 6 meses"
  *           example:
  *             desactivaciones:
- *               - koreClienteId: "KORE-CLI-00981"
+ *               - evento: "cancelacion_puntos"
+ *                 koreClienteId: "KORE-CLI-00981"
+ *                 koreEventoId: "KORE-EVT-00123"
  *                 telefono: "9511771923"
- *               - koreClienteId: "KORE-CLI-00982"
+ *                 motivo: "Sin ventas en 6 meses"
+ *               - evento: "desactivacion_tarjeta"
+ *                 koreClienteId: "KORE-CLI-00982"
  *                 telefono: "9511771924"
  *     responses:
  *       200:
@@ -160,20 +178,22 @@ router.post('/congelamiento', verifyKoreApiKey, asyncHandler(async (req, res) =>
  *               resultados:
  *                 - koreClienteId: "KORE-CLI-00981"
  *                   success: true
- *                   evento: "desactivacion_tarjeta"
+ *                   evento: "cancelacion_puntos"
  *                   cardId: "b1f6e2b0-7e8a-4e8a-9b7a-9c1a1b2c3d4e"
+ *                   puntosCancelados: 350
+ *                   saldoResultante: 0
  *                 - koreClienteId: "KORE-CLI-00982"
  *                   success: false
  *                   error: "El teléfono recibido (\"9511771924\") no coincide con el registrado para koreClienteId=\"KORE-CLI-00982\" (\"9511771923\") — se rechaza el evento para evitar tocar la tarjeta equivocada."
  *                   statusCode: 409
  *       400:
- *         description: Payload inválido — `desactivaciones` no es un arreglo, viene vacío, o supera 100 ítems.
+ *         description: Payload inválido — `desactivaciones` no es un arreglo, viene vacío, supera 100 ítems, o algún ítem trae `evento` inválido/faltante.
  *       401:
  *         description: X-Api-Key inválida o faltante.
  */
 router.post('/desactivaciones', verifyKoreApiKey, asyncHandler(async (req, res) => {
   logger.info('[KoreCongelamientoWebhook] payload recibido (/desactivaciones)', req.body);
-  res.json(await congelamientoService.procesarLoteDesactivacionesKore(req.body?.desactivaciones));
+  res.json(await congelamientoService.procesarLoteCongelamientoKore(req.body?.desactivaciones));
 }));
 
 module.exports = router;

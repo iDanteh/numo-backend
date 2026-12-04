@@ -19,6 +19,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
+  // Default neutro: la mayoría de los tests de arriba no les interesa este paso nuevo.
+  BankMovement.updateMany = jest.fn().mockResolvedValue({ modifiedCount: 0 });
 });
 
 afterEach(() => {
@@ -58,6 +60,54 @@ describe('reclasificarNuevos()', () => {
         matchExtra: { status: 'nuevo', createdAt: { $lt: expect.any(Date) } },
       });
     }
+  });
+
+  // Bug real (2026-12-04, reportado por el usuario: "sigo viendo el mismo valor de 'nuevo'"):
+  // applyRules() no asigna ningún default cuando ninguna regla matchea — ver
+  // bank-rules.service.applyRules.test.js. Este updateMany es el fix.
+  test('después de applyRules: fuerza a no_identificado los que sigan en "nuevo" vencido (mismo filtro + banco/isActive)', async () => {
+    getValue.mockResolvedValue('1');
+    BankMovement.distinct.mockResolvedValue(['BBVA']);
+    rulesService.applyRules.mockResolvedValue({ actualizados: 0, sinCambio: 1 });
+    BankMovement.updateMany.mockResolvedValue({ modifiedCount: 4 });
+
+    await reclasificarNuevos();
+
+    expect(BankMovement.updateMany).toHaveBeenCalledWith(
+      { banco: 'BBVA', isActive: true, status: 'nuevo', createdAt: { $lt: expect.any(Date) } },
+      { $set: { status: 'no_identificado' } },
+    );
+  });
+
+  test('loguea por separado lo reclasificado por regla vs. lo movido a no_identificado por default', async () => {
+    getValue.mockResolvedValue('1');
+    BankMovement.distinct.mockResolvedValue(['BBVA', 'Banamex']);
+    rulesService.applyRules
+      .mockResolvedValueOnce({ actualizados: 2, sinCambio: 0 })
+      .mockResolvedValueOnce({ actualizados: 0, sinCambio: 3 });
+    BankMovement.updateMany
+      .mockResolvedValueOnce({ modifiedCount: 1 })
+      .mockResolvedValueOnce({ modifiedCount: 3 });
+
+    await reclasificarNuevos();
+
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('2 movimiento(s) reclasificado(s) por regla'));
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('4 movimiento(s) a \'no_identificado\' por default'));
+  });
+
+  test('updateMany falla para un banco: se loguea el error y se sigue con los demás', async () => {
+    getValue.mockResolvedValue('1');
+    BankMovement.distinct.mockResolvedValue(['BBVA', 'Banamex']);
+    rulesService.applyRules.mockResolvedValue({ actualizados: 0, sinCambio: 1 });
+    BankMovement.updateMany
+      .mockRejectedValueOnce(new Error('updateMany boom'))
+      .mockResolvedValueOnce({ modifiedCount: 2 });
+
+    await reclasificarNuevos();
+
+    expect(BankMovement.updateMany).toHaveBeenCalledTimes(2);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('updateMany boom'));
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('1 con error'));
   });
 
   test('corte de fecha: SOLO la fecha de hoy menos DIAS_GRACIA_NUEVO, sin horas/minutos (pedido explícito del usuario)', async () => {

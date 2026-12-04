@@ -858,6 +858,48 @@ function _conSaldoDetalle(row) {
   return { ...json, saldoActual: json.saldoResultante ?? null, saldoAnterior };
 }
 
+/**
+ * Puntos de la fila hermana `:COMISION_PUNTOS` para cada fila `COMISION_EFECTIVO` de un lote —
+ * mismo criterio de correlación exacto que `generarComprobanteOficial` (referenciaExterna
+ * compartido, solo cambia el sufijo), pero resuelto en UN SOLO query para todo el lote (nunca
+ * N+1): `listarMovimientos` pagina un historial completo, no una fila suelta como el comprobante.
+ *
+ * Bug real corregido (2026-12-04, reportado por el usuario): el detalle de `COMISION_EFECTIVO`
+ * en `tarjeta-detail.component.html` mostraba folio/efectivo/agente pero nada de los puntos del
+ * 2% — esa información SÍ existe (fila `COMISION_PUNTOS` hermana), solo nunca viajaba junto a la
+ * fila de efectivo en la respuesta de este endpoint.
+ *
+ * Puede faltar la hermana (el 2% redondeó a $0 y se omitió al confirmar, ver
+ * `registrarPagoComisiones`) — en ese caso el Map simplemente no trae esa clave, el caller cae al
+ * default 0 (consistente con "no hubo bonificación", no con un dato faltante).
+ */
+async function _resolverPuntosComisionPorLote(cardId, rows) {
+  const efectivos = rows.filter((r) => r.tipo === 'COMISION_EFECTIVO' && r.referenciaExterna);
+  if (!efectivos.length) return new Map();
+
+  // Clave = referenciaExterna de la hermana a buscar, valor = id de la fila COMISION_EFECTIVO que
+  // la pidió — permite resolver el Map final sin volver a tocar la cadena de texto después.
+  const idPorReferenciaHermana = new Map(
+    efectivos.map((r) => [`${r.referenciaExterna.replace(/:COMISION_EFECTIVO$/, '')}:COMISION_PUNTOS`, r.id]),
+  );
+
+  const hermanas = await LoyaltyPointsLedger.findAll({
+    where: {
+      cardId,
+      tipo: 'AJUSTE',
+      referenciaExterna: { [Op.in]: [...idPorReferenciaHermana.keys()] },
+    },
+    attributes: ['referenciaExterna', 'puntos'],
+  });
+
+  const puntosPorEfectivoId = new Map();
+  for (const hermana of hermanas) {
+    const efectivoId = idPorReferenciaHermana.get(hermana.referenciaExterna);
+    if (efectivoId != null) puntosPorEfectivoId.set(efectivoId, hermana.puntos);
+  }
+  return puntosPorEfectivoId;
+}
+
 async function listarMovimientos(cardId, { page = 1, limit = 50 } = {}) {
   const p = Math.max(1, Number(page) || 1);
   const l = Math.min(100, Number(limit) || 50);
@@ -873,7 +915,15 @@ async function listarMovimientos(cardId, { page = 1, limit = 50 } = {}) {
     offset: (p - 1) * l,
   });
 
-  const movimientos = rows.map(_conSaldoDetalle);
+  const puntosComisionPorEfectivoId = await _resolverPuntosComisionPorLote(cardId, rows);
+
+  const movimientos = rows.map((row) => {
+    const conSaldo = _conSaldoDetalle(row);
+    if (conSaldo.tipo === 'COMISION_EFECTIVO') {
+      conSaldo.puntosComisionAbonados = puntosComisionPorEfectivoId.get(conSaldo.id) ?? 0;
+    }
+    return conSaldo;
+  });
 
   return { total: count, page: p, limit: l, pages: Math.ceil(count / l), movimientos };
 }

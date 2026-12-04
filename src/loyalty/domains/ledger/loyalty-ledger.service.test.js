@@ -718,6 +718,54 @@ describe('listarMovimientos / listarNiveles', () => {
     expect(result.movimientos[0].saldoAnterior).toBeNull();
   });
 
+  // Bug real corregido (2026-12-04, reportado por el usuario): el detalle de COMISION_EFECTIVO no
+  // mostraba los puntos del 2% (viven en la fila hermana :COMISION_PUNTOS, nunca en esta).
+  test('COMISION_EFECTIVO trae puntosComisionAbonados de su fila hermana :COMISION_PUNTOS', async () => {
+    LoyaltyPointsLedger.findAndCountAll.mockResolvedValue({
+      count: 1,
+      rows: [{
+        id: 5, tipo: 'COMISION_EFECTIVO', puntos: '0.00', saldoResultante: '100.00', referenciaExterna: 'A0-260605320:COMISION_EFECTIVO',
+      }],
+    });
+    LoyaltyPointsLedger.findAll.mockResolvedValue([
+      { referenciaExterna: 'A0-260605320:COMISION_PUNTOS', puntos: '15.00' },
+    ]);
+
+    const result = await ledgerService.listarMovimientos(1, { page: 1, limit: 50 });
+
+    expect(result.movimientos[0].puntosComisionAbonados).toBe('15.00');
+    expect(LoyaltyPointsLedger.findAll).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ cardId: 1, tipo: 'AJUSTE' }),
+    }));
+  });
+
+  test('COMISION_EFECTIVO sin hermana (2% redondeó a $0 y se omitió) cae a puntosComisionAbonados=0', async () => {
+    LoyaltyPointsLedger.findAndCountAll.mockResolvedValue({
+      count: 1,
+      rows: [{
+        id: 5, tipo: 'COMISION_EFECTIVO', puntos: '0.00', saldoResultante: '100.00', referenciaExterna: 'A0-260605320:COMISION_EFECTIVO',
+      }],
+    });
+    LoyaltyPointsLedger.findAll.mockResolvedValue([]);
+
+    const result = await ledgerService.listarMovimientos(1, { page: 1, limit: 50 });
+
+    expect(result.movimientos[0].puntosComisionAbonados).toBe(0);
+  });
+
+  test('sin ninguna fila COMISION_EFECTIVO en el lote, nunca pega el query de hermanas (no N+1 por gusto)', async () => {
+    LoyaltyPointsLedger.findAndCountAll.mockResolvedValue({
+      count: 1,
+      rows: [{
+        id: 1, tipo: 'ACUMULACION', puntos: '15.00', saldoResultante: '115.00',
+      }],
+    });
+
+    await ledgerService.listarMovimientos(1, { page: 1, limit: 50 });
+
+    expect(LoyaltyPointsLedger.findAll).not.toHaveBeenCalled();
+  });
+
   test('listarNiveles delega en LoyaltyTierHistory', async () => {
     LoyaltyTierHistory.findAll.mockResolvedValue([{ id: 1 }]);
     const result = await ledgerService.listarNiveles(1);

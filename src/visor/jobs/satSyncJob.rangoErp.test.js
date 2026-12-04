@@ -7,10 +7,11 @@ test('derivarFechasERP: fin = último día del mismo mes (el ERP filtra por día
   expect(derivarFechasERP(2028, 2)).toEqual({ fechaInicio: '2028-02-01T06:00:00Z', fechaFin: '2028-02-29T06:00:00Z' });
 });
 
-test('_mesAnteriorSiInicioDeMes: días 1–3 MX repasan el mes anterior', () => {
+test('_mesAnteriorSiInicioDeMes: días 1–5 MX repasan el mes anterior', () => {
   expect(_mesAnteriorSiInicioDeMes(new Date('2026-12-01T09:00:00Z'))).toEqual({ ejercicio: 2026, periodo: 11 });
   expect(_mesAnteriorSiInicioDeMes(new Date('2027-01-03T20:00:00Z'))).toEqual({ ejercicio: 2026, periodo: 12 });
-  expect(_mesAnteriorSiInicioDeMes(new Date('2026-12-04T09:00:00Z'))).toBeNull();
+  expect(_mesAnteriorSiInicioDeMes(new Date('2026-12-05T20:00:00Z'))).toEqual({ ejercicio: 2026, periodo: 11 });
+  expect(_mesAnteriorSiInicioDeMes(new Date('2026-12-06T09:00:00Z'))).toBeNull();
   // 1-dic 03:00Z todavía es 30-nov en México
   expect(_mesAnteriorSiInicioDeMes(new Date('2026-12-01T03:00:00Z'))).toBeNull();
 });

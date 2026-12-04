@@ -2179,7 +2179,7 @@ let _jobComparacion       = null;
 // la nocturna corre de madrugada (antes de que se facture el día) y baja el "mes
 // actual"; el día 1 eso ya es el mes nuevo, así que lo facturado el último día del
 // mes anterior (y lo que Kore timbra tarde) nunca se descargaba solo (30-nov-2026).
-const DIAS_REPASO_MES_ANTERIOR = 3;
+const DIAS_REPASO_MES_ANTERIOR = 5; // 3 → 5 el 4-dic-2026 (más margen para lo que Kore manda tarde)
 
 const _mesAnteriorSiInicioDeMes = (ahora = new Date()) => {
   const hoyMX = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit' }).format(ahora);
@@ -2198,7 +2198,7 @@ const jobDescargaERP = async () => {
   catch (err) { logger.error(`[ERPSyncJob] Error fatal en descarga ERP: ${err.message}`); }
 };
 
-// Mismos días que jobDescargaERP: si la nocturna ERP repasó el mes anterior, también
+// Mismos días que jobDescargaERP (1–5): si la nocturna ERP repasó el mes anterior, también
 // hay que volver a compararlo. Sin esto, lo que llegaba tarde del último día del mes
 // (o cambiaba de periodo) se quedaba con la comparación vieja "en SAT, no en ERP"
 // hasta que alguien comparaba a mano (NC canceladas del 30-nov-2026, ED1D2069/414FC305/C728235B).

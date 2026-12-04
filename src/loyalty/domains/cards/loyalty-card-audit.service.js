@@ -38,6 +38,7 @@
  * solo al camino de staff (`subirFoto`), que sigue sin pasar por acá.
  */
 
+const { Op } = require('sequelize');
 const { LoyaltyCardAuditLog } = require('../../../shared/models/postgres');
 
 /**
@@ -73,4 +74,45 @@ async function listarHistorialCambios(cardId) {
   return LoyaltyCardAuditLog.findAll({ where: { cardId }, order: [['fecha', 'DESC']] });
 }
 
-module.exports = { registrarCambioTarjeta, listarHistorialCambios };
+/**
+ * Reimpresión del comprobante de "Pago de comisiones" (2026-12-04, pedido explícito del usuario:
+ * "un contador para saber cuántas veces se ha estado reimprimiendo" + "el detalle de quién" —
+ * visible SOLO en esta auditoría, nunca en el historial de movimientos). No es un cambio de campo
+ * de catálogo como el resto de este log (no pasa por `registrarCambioTarjeta`, que exige un
+ * `antes`/`despues` reales): acá el "cambio" es el contador mismo, que se resuelve CONTANDO las
+ * filas previas de esta misma acción — sin columna de contador dedicada en ninguna tabla, el
+ * conteo de filas de auditoría ya es la fuente de verdad (mismo criterio append-only/inmutable que
+ * el resto de este log).
+ *
+ * `folioComprobante` (no `movimientoId`) es la llave de conteo: es la secuencia dedicada
+ * `pago_comisiones_folio_seq` (ver registrarPagoComisiones en loyalty-ledger.service.js) — ÚNICA
+ * en todo el sistema, nunca se repite entre tarjetas, así que basta para identificar "este
+ * comprobante" sin necesitar `cardId` ni `movimientoId` en el filtro. La containment de Postgres
+ * (`cambios @> {...}`, vía `Op.contains`) matchea anidado: filtrar por
+ * `{ folioComprobante: { despues: X } }` encuentra las filas cuyo `cambios.folioComprobante.despues`
+ * es exactamente X, sin tocar el resto de la estructura.
+ */
+async function registrarReimpresionComprobante({
+  cardId, folioComprobante, usuarioId = null, usuarioNombre = null,
+} = {}) {
+  const vecesPrevias = await LoyaltyCardAuditLog.count({
+    where: {
+      accion: 'reimpresion_comprobante',
+      cambios: { [Op.contains]: { folioComprobante: { despues: folioComprobante } } },
+    },
+  });
+
+  return LoyaltyCardAuditLog.create({
+    cardId,
+    accion: 'reimpresion_comprobante',
+    origen: 'numo',
+    usuarioId,
+    usuarioNombre,
+    cambios: {
+      folioComprobante: { antes: null, despues: folioComprobante },
+      numeroReimpresion: { antes: vecesPrevias, despues: vecesPrevias + 1 },
+    },
+  });
+}
+
+module.exports = { registrarCambioTarjeta, listarHistorialCambios, registrarReimpresionComprobante };

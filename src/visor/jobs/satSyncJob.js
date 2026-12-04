@@ -2198,7 +2198,16 @@ const jobDescargaERP = async () => {
   catch (err) { logger.error(`[ERPSyncJob] Error fatal en descarga ERP: ${err.message}`); }
 };
 
+// Mismos días que jobDescargaERP: si la nocturna ERP repasó el mes anterior, también
+// hay que volver a compararlo. Sin esto, lo que llegaba tarde del último día del mes
+// (o cambiaba de periodo) se quedaba con la comparación vieja "en SAT, no en ERP"
+// hasta que alguien comparaba a mano (NC canceladas del 30-nov-2026, ED1D2069/414FC305/C728235B).
 const jobComparacionAuto = async () => {
+  const anterior = _mesAnteriorSiInicioDeMes();
+  if (anterior) {
+    try { await ejecutarComparacionAuto({ ejercicioParam: anterior.ejercicio, periodoParam: anterior.periodo }); }
+    catch (err) { logger.error(`[CompJobAuto] Error fatal en comparación (mes anterior ${anterior.periodo}/${anterior.ejercicio}): ${err.message}`); }
+  }
   try { await ejecutarComparacionAuto(); }
   catch (err) { logger.error(`[CompJobAuto] Error fatal en comparación: ${err.message}`); }
 };

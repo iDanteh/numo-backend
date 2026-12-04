@@ -43,7 +43,9 @@ const LoyaltyCardAuditLog = sequelize.define('LoyaltyCardAuditLog', {
     onDelete:   'RESTRICT',
   },
   accion: {
-    // 'edicion_staff' | 'webhook_kore_actualizacion' | 'webhook_kore_baja' | 'match_kore'
+    // 'edicion_staff' | 'webhook_kore_actualizacion' | 'webhook_kore_baja' | 'match_kore' |
+    // 'reimpresion_comprobante' (2026-12-04, Pago de comisiones — ver
+    // loyalty-card-audit.service.js#registrarReimpresionComprobante)
     type:      DataTypes.STRING(30),
     allowNull: false,
   },

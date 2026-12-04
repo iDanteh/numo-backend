@@ -34,6 +34,10 @@ const centrosCostoService = require('../../../banks/domains/centros-costo/centro
 // por Bancos/Pólizas para /cuentas-pendientes, con su propio reintento/backoff
 // contra 429/timeout ya resuelto ahí (ver erp-sync.service.js).
 const erpSyncService = require('../../../banks/domains/erp/erp-sync.service');
+// Reutilizado (vía require) para dejar rastro de auditoría de cada reimpresión del comprobante de
+// Pago de comisiones (2026-12-04, pedido explícito del usuario) — sin require circular: ese
+// servicio solo importa el modelo, nunca nada de este archivo (verificado).
+const cardAuditService = require('../cards/loyalty-card-audit.service');
 
 // Formato Kore: "SERIE-FOLIO" (p.ej. "A0-260605320"). La serie es alfanumérica
 // corta (clave de sucursal/almacén); el folio es el consecutivo de venta.
@@ -817,6 +821,31 @@ async function generarComprobanteOficial({ cardId, movimientoId }) {
 }
 
 /**
+ * Reimpresión MANUAL del comprobante oficial (2026-12-04, pedido explícito del usuario: botón
+ * "Reimprimir comprobante" en el historial) — reusa `generarComprobanteOficial()` para el PDF
+ * (nunca duplica esa lógica: misma fila persistida, nunca recalcula nada), pero además deja
+ * rastro de auditoría (quién/cuándo + contador de veces) vía `registrarReimpresionComprobante()`.
+ * Deliberadamente NO es la misma función que usa la descarga automática al confirmar el pago
+ * (`generarComprobanteOficial`, llamada directo desde `GET .../comprobante`): esa primera descarga
+ * es la EMISIÓN original, no una reimpresión — si ambas pasaran por acá, el contador arrancaría
+ * en 1 con la descarga automática y nunca en 0 con el primer click real de "Reimprimir".
+ */
+async function reimprimirComprobante({ cardId, movimientoId }, user) {
+  const movimientoEfectivo = await LoyaltyPointsLedger.findOne({
+    where: { id: movimientoId, cardId, tipo: 'COMISION_EFECTIVO' },
+    attributes: ['folioComprobante'],
+  });
+  if (!movimientoEfectivo) throw new NotFoundError('Comprobante de pago de comisión');
+
+  const { usuarioId, usuarioNombre } = _userLabel(user);
+  await cardAuditService.registrarReimpresionComprobante({
+    cardId, folioComprobante: movimientoEfectivo.folioComprobante, usuarioId, usuarioNombre,
+  });
+
+  return generarComprobanteOficial({ cardId, movimientoId });
+}
+
+/**
  * Etiqueta amigable de `tipo` (usada por el admin — tarjeta-detail.component.ts ya tiene su
  * propio TIPO_LABELS para ACUMULACION/CANJE/MIGRACION, esto solo cubre AJUSTE según la categoria
  * del reason) y por la consulta pública (listarMovimientosPublicos, que no repite el enum crudo).
@@ -1115,6 +1144,7 @@ module.exports = {
   registrarPagoComisiones,
   generarComprobantePreview,
   generarComprobanteOficial,
+  reimprimirComprobante,
   listarMovimientos,
   listarMovimientosPublicos,
   listarNiveles,

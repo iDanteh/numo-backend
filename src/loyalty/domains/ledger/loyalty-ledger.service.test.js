@@ -57,6 +57,11 @@ jest.mock('../../../banks/domains/centros-costo/centros-costo.service', () => ({
 jest.mock('../../../banks/domains/erp/erp-sync.service', () => ({
   sincronizarCuentasPendientes: jest.fn(),
 }));
+// Reimpresión de comprobante (2026-12-04) — auditoría de quién/cuándo + contador, ver
+// loyalty-card-audit.service.js#registrarReimpresionComprobante.
+jest.mock('../cards/loyalty-card-audit.service', () => ({
+  registrarReimpresionComprobante: jest.fn(),
+}));
 
 const {
   LoyaltyCard, LoyaltyPointsLedger, LoyaltyTierHistory, LoyaltyAdjustmentReason, CentroCosto,
@@ -65,6 +70,7 @@ const { sequelize } = require('../../../config/database.postgres');
 const configService = require('../config/loyalty-config.service');
 const centrosCostoService = require('../../../banks/domains/centros-costo/centros-costo.service');
 const erpSyncService = require('../../../banks/domains/erp/erp-sync.service');
+const cardAuditService = require('../cards/loyalty-card-audit.service');
 const { renderComprobantePagoComisiones } = require('./pago-comisiones-comprobante.pdf');
 const ledgerService = require('./loyalty-ledger.service');
 
@@ -1200,5 +1206,44 @@ describe('generarComprobanteOficial', () => {
     await expect(
       ledgerService.generarComprobanteOficial({ cardId: 1, movimientoId: 999 }),
     ).rejects.toMatchObject({ statusCode: 404 });
+  });
+});
+
+// Reimpresión MANUAL (2026-12-04, pedido explícito del usuario) — distinta de la descarga
+// automática al confirmar: esta SÍ audita (ver loyalty-card-audit.service.js), la otra nunca.
+describe('reimprimirComprobante', () => {
+  test('audita con folioComprobante/usuario y devuelve el mismo PDF que generarComprobanteOficial', async () => {
+    LoyaltyPointsLedger.findOne
+      // 1ra llamada: la de reimprimirComprobante (solo folioComprobante)
+      .mockResolvedValueOnce({ folioComprobante: 7 })
+      // 2da/3ra llamada: dentro de generarComprobanteOficial (movimiento completo + hermana)
+      .mockResolvedValueOnce({
+        id: 42, cardId: 1, tipo: 'COMISION_EFECTIVO',
+        referenciaExterna: 'A0-260605320:COMISION_EFECTIVO', origen: 'manual',
+        folioComprobante: 7, montoAsociado: '80.00', montoVenta: 1000, montoVentaTotal: 1160,
+        recibe: 'Cliente de prueba', elabora: 'Elaboró', autoriza: 'Autoriza',
+        agente: 'Juan', centroCostoId: 10, createdAt: new Date('2026-12-03T10:00:00Z'),
+      })
+      .mockResolvedValueOnce({ puntos: '20.00' });
+    CentroCosto.findByPk.mockResolvedValue(makeCentroCosto());
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard({ nombre: 'Cliente de prueba' }));
+    configService.obtenerComprobanteComisionesConfig.mockResolvedValue({});
+    cardAuditService.registrarReimpresionComprobante.mockResolvedValue({ id: 1 });
+
+    const pdf = await ledgerService.reimprimirComprobante({ cardId: 1, movimientoId: 42 }, USER);
+
+    expect(Buffer.isBuffer(pdf)).toBe(true);
+    expect(cardAuditService.registrarReimpresionComprobante).toHaveBeenCalledWith({
+      cardId: 1, folioComprobante: 7, usuarioId: '99', usuarioNombre: 'Tester',
+    });
+  });
+
+  test('movimiento inexistente → 404, nunca audita ni genera el PDF', async () => {
+    LoyaltyPointsLedger.findOne.mockResolvedValueOnce(null);
+
+    await expect(
+      ledgerService.reimprimirComprobante({ cardId: 1, movimientoId: 999 }, USER),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    expect(cardAuditService.registrarReimpresionComprobante).not.toHaveBeenCalled();
   });
 });

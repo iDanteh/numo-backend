@@ -228,6 +228,17 @@ router.get('/cards/:id/comisiones/:movimientoId/comprobante', authenticate, perm
   res.send(pdf);
 }));
 
+// Reimpresión MANUAL (2026-12-04, pedido explícito del usuario) — ruta propia, distinta de la de
+// arriba: esta SÍ escribe (deja rastro de auditoría de quién/cuándo + contador, ver
+// loyalty-card-audit.service.js#registrarReimpresionComprobante), por eso POST y no GET. La
+// descarga automática al confirmar el pago sigue pegándole a la ruta de arriba — nunca a esta.
+router.post('/cards/:id/comisiones/:movimientoId/comprobante/reimprimir', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
+  const pdf = await ledgerService.reimprimirComprobante({ cardId: req.params.id, movimientoId: req.params.movimientoId }, req.user);
+  res.set('Content-Type', 'application/pdf');
+  res.set('Content-Disposition', `inline; filename="pago-comision-${req.params.movimientoId}.pdf"`);
+  res.send(pdf);
+}));
+
 // ── Configuración ─────────────────────────────────────────────────────────────
 // NOTA (D10): esto es LOYALTY_CONFIG/LOYALTY_READ, nunca el genérico
 // config:manage — ese es admin-only y expone todas las secciones de

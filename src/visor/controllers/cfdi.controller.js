@@ -12,6 +12,7 @@ const { generarPlan, aplicarReclasificacion } = require('../services/reclasifica
 const Comparison = require('../models/Comparison');
 const { logger } = require('../../shared/utils/logger');
 const { repararSubtotalDesdeXml } = require('../services/cfdiSubtotalRepair');
+const { armarExcelRecibidosSat } = require('../services/recibidosReporteSat');
 const { cfdiDeEmpresasPermitidas, filtroCfdiEmpresas } = require('../../shared/middleware/empresas-usuario');
 
 const MONTO_EFECTIVO_EXPR = {
@@ -1176,7 +1177,7 @@ const exportZipRecibidos = asyncHandler(async (req, res) => {
     'receptor.rfc':  rfcReceptor.toUpperCase(),
     ejercicio:       ej,
     periodo:         pe,
-  }, 'uuid xmlContent').select('+xmlContent').lean();
+  }).select('+xmlContent').sort({ fecha: 1 }).lean();
 
   const conXml = cfdis.filter(c => c.xmlContent);
   if (!conXml.length) {
@@ -1186,7 +1187,12 @@ const exportZipRecibidos = asyncHandler(async (req, res) => {
   const zip = new AdmZip();
   for (const c of conXml) zip.addFile(`${c.uuid}.xml`, Buffer.from(c.xmlContent, 'utf-8'));
 
-  const nombreZip = `Recibidos_SAT_${rfcReceptor.toUpperCase()}_${ej}${String(pe).padStart(2, '0')}.zip`;
+  // Hoja "SAT" con un renglón por CFDI (formato pedido 4-dic-2026, ver recibidosReporteSat.js).
+  const sufijo = `${rfcReceptor.toUpperCase()}_${ej}${String(pe).padStart(2, '0')}`;
+  const xlsx = await armarExcelRecibidosSat(cfdis);
+  zip.addFile(`Recibidos_SAT_${sufijo}.xlsx`, xlsx);
+
+  const nombreZip = `Recibidos_SAT_${sufijo}.zip`;
   const buffer    = zip.toBuffer();
 
   res.setHeader('Content-Type', 'application/zip');

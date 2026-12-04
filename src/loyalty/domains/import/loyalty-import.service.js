@@ -195,6 +195,9 @@ function construirConcentrado({ clientesRows, puntosRows } = {}) {
       correo: c.correo ?? '',
       contacto,
       saldo,
+      // Vendedor (2026-12-04, pedido explícito del usuario) — viene de reporteClientesPorVendedor.xlsx,
+      // igual que saldo/activaSugerida: solo existe si hay match en ese reporte.
+      vendedorNombre: tienePuntos ? (matchesPuntos[0].vendedorNombre ?? '') : '',
       activaSugerida,
       categoriaOriginal: c.categoriaOriginal ?? '',
       nivelSugerido,
@@ -245,6 +248,7 @@ function construirConcentrado({ clientesRows, puntosRows } = {}) {
       correo: '',
       contacto: '',
       saldo: p.saldo,
+      vendedorNombre: p.vendedorNombre ?? '',
       // Huérfana de reporteClientesPorVendedor.xlsx: está en el reporte (es justo por eso que es
       // huérfana, no tiene match en clientes.csv) → activa por definición.
       activaSugerida: true,

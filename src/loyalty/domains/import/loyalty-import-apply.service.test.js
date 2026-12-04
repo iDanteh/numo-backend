@@ -63,6 +63,7 @@ function cliente(overrides = {}) {
 const ENRIQUECIMIENTO_VACIO = {
   apellidos: null, apodo: null, sexo: null, fechaNacimiento: null, especialidades: null, sucursal: null, calle: null,
   numExterior: null, numInterior: null, colonia: null, municipio: null, estado: null, cp: null, comentarios: null,
+  vendedorNombre: null,
 };
 
 beforeEach(() => {
@@ -372,6 +373,53 @@ describe('aplicar', () => {
       await applyService.aplicar({ clientesRows: [cliente({ apodo: 'Apodo nuevo' })] }, USER);
 
       expect(cardMock.update).not.toHaveBeenCalledWith(expect.objectContaining({ apodo: expect.anything() }), expect.anything());
+    });
+
+    // Vendedor (2026-12-04, pedido explícito del usuario): el nombre viene de puntosRows
+    // (reporteClientesPorVendedor.xlsx), no de clientesRows — mismo mecanismo de backfill-solo-si-vacío
+    // que el resto de CAMPOS_ENRIQUECIMIENTO, reusado tal cual.
+    test('vendedorNombre (viene de puntosRows): se backfillea si la tarjeta no lo tiene', async () => {
+      const cardMock = {
+        id: 99, tarjetaLegada: '9005', activa: false, vendedorNombre: null, update: jest.fn(),
+      };
+      LoyaltyCard.findOne.mockResolvedValue(cardMock);
+      LoyaltyPointsLedger.findOne.mockResolvedValue({ id: 1, origen: 'migracion' });
+
+      const resultado = await applyService.aplicar(
+        {
+          clientesRows: [cliente()],
+          puntosRows: [{ tarjetaRaw: '9005', tarjetaNormalizada: '9005', nombre: 'CRISTINA', saldo: 50, vendedorNombre: 'Ana Torres' }],
+        },
+        USER,
+      );
+
+      // activa:true (hay match en puntosRows) se suma al mismo UPDATE, igual que el resto de tests de esta sección.
+      expect(cardMock.update).toHaveBeenCalledWith(
+        { vendedorNombre: 'Ana Torres', activa: true },
+        expect.objectContaining({ transaction: expect.anything() }),
+      );
+      expect(resultado.yaMigradaBackfillAplicado).toBe(1);
+    });
+
+    test('vendedorNombre YA cargado nunca se pisa, aunque puntosRows traiga un nombre distinto', async () => {
+      const cardMock = {
+        id: 99, tarjetaLegada: '9005', activa: true, vendedorNombre: 'Carlos Ruiz', update: jest.fn(),
+      };
+      LoyaltyCard.findOne.mockResolvedValue(cardMock);
+      LoyaltyPointsLedger.findOne.mockResolvedValue({ id: 1, origen: 'migracion' });
+
+      await applyService.aplicar(
+        {
+          clientesRows: [cliente()],
+          puntosRows: [{ tarjetaRaw: '9005', tarjetaNormalizada: '9005', nombre: 'CRISTINA', saldo: 50, vendedorNombre: 'Ana Torres' }],
+        },
+        USER,
+      );
+
+      expect(cardMock.update).not.toHaveBeenCalledWith(
+        expect.objectContaining({ vendedorNombre: expect.anything() }),
+        expect.anything(),
+      );
     });
 
     test('fila sin tarjetaRawClientes (tarjetaRaw vacío): no rompe, solo backfillea lo que la fila sí trae', async () => {

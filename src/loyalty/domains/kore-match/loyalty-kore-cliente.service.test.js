@@ -92,6 +92,35 @@ describe('procesarClienteKore — evento alta', () => {
     expect(resultado).toEqual({ ok: true, evento: 'alta', cardId: 42, creada: true });
   });
 
+  // Vendedor (2026-12-04, pedido explícito del usuario) — a diferencia de tarjetaLegada, SÍ se lee
+  // en 'alta': un cliente nuevo puede llegar ya asignado a un vendedor desde el registro mismo.
+  test('vendedor en alta de tarjeta nueva: se persiste junto con koreClienteId', async () => {
+    LoyaltyCard.findOne.mockResolvedValueOnce(null);
+    const nueva = card({ id: 42, telefono: '5551234567' });
+    crearTarjeta.mockResolvedValue({ card: nueva, nip: '7777' });
+
+    await procesarClienteKore({
+      evento: 'alta', koreClienteId: 'K1', telefono: '5551234567', nombre: 'Juan Pérez', nivel: 'Bronce',
+      vendedor: { id: 'V-045', nombre: 'Ana Torres' },
+    });
+
+    expect(nueva.update).toHaveBeenCalledWith({
+      koreClienteId: 'K1', revisionPendiente: true, vendedorId: 'V-045', vendedorNombre: 'Ana Torres',
+    });
+  });
+
+  test('sin vendedor en el payload de alta: no se incluye en el update (koreClienteId/revisionPendiente nada más)', async () => {
+    LoyaltyCard.findOne.mockResolvedValueOnce(null);
+    const nueva = card({ id: 42, telefono: '5551234567' });
+    crearTarjeta.mockResolvedValue({ card: nueva, nip: '7777' });
+
+    await procesarClienteKore({
+      evento: 'alta', koreClienteId: 'K1', telefono: '5551234567', nombre: 'Juan Pérez', nivel: 'Bronce',
+    });
+
+    expect(nueva.update).toHaveBeenCalledWith({ koreClienteId: 'K1', revisionPendiente: true });
+  });
+
   test('el NIP generado por crearTarjeta() nunca se expone en la respuesta', async () => {
     LoyaltyCard.findOne.mockResolvedValueOnce(null);
     crearTarjeta.mockResolvedValue({ card: card(), nip: '9999' });
@@ -489,6 +518,66 @@ describe('procesarClienteKore — evento actualizacion', () => {
     expect(updates).not.toHaveProperty('tarjetaLegada');
   });
 
+  // Vendedor (2026-12-04, pedido explícito del usuario) — objeto opcional {id, nombre}, mismo
+  // criterio permisivo que tarjetaLegada: string vacío se trata como "no vino".
+  test('vendedor: actualiza vendedorId/vendedorNombre', async () => {
+    const existente = card({ id: 40, nivel: 'Bronce' });
+    LoyaltyCard.findOne.mockResolvedValueOnce(existente);
+
+    await procesarClienteKore({
+      evento: 'actualizacion', koreClienteId: 'K40', telefono: '5551234567', nombre: 'X', nivel: 'Bronce',
+      vendedor: { id: 'V-045', nombre: 'Ana Torres' },
+    });
+
+    expect(existente.update).toHaveBeenCalledWith(expect.objectContaining({
+      vendedorId: 'V-045', vendedorNombre: 'Ana Torres',
+    }));
+  });
+
+  test('sin vendedor en el payload -> no toca ninguno de los dos campos', async () => {
+    const existente = card({ id: 41, vendedorId: 'V-001', vendedorNombre: 'Carlos Ruiz', nivel: 'Bronce' });
+    LoyaltyCard.findOne.mockResolvedValueOnce(existente);
+
+    await procesarClienteKore({
+      evento: 'actualizacion', koreClienteId: 'K41', telefono: '5551234567', nombre: 'X', nivel: 'Bronce',
+    });
+
+    const updates = existente.update.mock.calls[0][0];
+    expect(updates).not.toHaveProperty('vendedorId');
+    expect(updates).not.toHaveProperty('vendedorNombre');
+  });
+
+  test('vendedor con id/nombre vacíos -> no borra el valor existente', async () => {
+    const existente = card({ id: 42, vendedorId: 'V-001', vendedorNombre: 'Carlos Ruiz', nivel: 'Bronce' });
+    LoyaltyCard.findOne.mockResolvedValueOnce(existente);
+
+    await procesarClienteKore({
+      evento: 'actualizacion', koreClienteId: 'K42', telefono: '5551234567', nombre: 'X', nivel: 'Bronce',
+      vendedor: { id: '   ', nombre: '' },
+    });
+
+    const updates = existente.update.mock.calls[0][0];
+    expect(updates).not.toHaveProperty('vendedorId');
+    expect(updates).not.toHaveProperty('vendedorNombre');
+  });
+
+  // A diferencia de tarjetaLegada (ver test de arriba), un alta sobre tarjeta existente SÍ debe
+  // aplicar vendedor si el payload lo trae — decisión de diseño explícita (ver docstring de
+  // procesarClienteKore): un vendedor puede asignarse desde el registro mismo del cliente.
+  test('un alta sobre tarjeta existente (cae a actualización) SÍ aplica vendedor si el payload lo trae', async () => {
+    const existente = card({ id: 43, nivel: 'Bronce' });
+    LoyaltyCard.findOne.mockResolvedValueOnce(existente);
+
+    await procesarClienteKore({
+      evento: 'alta', koreClienteId: 'K43', telefono: '5551234567', nombre: 'X', nivel: 'Bronce',
+      vendedor: { id: 'V-045', nombre: 'Ana Torres' },
+    });
+
+    expect(existente.update).toHaveBeenCalledWith(expect.objectContaining({
+      vendedorId: 'V-045', vendedorNombre: 'Ana Torres',
+    }));
+  });
+
   // Historial de cambios de catálogo (gap real cerrado 2026-11-04).
   test('registra en LoyaltyCardAuditLog el teléfono/tarjetaLegada anteriores y nuevos', async () => {
     const existente = card({
@@ -509,6 +598,28 @@ describe('procesarClienteKore — evento actualizacion', () => {
         nombre: { antes: 'CLIENTE', despues: 'X' },
         telefono: { antes: '5551234567', despues: '5559999999' },
         tarjetaLegada: { antes: '5', despues: '99' },
+      },
+    }));
+  });
+
+  test('registra en LoyaltyCardAuditLog el vendedorId/vendedorNombre anteriores y nuevos', async () => {
+    const existente = card({
+      id: 44, koreClienteId: 'K44', vendedorId: 'V-001', vendedorNombre: 'Carlos Ruiz', nivel: 'Bronce',
+    });
+    LoyaltyCard.findOne.mockResolvedValueOnce(existente);
+
+    await procesarClienteKore({
+      evento: 'actualizacion', koreClienteId: 'K44', telefono: '5551234567', nombre: 'CLIENTE', nivel: 'Bronce',
+      vendedor: { id: 'V-045', nombre: 'Ana Torres' },
+    });
+
+    expect(LoyaltyCardAuditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      cardId: 44,
+      accion: 'webhook_kore_actualizacion',
+      origen: 'kore',
+      cambios: {
+        vendedorId: { antes: 'V-001', despues: 'V-045' },
+        vendedorNombre: { antes: 'Carlos Ruiz', despues: 'Ana Torres' },
       },
     }));
   });

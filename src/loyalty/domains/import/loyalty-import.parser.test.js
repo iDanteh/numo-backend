@@ -164,7 +164,7 @@ describe('parseVendedorXlsx', () => {
     return workbook.xlsx.writeBuffer();
   }
 
-  test('extrae Tarjeta/Cliente/Saldo saltando el título y la fila vacía', async () => {
+  test('extrae Tarjeta/Cliente/Vendedor/Saldo saltando el título y la fila vacía', async () => {
     const buffer = await vendedorBuffer([
       ['016', 'PORFIRIO ANTONIO TRUJILLO MORALES', 'WANDA VIRGINIA ZUNIGA', '2015-02-18', 14.31],
       [9277, 'ARMANDO FAUSTINO LOPEZCUEVAS', 'LUZ ELENA', '2015-02-18', 89.15],
@@ -173,8 +173,26 @@ describe('parseVendedorXlsx', () => {
     const filas = await parseVendedorXlsx(buffer);
 
     expect(filas).toHaveLength(2);
-    expect(filas[0]).toEqual({ tarjetaRaw: '016', tarjetaNormalizada: '16', nombre: 'PORFIRIO ANTONIO TRUJILLO MORALES', saldo: 14.31 });
-    expect(filas[1]).toEqual({ tarjetaRaw: '9277', tarjetaNormalizada: '9277', nombre: 'ARMANDO FAUSTINO LOPEZCUEVAS', saldo: 89.15 });
+    expect(filas[0]).toEqual({
+      tarjetaRaw: '016', tarjetaNormalizada: '16', nombre: 'PORFIRIO ANTONIO TRUJILLO MORALES',
+      saldo: 14.31, vendedorNombre: 'WANDA VIRGINIA ZUNIGA',
+    });
+    expect(filas[1]).toEqual({
+      tarjetaRaw: '9277', tarjetaNormalizada: '9277', nombre: 'ARMANDO FAUSTINO LOPEZCUEVAS',
+      saldo: 89.15, vendedorNombre: 'LUZ ELENA',
+    });
+  });
+
+  // Vendedor (2026-12-04, pedido explícito del usuario) — antes se descartaba a propósito.
+  test('columna Vendedor ausente del header: no rompe el parseo, queda vacía (opcional)', async () => {
+    const buffer = await vendedorBuffer(
+      [['016', 'UNO', 10]],
+      { headers: ['Tarjeta', 'Cliente', 'Saldo'] },
+    );
+
+    const [fila] = await parseVendedorXlsx(buffer);
+
+    expect(fila.vendedorNombre).toBe('');
   });
 
   test('Tarjeta con tipo mixto (string con ceros a la izquierda vs número puro) normaliza igual', async () => {
@@ -216,7 +234,9 @@ describe('parseVendedorXlsx', () => {
 
     const [fila] = await parseVendedorXlsx(buffer);
 
-    expect(fila).toEqual({ tarjetaRaw: '044', tarjetaNormalizada: '44', nombre: 'ANA', saldo: 100 });
+    expect(fila).toEqual({
+      tarjetaRaw: '044', tarjetaNormalizada: '44', nombre: 'ANA', saldo: 100, vendedorNombre: 'V',
+    });
   });
 
   test('columnas faltantes: lanza un error 400 nombrándolas', async () => {

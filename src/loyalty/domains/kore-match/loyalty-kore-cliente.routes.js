@@ -64,17 +64,30 @@ const router = express.Router();
  *                 type: string
  *                 description: Opcional, solo se lee en actualizacion — número de tarjeta/monedero legado del cliente.
  *                 example: "0012345678"
+ *               vendedor:
+ *                 type: object
+ *                 description: Opcional, se lee en alta y actualizacion — vendedor asociado al cliente. Ambos campos dentro de él son a su vez opcionales; un valor vacío nunca borra un vendedor ya cargado.
+ *                 properties:
+ *                   id:
+ *                     type: string
+ *                     example: "V-045"
+ *                   nombre:
+ *                     type: string
+ *                     example: "Ana Torres"
  *           examples:
  *             alta:
- *               summary: Alta de cliente
+ *               summary: Alta de cliente (incluye vendedor opcional)
  *               value:
  *                 evento: "alta"
  *                 koreClienteId: "KORE-CLI-00981"
  *                 telefono: "9511771923"
  *                 nombre: "María López Hernández"
  *                 nivel: "Bronce"
+ *                 vendedor:
+ *                   id: "V-045"
+ *                   nombre: "Ana Torres"
  *             actualizacion:
- *               summary: Actualización de cliente (incluye tarjetaLegada opcional)
+ *               summary: Actualización de cliente (incluye tarjetaLegada y vendedor opcionales)
  *               value:
  *                 evento: "actualizacion"
  *                 koreClienteId: "KORE-CLI-00981"
@@ -83,6 +96,9 @@ const router = express.Router();
  *                 activo: true
  *                 nivel: "Bronce"
  *                 tarjetaLegada: "0012345678"
+ *                 vendedor:
+ *                   id: "V-045"
+ *                   nombre: "Ana Torres"
  *             baja:
  *               summary: Baja de cliente
  *               value:

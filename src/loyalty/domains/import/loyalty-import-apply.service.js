@@ -64,9 +64,13 @@ const { logger } = require('../../../shared/utils/logger');
 // 'apellidos' sumado 2026-10-23 (enfoque aditivo: `nombre` combinado sigue intacto, ver
 // LoyaltyCard.js#apellidos) — reusa EXACTAMENTE el mismo mecanismo de backfill campo-por-campo
 // que el resto de columnas de enriquecimiento, sin lógica nueva.
+// 'vendedorNombre' sumado 2026-12-04 (pedido explícito del usuario): reporteClientesPorVendedor.xlsx
+// trae el nombre del vendedor y antes se descartaba a propósito (ver loyalty-import.parser.js) —
+// mismo mecanismo de backfill-solo-si-vacío, nunca pisa un valor ya cargado por el webhook de Kore
+// (ver LoyaltyCard.js#vendedorNombre).
 const CAMPOS_ENRIQUECIMIENTO = [
   'apellidos', 'apodo', 'sexo', 'fechaNacimiento', 'especialidades', 'sucursal', 'calle',
-  'numExterior', 'numInterior', 'colonia', 'municipio', 'estado', 'cp', 'comentarios',
+  'numExterior', 'numInterior', 'colonia', 'municipio', 'estado', 'cp', 'comentarios', 'vendedorNombre',
 ];
 function _datosEnriquecimiento(fila) {
   const datos = {};

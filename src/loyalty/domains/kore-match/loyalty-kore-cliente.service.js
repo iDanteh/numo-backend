@@ -87,7 +87,9 @@ async function _buscarCard({ koreClienteId, telefono }) {
   return null;
 }
 
-async function _aplicarActualizacion(card, { koreClienteId, telefono, nombre, activo, tarjetaLegada, nivel }) {
+async function _aplicarActualizacion(card, {
+  koreClienteId, telefono, nombre, activo, tarjetaLegada, nivel, vendedorId, vendedorNombre,
+}) {
   await _validarNivel(nivel);
 
   // Snapshot ANTES de armar `updates`/llamar a `.update()` — ver docstring de
@@ -95,6 +97,7 @@ async function _aplicarActualizacion(card, { koreClienteId, telefono, nombre, ac
   const antes = {
     koreClienteId: card.koreClienteId, nombre: card.nombre, telefono: card.telefono,
     activa: card.activa, tarjetaLegada: card.tarjetaLegada,
+    vendedorId: card.vendedorId, vendedorNombre: card.vendedorNombre,
   };
   const updates = {
     updatedById:     ACTOR_WEBHOOK.dbId,
@@ -116,6 +119,16 @@ async function _aplicarActualizacion(card, { koreClienteId, telefono, nombre, ac
   // "no vino" (no borra el valor existente) — un evento real siempre trae un número real.
   if (tarjetaLegada !== undefined && String(tarjetaLegada).trim()) {
     updates.tarjetaLegada = normalizarTarjeta(tarjetaLegada);
+  }
+  // Vendedor asociado al cliente (2026-12-04, pedido explícito del usuario) — objeto opcional
+  // `vendedor: {id, nombre}` en el payload (ver procesarClienteKore), cada campo a su vez opcional
+  // dentro de él. Mismo criterio permisivo que tarjetaLegada: string vacío se trata como "no vino",
+  // nunca borra un vendedor ya cargado (ni por este webhook ni por el import de Excel).
+  if (vendedorId !== undefined && String(vendedorId).trim()) {
+    updates.vendedorId = String(vendedorId).trim();
+  }
+  if (vendedorNombre !== undefined && String(vendedorNombre).trim()) {
+    updates.vendedorNombre = String(vendedorNombre).trim();
   }
 
   try {
@@ -151,7 +164,7 @@ async function _aplicarActualizacion(card, { koreClienteId, telefono, nombre, ac
   return { ok: true, evento: 'actualizacion', cardId: card.id, creada: false };
 }
 
-async function _procesarAlta({ koreClienteId, telefono, nombre, nivel }) {
+async function _procesarAlta({ koreClienteId, telefono, nombre, nivel, vendedorId, vendedorNombre }) {
   // Busca primero por `koreClienteId` (identidad real y estable del cliente en Kore), igual que
   // `actualizacion`/`baja` — recién si no aparece, por teléfono. Bug real encontrado 2026-11-05:
   // `koreClienteId` identifica al CLIENTE, no al monedero — si elimina su tarjeta y se registra de
@@ -167,7 +180,9 @@ async function _procesarAlta({ koreClienteId, telefono, nombre, nivel }) {
     // se trata como actualización, nunca se duplica ni se lanza error por "ya existe". `activo:
     // true`: un "alta" sobre una tarjeta que había sido eliminada/desactivada antes debe
     // reactivarla — para Kore esto ES un alta, no manda un evento de reactivación aparte.
-    return _aplicarActualizacion(existente, { koreClienteId, telefono, nombre, activo: true, nivel });
+    return _aplicarActualizacion(existente, {
+      koreClienteId, telefono, nombre, activo: true, nivel, vendedorId, vendedorNombre,
+    });
   }
 
   if (!String(nombre ?? '').trim()) {
@@ -185,7 +200,11 @@ async function _procesarAlta({ koreClienteId, telefono, nombre, nivel }) {
     if (err instanceof ConflictError) {
       // Carrera: otra llamada creó la tarjeta entre el findOne de arriba y este create.
       const card = await LoyaltyCard.findOne({ where: { telefono } });
-      if (card) return _aplicarActualizacion(card, { koreClienteId, telefono, nombre, activo: true, nivel });
+      if (card) {
+        return _aplicarActualizacion(card, {
+          koreClienteId, telefono, nombre, activo: true, nivel, vendedorId, vendedorNombre,
+        });
+      }
     }
     throw err;
   }
@@ -193,15 +212,24 @@ async function _procesarAlta({ koreClienteId, telefono, nombre, nivel }) {
   // El NIP que devuelve crearTarjeta() nunca se expone en la respuesta de este webhook — el
   // cliente lo obtiene por la consulta pública (NIP→OTP) ya existente.
   const { card } = resultado;
-  await card.update({ koreClienteId, revisionPendiente: true });
+  const extra = { koreClienteId, revisionPendiente: true };
+  // Vendedor (2026-12-04) — a diferencia de tarjetaLegada, SÍ se lee también en 'alta': un
+  // cliente nuevo puede llegar ya asignado a un vendedor desde el registro mismo.
+  if (vendedorId !== undefined && String(vendedorId).trim()) extra.vendedorId = String(vendedorId).trim();
+  if (vendedorNombre !== undefined && String(vendedorNombre).trim()) extra.vendedorNombre = String(vendedorNombre).trim();
+  await card.update(extra);
 
   return { ok: true, evento: 'alta', cardId: card.id, creada: true };
 }
 
-async function _procesarActualizacion({ koreClienteId, telefono, nombre, activo, tarjetaLegada, nivel }) {
+async function _procesarActualizacion({
+  koreClienteId, telefono, nombre, activo, tarjetaLegada, nivel, vendedorId, vendedorNombre,
+}) {
   const card = await _buscarCard({ koreClienteId, telefono });
   if (!card) throw new NotFoundError('Tarjeta (no se encontró por koreClienteId ni teléfono)');
-  return _aplicarActualizacion(card, { koreClienteId, telefono, nombre, activo, tarjetaLegada, nivel });
+  return _aplicarActualizacion(card, {
+    koreClienteId, telefono, nombre, activo, tarjetaLegada, nivel, vendedorId, vendedorNombre,
+  });
 }
 
 async function _procesarBaja({ koreClienteId, telefono }) {
@@ -248,6 +276,12 @@ async function _procesarBaja({ koreClienteId, telefono }) {
  * nivel inicial. 'actualizacion' (y 'alta' cuando cae a actualización) lo cambia vía
  * `cambiarNivel()` si viene distinto al actual — mismo primitivo que el botón manual "Cambiar
  * nivel", queda en `LoyaltyTierHistory`. 'baja' no lo lee ni lo exige.
+ * `vendedor`: objeto OPCIONAL `{id, nombre}` (2026-12-04, pedido explícito del usuario) — a
+ * diferencia de `tarjetaLegada`, se lee en 'alta' Y 'actualizacion' por igual (un cliente puede
+ * llegar ya asignado a un vendedor desde el registro mismo). Cada campo dentro del objeto es a su
+ * vez opcional — un string vacío se trata igual que "no vino" (nunca borra un vendedor ya
+ * cargado, ni por este webhook ni por el import de `reporteClientesPorVendedor.xlsx`, que solo
+ * trae el nombre). 'baja' no lo lee.
  */
 // Notificación en vivo (2026-11-10, pedido explícito del usuario): los 4 webhooks de Kore en
 // Lealtad no emitían nada por socket hasta hoy — esto alimenta la bandeja "pendientes de
@@ -258,7 +292,12 @@ async function _procesarBaja({ koreClienteId, telefono }) {
 // dominio de Bancos. Señal de invalidación pura (solo `cardId`, sin datos de negocio) — el
 // frontend vuelve a pedir el listado por REST, nunca se duplica el dato en el socket.
 async function procesarClienteKore(payload) {
-  const { evento, telefono, nombre, activo, tarjetaLegada, nivel } = payload ?? {};
+  const { evento, telefono, nombre, activo, tarjetaLegada, nivel, vendedor } = payload ?? {};
+  // Vendedor (2026-12-04) — objeto opcional, ver docstring arriba. `vendedor` ausente/null no
+  // tronca nada: `vendedorId`/`vendedorNombre` quedan `undefined`, mismo "no vino" que el resto de
+  // los campos opcionales de este payload.
+  const vendedorId = vendedor?.id;
+  const vendedorNombre = vendedor?.nombre;
 
   if (!EVENTOS_VALIDOS.includes(evento)) {
     throw new BadRequestError(`evento inválido: "${evento}". Debe ser uno de: ${EVENTOS_VALIDOS.join(', ')}.`);
@@ -292,9 +331,12 @@ async function procesarClienteKore(payload) {
   }
 
   const resultado = evento === 'alta'
-    ? await _procesarAlta({ koreClienteId, telefono: telefonoNorm, nombre, nivel: nivelResuelto })
+    ? await _procesarAlta({
+      koreClienteId, telefono: telefonoNorm, nombre, nivel: nivelResuelto, vendedorId, vendedorNombre,
+    })
     : await _procesarActualizacion({
       koreClienteId, telefono: telefonoNorm, nombre, activo, tarjetaLegada, nivel: nivelResuelto,
+      vendedorId, vendedorNombre,
     });
   emitToAll('lealtad-cliente-kore:actualizado', { cardId: resultado.cardId });
   return resultado;

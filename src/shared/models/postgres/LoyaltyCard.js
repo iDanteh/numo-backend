@@ -151,6 +151,23 @@ const LoyaltyCard = sequelize.define('LoyaltyCard', {
     allowNull: true,
     comment:   'monedero de Kore tal cual (solo auditoría/trazabilidad del match — nunca se usa para lógica de negocio).',
   },
+  // Vendedor asociado al cliente (2026-12-04, pedido explícito del usuario) — dos fuentes posibles,
+  // nunca en conflicto porque escriben el mismo par de columnas: 1) el webhook `POST
+  // /api/loyalty/kore/clientes` (campo opcional `vendedor: {id, nombre}`, ver
+  // loyalty-kore-cliente.service.js), "último valor gana" igual que nivel/tarjetaLegada; 2) el
+  // import de `reporteClientesPorVendedor.xlsx` (columna "Vendedor", hasta ahora descartada — ver
+  // loyalty-import.parser.js), que solo trae el NOMBRE (nunca un id), y solo ENRIQUECE
+  // `vendedorNombre` si viene vacío (nunca pisa un valor real ya cargado por el webhook).
+  // Ambas opcionales a propósito: ya existen tarjetas reales sin este dato.
+  vendedorId: {
+    type:      DataTypes.STRING(50),
+    allowNull: true,
+    comment:   'Id del vendedor en Kore, tal cual (nunca reconstruido) — mismo criterio que koreClienteId. Solo lo trae el webhook de catálogo; el import de Excel no tiene id, solo nombre.',
+  },
+  vendedorNombre: {
+    type:      DataTypes.STRING(200),
+    allowNull: true,
+  },
   // Apellidos (2026-10-23) — enfoque ADITIVO: `nombre` sigue siendo el combinado "Nombre
   // Apellidos" que usa TODO el sistema (listados/NIP/WhatsApp/búsqueda/Excel/kore-match), esta
   // columna es solo para granularidad estructurada (ej. reportes, alta/edición manual). Visible

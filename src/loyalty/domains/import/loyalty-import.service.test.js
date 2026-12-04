@@ -97,6 +97,38 @@ describe('construirConcentrado', () => {
     expect(resultado.resumen.totalSinSaldo).toBe(1);
   });
 
+  // Vendedor (2026-12-04, pedido explícito del usuario) — viene de puntosRows
+  // (reporteClientesPorVendedor.xlsx), nunca de clientesRows.
+  test('vendedorNombre se propaga de puntosRows a la fila con match', () => {
+    const resultado = construirConcentrado({
+      clientesRows: [cliente()],
+      puntosRows: [punto({ vendedorNombre: 'Ana Torres' })],
+    });
+
+    const [fila] = resultado.filas;
+    expect(fila.vendedorNombre).toBe('Ana Torres');
+  });
+
+  test('cliente sin match en puntos: vendedorNombre queda vacío', () => {
+    const resultado = construirConcentrado({
+      clientesRows: [cliente({ tarjetaRaw: '7000', tarjetaNormalizada: '7000' })],
+      puntosRows: [punto({ vendedorNombre: 'Ana Torres' })], // tarjeta distinta, no matchea
+    });
+
+    const filaCliente = resultado.filas.find((f) => f.tarjetaNormalizada === '7000');
+    expect(filaCliente.vendedorNombre).toBe('');
+  });
+
+  test('fila huérfana de puntos.pdf: vendedorNombre se propaga igual que saldo', () => {
+    const resultado = construirConcentrado({
+      clientesRows: [],
+      puntosRows: [punto({ vendedorNombre: 'Ana Torres' })],
+    });
+
+    const [fila] = resultado.filas;
+    expect(fila.vendedorNombre).toBe('Ana Torres');
+  });
+
   test('puntos row huérfano (sin match en clientes): tarjeta_sin_match_en_puntos y sin_contacto', () => {
     const resultado = construirConcentrado({
       clientesRows: [cliente({ tarjetaRaw: '7000', tarjetaNormalizada: '7000' })],

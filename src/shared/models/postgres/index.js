@@ -1004,6 +1004,16 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS recuperacion_solicitudes_contador INTEGER NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS recuperacion_ultima_solicitud_en  TIMESTAMPTZ
   `).catch(e => console.warn('[syncModels] ADD COLUMN recuperacion_solicitudes_contador/recuperacion_ultima_solicitud_en (loyalty_cards):', e.message));
+
+  // Vendedor asociado al cliente (2026-12-04, pedido explícito del usuario) — columnas nuevas
+  // sobre loyalty_cards, que YA existía con datos reales: idempotente, mismo patrón que el resto
+  // de este archivo. Ver LoyaltyCard.js, loyalty-kore-cliente.service.js (webhook, campo opcional
+  // `vendedor: {id, nombre}`) y loyalty-import.parser.js (columna "Vendedor" del Excel, solo nombre).
+  await LoyaltyCard.sequelize.query(`
+    ALTER TABLE loyalty_cards
+      ADD COLUMN IF NOT EXISTS vendedor_id      VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS vendedor_nombre  VARCHAR(200)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN vendedor_id/vendedor_nombre (loyalty_cards):', e.message));
 }
 
 module.exports = { User, BankConfig, BankRule, AccountPlan, Entity, PeriodoFiscal, CierreMesHistorico, ReportePorFacturar, Permission, Role, Poliza, PolizaMovimiento, CfdiMappingRule, CentroCosto, Terminal, ClienteCatalogo, CobroSucursalPendiente, CobroSucursalPendienteCobranza, Notificacion, ConfigSection, GlobalConfig, ConfigAuditLog, PolizaAuditLog, LoyaltyCard, LoyaltyPointsLedger, LoyaltyTierHistory, LoyaltyCardAuditLog, LoyaltyAdjustmentReason, LoyaltyPendingEnrollment, LoyaltyPromotion, LoyaltySecurityEvent, LoyaltyKoreConcepto, LoyaltyKoreFormaPago, LoyaltyKoreNivel, LoyaltyKoreVentaFallida, LoyaltyKoreVentaLog, LoyaltyWhatsappDeliveryStatus, syncModels };

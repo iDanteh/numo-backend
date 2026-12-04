@@ -212,3 +212,52 @@ describe('procesarCongelamientoKore — desactivacion_tarjeta', () => {
     expect(registrarCambioTarjeta).not.toHaveBeenCalled();
   });
 });
+
+describe('procesarLoteDesactivacionesKore', () => {
+  it('400 si no es un arreglo', async () => {
+    await expect(congelamientoService.procesarLoteDesactivacionesKore({})).rejects.toThrow('arreglo no vacío');
+  });
+
+  it('400 si el arreglo viene vacío', async () => {
+    await expect(congelamientoService.procesarLoteDesactivacionesKore([])).rejects.toThrow('arreglo no vacío');
+  });
+
+  it('400 si supera el máximo de 100 por lote', async () => {
+    const lote = Array.from({ length: 101 }, (_, i) => ({ koreClienteId: `KORE-CLI-${i}`, telefono: TELEFONO }));
+    await expect(congelamientoService.procesarLoteDesactivacionesKore(lote)).rejects.toThrow('No se pueden procesar más de 100');
+  });
+
+  it('procesa cada tarjeta en serie, un error en una NO aborta el resto del lote', async () => {
+    const cardOk = makeCard({ id: 'card-ok', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO, activa: true });
+    const cardConflicto = makeCard({ id: 'card-conflicto', koreClienteId: 'KORE-CLI-CONFLICTO', telefono: '9510000000', activa: true });
+    LoyaltyCard.findOne
+      .mockResolvedValueOnce(cardOk)
+      .mockResolvedValueOnce(cardConflicto);
+
+    const res = await congelamientoService.procesarLoteDesactivacionesKore([
+      { koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
+      { koreClienteId: 'KORE-CLI-CONFLICTO', telefono: TELEFONO }, // no coincide con cardConflicto.telefono
+    ]);
+
+    expect(res.resultados).toHaveLength(2);
+    expect(res.resultados[0]).toEqual({
+      koreClienteId: 'KORE-CLI-OK', success: true, ok: true, evento: 'desactivacion_tarjeta', cardId: 'card-ok',
+    });
+    expect(res.resultados[1]).toMatchObject({ koreClienteId: 'KORE-CLI-CONFLICTO', success: false, statusCode: 409 });
+    expect(res.resultados[1].error).toMatch(/no coincide/);
+    expect(cardOk.activa).toBe(false);
+  });
+
+  it('cada ítem inválido del lote queda como success:false sin tumbar el resto', async () => {
+    const cardOk = makeCard({ id: 'card-ok', koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO, activa: true });
+    LoyaltyCard.findOne.mockResolvedValueOnce(cardOk);
+
+    const res = await congelamientoService.procesarLoteDesactivacionesKore([
+      { koreClienteId: '', telefono: TELEFONO },
+      { koreClienteId: 'KORE-CLI-OK', telefono: TELEFONO },
+    ]);
+
+    expect(res.resultados[0]).toMatchObject({ success: false, statusCode: 400 });
+    expect(res.resultados[1]).toMatchObject({ success: true, cardId: 'card-ok' });
+  });
+});

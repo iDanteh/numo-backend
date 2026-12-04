@@ -15,6 +15,7 @@ jest.mock('../../../shared/middleware/kore-api-key-auth', () => ({
 }));
 jest.mock('./loyalty-kore-congelamiento.service', () => ({
   procesarCongelamientoKore: jest.fn(),
+  procesarLoteDesactivacionesKore: jest.fn(),
 }));
 
 const express = require('express');
@@ -119,5 +120,66 @@ describe('POST /congelamiento', () => {
 
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/no coincide/);
+  });
+});
+
+describe('POST /desactivaciones', () => {
+  afterEach(() => jest.clearAllMocks());
+
+  it('401 sin X-Api-Key — nunca llega al servicio', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/desactivaciones')
+      .send({ desactivaciones: [{ koreClienteId: 'KORE-CLI-00981', telefono: '9511771923' }] });
+
+    expect(res.status).toBe(401);
+    expect(congelamientoService.procesarLoteDesactivacionesKore).not.toHaveBeenCalled();
+  });
+
+  it('request simulado real — lote con éxito y falla mezclados, 200 con el body que resuelve el servicio', async () => {
+    congelamientoService.procesarLoteDesactivacionesKore.mockResolvedValue({
+      resultados: [
+        {
+          koreClienteId: 'KORE-CLI-00981', success: true, evento: 'desactivacion_tarjeta', cardId: 'card-1',
+        },
+        {
+          koreClienteId: 'KORE-CLI-00982', success: false, error: 'no coincide', statusCode: 409,
+        },
+      ],
+    });
+
+    const app = buildApp();
+    const payload = {
+      desactivaciones: [
+        { koreClienteId: 'KORE-CLI-00981', telefono: '9511771923' },
+        { koreClienteId: 'KORE-CLI-00982', telefono: '9511771924' },
+      ],
+    };
+    const res = await request(app)
+      .post('/desactivaciones')
+      .set('X-Api-Key', 'test-key')
+      .send(payload);
+
+    // 200 aunque un ítem haya fallado — mismo criterio que POST /ventas: revisar `success` de
+    // cada resultado, no el status HTTP del request completo.
+    expect(res.status).toBe(200);
+    expect(res.body.resultados).toHaveLength(2);
+    expect(res.body.resultados[1].success).toBe(false);
+    expect(congelamientoService.procesarLoteDesactivacionesKore).toHaveBeenCalledWith(payload.desactivaciones);
+  });
+
+  it('request simulado real — payload inválido (lote vacío), el error del servicio se propaga como HTTP', async () => {
+    const err = new Error('desactivaciones debe ser un arreglo no vacío.');
+    err.statusCode = 400;
+    congelamientoService.procesarLoteDesactivacionesKore.mockRejectedValue(err);
+
+    const app = buildApp();
+    const res = await request(app)
+      .post('/desactivaciones')
+      .set('X-Api-Key', 'test-key')
+      .send({ desactivaciones: [] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/arreglo no vacío/);
   });
 });

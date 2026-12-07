@@ -207,12 +207,12 @@ describe('procesarVentaKore — resolución de usuarioNombre (Auth0 sub -> nombr
     expect(filaNivel.usuarioId).toBe('U1');
   });
 
-  it('cae al nombre fijo "Kore (webhook venta)" si el sub no tiene usuario real en Numo', async () => {
+  it('cae al id crudo de usuarioAplicaId si el sub no tiene usuario real en Numo', async () => {
     mockCard(makeCard());
     findByAuth0Sub.mockResolvedValue(null);
     await ventaService.procesarVentaKore(PAYLOAD_BASE);
     const filaNivel = LoyaltyPointsLedger.create.mock.calls.map(([d]) => d).find(d => d.tipo === 'ACUMULACION');
-    expect(filaNivel.usuarioNombre).toBe('Kore (webhook venta)');
+    expect(filaNivel.usuarioNombre).toBe('U1');
   });
 });
 

@@ -30,6 +30,10 @@ const {
   listarBancos, listarFormasPago, buscarTransferenciasCajas,
 }                                         = require('./kore-caja.service');
 const CajaTransferencia                  = require('./CajaTransferencia.model');
+// Resumen de la última corrida de "Recuperar folio fiscal" (2026-12-07, pedido explícito
+// del usuario) — ver ErpFolioFiscalUltimaCorrida.model.js para el motivo de por qué esto
+// es un documento único que se pisa, no una colección de historial.
+const ErpFolioFiscalUltimaCorrida        = require('./ErpFolioFiscalUltimaCorrida.model');
 const { buscarCandidatosBatch }          = require('./caja-transferencia-match.service');
 const { confirmarMatch }                 = require('./caja-transferencia-confirm.service');
 const { descartarManual }                = require('./caja-transferencia-descartar-manual.service');
@@ -2985,8 +2989,23 @@ async function _recomputeErpKoreJob(auth0Sub, jobId, fechaInicio, fechaFin, dryR
 //   (_folioFiscalDentroDeVentanaReintento, sin cambios) se recupera ÚNICAMENTE
 //   erpLinks[].folioFiscal — nada más se toca. Ni siquiera movimientosKore/tieneRetencion/
 //   saldoActual/status se refrescan.
+// Persiste el resumen de la corrida en el documento único de ErpFolioFiscalUltimaCorrida
+// (ver ese modelo para el motivo) — nunca deja que un fallo acá tire la corrida real: si
+// Mongo está lento/caído en ese instante, el job ya completó su trabajo real (recuperar
+// folioFiscal) y SYNC_JOBS ya tiene el resultado para quien esté mirando el socket en
+// vivo; perder el "resumen para consultar mañana" es aceptable, perder el folioFiscal
+// recuperado no lo sería.
+async function _guardarUltimaCorridaFolioFiscal(resumen) {
+  try {
+    await ErpFolioFiscalUltimaCorrida.findOneAndUpdate({}, resumen, { upsert: true, setDefaultsOnInsert: true });
+  } catch (err) {
+    console.error(`[ErpFolioFiscalUltimaCorrida] No se pudo persistir el resumen de la corrida: ${err.message}`);
+  }
+}
+
 async function _recuperarFolioFiscalJob(auth0Sub, jobId, fechaInicio, fechaFin) {
   syncCurrentJobId = jobId;
+  const horaInicio = new Date();
   try {
     const filter = {
       erpLinks: { $elemMatch: { serie: { $ne: null }, folioExterno: { $ne: null }, folioFiscal: null } },
@@ -3101,15 +3120,24 @@ async function _recuperarFolioFiscalJob(auth0Sub, jobId, fechaInicio, fechaFin) 
       const result = { procesados, total, actualizados, pendientes, errores };
       SYNC_JOBS.set(jobId, { status: 'stopped', auth0Sub, result, detalles, kind: 'folio-fiscal' });
       emitToUser(auth0Sub, 'bank:erp:sync:stopped', { jobId, ...result });
+      await _guardarUltimaCorridaFolioFiscal({
+        horaInicio, horaFin: new Date(), status: 'stopped',
+        total, actualizados, pendientes, errores, detalles,
+      });
     } else {
       const result = { total, actualizados, pendientes, errores };
       SYNC_JOBS.set(jobId, { status: 'done', auth0Sub, result, detalles, kind: 'folio-fiscal' });
       emitToUser(auth0Sub, 'bank:erp:sync:done', { jobId, ...result });
+      await _guardarUltimaCorridaFolioFiscal({
+        horaInicio, horaFin: new Date(), status: 'done',
+        total, actualizados, pendientes, errores, detalles,
+      });
     }
   } catch (err) {
     const error = err.message || 'Error al recuperar folio fiscal';
     SYNC_JOBS.set(jobId, { status: 'error', auth0Sub, error, kind: 'folio-fiscal' });
     emitToUser(auth0Sub, 'bank:erp:sync:error', { jobId, error });
+    await _guardarUltimaCorridaFolioFiscal({ horaInicio, horaFin: new Date(), status: 'error', error });
   } finally {
     syncRunning      = false;
     syncCurrentJobId = null;
@@ -3681,6 +3709,148 @@ function _generarExcelSyncErpKore(detalles) {
   return wb.xlsx.writeBuffer();
 }
 
+// ── Reporte Excel de "Recuperar folio fiscal" ─────────────────────────────────────────────
+// Generador PROPIO (2026-12-07) — antes NO existía: el endpoint genérico de arriba
+// (/sync-erp-kore/:jobId/report) solo distingue kind==='recompute' vs todo lo demás, así
+// que un job 'folio-fiscal' caía en _generarExcelSyncErpKore(), que espera columnas
+// saldoErpAntes/saldoErpDespues que este job NUNCA llena (alcance angosto: solo
+// erpLinks.folioFiscal, ver _recuperarFolioFiscalJob arriba) — hubiera generado un Excel
+// con esas columnas vacías. Este generador es el que usan las rutas nuevas de abajo
+// (/sync-erp-kore/folio-fiscal/ultima-corrida/*), que leen de ErpFolioFiscalUltimaCorrida,
+// NO de SYNC_JOBS — por eso no se conecta al endpoint genérico de arriba.
+// 3 hojas: Recuperados (folioFiscal obtenido) · Pendientes (sigue sin folioFiscal — con el
+// motivo real: 'sigue_pendiente' = Kore todavía no lo tiene, 'fuera_de_ventana' = pasaron
+// los DIAS_MAX_REINTENTO_FOLIO_FISCAL días y ya no se reintenta solo) · Errores.
+function _generarExcelFolioFiscal(detalles) {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Numo — Recuperar folio fiscal';
+  wb.created = new Date();
+
+  const formatFecha = _xlsxFormatFecha;
+  const styleHeader  = _xlsxStyleHeader;
+
+  // Mismo motivo por link que linksDetalle ya trae de _recuperarFolioFiscalJob — 'fuera_de_
+  // ventana' nunca llegó a consultar Kore, se distingue de 'sigue_pendiente' (sí se
+  // consultó, Kore todavía no tiene el folioFiscal) para que el admin sepa si vale la pena
+  // reintentar a mano o solo esperar.
+  const MOTIVO_LEGIBLE = { sigue_pendiente: 'Kore aún sin folioFiscal', fuera_de_ventana: 'Fuera de ventana de reintento' };
+
+  // ── Hoja 1: Recuperados ───────────────────────────────────────────────────
+  const wsRec = wb.addWorksheet('Recuperados');
+  wsRec.columns = [
+    { header: 'Movimiento (folio)', key: 'folio',    width: 14 },
+    { header: 'Banco',              key: 'banco',    width: 14 },
+    { header: 'Fecha',              key: 'fecha',    width: 12 },
+    { header: 'Depósito',           key: 'deposito', width: 14 },
+    { header: 'CxC recuperadas',    key: 'cxc',       width: 40 },
+    { header: 'Movimiento ID',      key: 'id',       width: 28 },
+  ];
+  styleHeader(wsRec);
+  for (const d of detalles.filter(d => d.estado === 'actualizado')) {
+    const recuperados = d.links.filter(l => l.estado === 'recuperado');
+    const row = wsRec.addRow({
+      folio: d.folio ?? '', banco: d.banco ?? '', fecha: formatFecha(d.fecha),
+      deposito: d.deposito,
+      cxc: recuperados.map(l => `${l.serie ?? ''}${l.folioExterno ?? ''} → ${l.folioFiscal}`).join(', '),
+      id: String(d.movementId),
+    });
+    row.eachCell(cell => { cell.fill = XLSX_OK_FILL; });
+  }
+  wsRec.getColumn('deposito').numFmt = '#,##0.00';
+  if (wsRec.lastColumn) wsRec.autoFilter = { from: 'A1', to: wsRec.lastColumn.letter + '1' };
+
+  // ── Hoja 2: Pendientes ────────────────────────────────────────────────────
+  const wsPen = wb.addWorksheet('Pendientes');
+  wsPen.columns = [
+    { header: 'Movimiento (folio)', key: 'folio',    width: 14 },
+    { header: 'Banco',              key: 'banco',    width: 14 },
+    { header: 'Fecha',              key: 'fecha',    width: 12 },
+    { header: 'Depósito',           key: 'deposito', width: 14 },
+    { header: 'CxC pendientes',     key: 'cxc',      width: 50 },
+    { header: 'Movimiento ID',      key: 'id',       width: 28 },
+  ];
+  styleHeader(wsPen);
+  for (const d of detalles.filter(d => d.estado === 'pendiente')) {
+    const pendientesLinks = d.links.filter(l => l.estado === 'sigue_pendiente' || l.estado === 'fuera_de_ventana');
+    const row = wsPen.addRow({
+      folio: d.folio ?? '', banco: d.banco ?? '', fecha: formatFecha(d.fecha),
+      deposito: d.deposito,
+      cxc: pendientesLinks.map(l => `${l.serie ?? ''}${l.folioExterno ?? ''} (${MOTIVO_LEGIBLE[l.estado] ?? l.estado})`).join(', '),
+      id: String(d.movementId),
+    });
+    row.eachCell(cell => { cell.fill = XLSX_WARN_FILL; });
+  }
+  wsPen.getColumn('deposito').numFmt = '#,##0.00';
+  if (wsPen.lastColumn) wsPen.autoFilter = { from: 'A1', to: wsPen.lastColumn.letter + '1' };
+
+  // ── Hoja 3: Errores ───────────────────────────────────────────────────────
+  const wsErr = wb.addWorksheet('Errores');
+  wsErr.columns = [
+    { header: 'Movimiento (folio)', key: 'folio',   width: 14 },
+    { header: 'Banco',              key: 'banco',   width: 14 },
+    { header: 'Fecha',              key: 'fecha',   width: 12 },
+    { header: 'CxC con error',      key: 'cxc',     width: 30 },
+    { header: 'Detalle del error',  key: 'detalle', width: 50 },
+    { header: 'Movimiento ID',      key: 'id',      width: 28 },
+  ];
+  styleHeader(wsErr);
+  for (const d of detalles.filter(d => d.estado === 'error')) {
+    const conError = d.links.filter(l => l.error);
+    const row = wsErr.addRow({
+      folio: d.folio ?? '', banco: d.banco ?? '', fecha: formatFecha(d.fecha),
+      cxc:     conError.map(l => `${l.serie ?? ''}${l.folioExterno ?? ''}`).join(', '),
+      detalle: conError.map(l => l.error).join(' | '),
+      id:      String(d.movementId),
+    });
+    row.eachCell(cell => { cell.fill = XLSX_ERR_FILL; });
+  }
+
+  return wb.xlsx.writeBuffer();
+}
+
+// GET resumen de la última corrida de "Recuperar folio fiscal" — hora de inicio/fin, status
+// y conteos de ESA corrida, combinados con el conteo EN VIVO de CxC pendientes de timbrar
+// (pedido explícito del usuario 2026-12-07: no quiere el número congelado de la mañana,
+// sino el total real al momento de consultar — nuevos movimientos importados/identificados
+// desde la corrida pueden haber cambiado el total). "hasReporte" avisa al frontend si ya
+// hay un documento guardado (puede no haber corrido nunca en este ambiente todavía).
+router.get('/sync-erp-kore/folio-fiscal/ultima-corrida', authenticate, permit('banks:admin'), asyncHandler(async (_req, res) => {
+  const [ultimaCorrida, pendientesEnVivo] = await Promise.all([
+    ErpFolioFiscalUltimaCorrida.findOne({}).lean(),
+    BankMovement.countDocuments({
+      erpLinks: { $elemMatch: { serie: { $ne: null }, folioExterno: { $ne: null }, folioFiscal: null } },
+    }),
+  ]);
+
+  res.json({
+    horaInicio:       ultimaCorrida?.horaInicio ?? null,
+    horaFin:          ultimaCorrida?.horaFin    ?? null,
+    status:           ultimaCorrida?.status     ?? null,
+    error:            ultimaCorrida?.error      ?? null,
+    total:            ultimaCorrida?.total        ?? 0,
+    actualizados:     ultimaCorrida?.actualizados ?? 0,
+    errores:          ultimaCorrida?.errores      ?? 0,
+    pendientesEnVivo,
+    hasReporte: Array.isArray(ultimaCorrida?.detalles) && ultimaCorrida.detalles.length > 0,
+  });
+}));
+
+// GET descarga el Excel de la última corrida persistida — a diferencia de
+// /sync-erp-kore/:jobId/report (arriba), NO depende de SYNC_JOBS/TTL: lee siempre del
+// documento único de ErpFolioFiscalUltimaCorrida, disponible aunque hayan pasado días.
+router.get('/sync-erp-kore/folio-fiscal/ultima-corrida/report', authenticate, permit('banks:admin'), asyncHandler(async (_req, res) => {
+  const ultimaCorrida = await ErpFolioFiscalUltimaCorrida.findOne({}).lean();
+  if (!ultimaCorrida || !ultimaCorrida.detalles?.length) {
+    return res.status(404).json({ error: 'Todavía no hay una corrida con reporte disponible.' });
+  }
+
+  const buffer = await _generarExcelFolioFiscal(ultimaCorrida.detalles);
+  const fecha  = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="recuperar-folio-fiscal-${fecha}.xlsx"`);
+  res.send(buffer);
+}));
+
 // GET reporte de una corrida — disponible solo mientras el job siga en memoria (SYNC_JOB_TTL).
 router.get('/sync-erp-kore/:jobId/report', authenticate, permit('banks:admin'), asyncHandler(async (req, res) => {
   const job = SYNC_JOBS.get(req.params.jobId);
@@ -4198,6 +4368,8 @@ async function runRecuperarFolioFiscalAutomatico() {
 
 router.runRecuperarFolioFiscalAutomatico = runRecuperarFolioFiscalAutomatico;
 router._recuperarFolioFiscalJob          = _recuperarFolioFiscalJob;
+router._guardarUltimaCorridaFolioFiscal  = _guardarUltimaCorridaFolioFiscal;
+router._generarExcelFolioFiscal          = _generarExcelFolioFiscal;
 // Exportados para test directo (conciliacion-manual-cxc-tags-identidad, PR2, gap de PR1) —
 // mismo criterio que _recuperarFolioFiscalJob arriba, ver
 // erp.routes.recuperarFolioFiscal.test.js.

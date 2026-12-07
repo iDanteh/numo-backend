@@ -45,7 +45,17 @@ describe('_ticketsConCobroYaContabilizado', () => {
     const r = await _ticketsConCobroYaContabilizado(new Set(['O0|261100672', 'B0|261100999']), { rfc: 'CCO011113663', fechaInicio: '2026-11-19' });
     expect([...r]).toEqual(['O0|261100672']);
     const [, opts] = sequelize.query.mock.calls[0];
-    expect(opts.replacements).toEqual({ fechaInicio: '2026-11-19', rfc: 'CCO011113663', pares: [['O0', '261100672'], ['B0', '261100999']] });
+    expect(opts.replacements).toEqual({ fechaInicio: '2026-11-19', rfc: 'CCO011113663', pares: [['O0', '261100672'], ['B0', '261100999']], etiquetaPendiente: 'COBRO-PENDIENTE-FACTURA' });
+  });
+
+  // Atzompa E0-261200304 (4-dic): el cobro del 3-dic solo estaba en la hoja
+  // informativa "Cobros pendientes de facturar" — no cuenta como contabilizado.
+  test('excluye las líneas COBRO-PENDIENTE-FACTURA (solo informativas)', async () => {
+    sequelize.query.mockResolvedValue([]);
+    await _ticketsConCobroYaContabilizado(new Set(['E0|261200304']), { rfc: 'CCO011113663', fechaInicio: '2026-12-04' });
+    const [sql, opts] = sequelize.query.mock.calls[0];
+    expect(sql).toContain("COALESCE(m.regla_nombre, '') <> :etiquetaPendiente");
+    expect(opts.replacements.etiquetaPendiente).toBe('COBRO-PENDIENTE-FACTURA');
   });
 
   test('si el día de la Factura Global ya no tiene el cobro (se regeneró), NO es refacturación', async () => {

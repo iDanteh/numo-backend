@@ -89,12 +89,49 @@ function makeHash(m) {
 }
 
 // ── Patrones que llevan status = 'otros' ─────────────────────────────────────
+// 2026-12-07 (pedido explícito del usuario): bank_rules deja de tener funcionalidad
+// real (el motor de categorización/cambio de estado queda solo para auditoría) — se
+// migran acá los patrones de 'otros' que hoy solo viven como reglas 'categorizar' con
+// estadoDestino:'otros' en esa tabla, para no perder esa clasificación cuando las
+// reglas dejen de aplicarse. Un solo lugar (este archivo) decide 'otros' de ahora en
+// más, en vez de repartirlo entre código y datos de bank_rules.
 const BBVA_OTROS = [
   /\bSQ\b/i,
   /traspaso\s+entre\s+cuentas\s+propias/i,
   /openmx/i,
+  // Comisión, IVA y venta de terminal punto de venta (TPV) — mismo regex ya usado
+  // más abajo para anular numeroAutorizacion (bug de dedup real 2026-10-19, ver
+  // comentario de esa guarda): "APLI TASA DE DES CREDITO"/"IVA TASA DE DESC
+  // CREDITO"/"VENTAS CREDITO", todas con "TERMINALES PUNTO DE VENTA" en el concepto.
+  /\bTERMINALES\s+PUNTO\s+DE\s+VENTA\b/i,
+  // Migrado de bank_rules (regla 'categorizar' "COMPENSACIONES", banco BBVA,
+  // condiciones OR, estadoDestino:'otros') — compensaciones y mora SPEI entre bancos,
+  // ruido de liquidación interbancaria, nunca un pago identificable de un cliente.
+  /\bCOMP\s+SPEI\b/i,
+  /\bCOMPENSACION\s+POR\s+RETRASO\b/i,
+  /\bMORA\s+SPEI\s+NORMABANXICO\b/i,
+  // Migrado de bank_rules (regla 'categorizar' "INTERESES GANADOS", banco BBVA,
+  // estadoDestino:'otros') — interés generado por el propio banco, no un pago de
+  // cliente.
+  /\bINTERESES\s+GANADOS\b/i,
+  // Débito periódico del programa de redondeo/donación de BBVA (pedido explícito
+  // del usuario, 2026-12-07) — mismo regex ya usado más arriba (bank.parser.js) para
+  // anular numeroAutorizacion (bug de dedup real 2026-10-02, ver esa guarda): nunca
+  // es un pago identificable de un cliente, es un cargo fijo del propio banco.
+  /\bFUNDACION\s+BBVA\s+MEXIC/i,
 ];
-const BANAMEX_OTROS = [/evopaymx/i];
+const BANAMEX_OTROS = [
+  /evopaymx/i,
+  // Migrado de bank_rules (regla 'categorizar' "COMPENSACIONES", banco Banamex,
+  // estadoDestino:'otros').
+  /\bPCOMP\b/i,
+];
+
+// NO migrado — regla 'categorizar' "MOVER OTROS" (BBVA, estadoDestino:'otros')
+// condiciona por "CUENTRAS PROPIAS" (sin la "A", no es una palabra real en español,
+// probable typo por "CUENTAS PROPIAS"). Nunca confirmado si matcheaba algo real en
+// producción — no se replica tal cual para no propagar un posible bug silencioso;
+// si el usuario confirma la intención real, agregar el patrón correcto acá.
 
 function isOtros(text, patterns) {
   if (!text) return false;
@@ -130,6 +167,18 @@ const CATEGORIAS = [
   // ── Cargos del banco (comisiones, notas de cargo) ─────────────────────────
   { label: 'Cargo bancario',
     re: /\b(comisi[oó]n|mantenimiento|anualidad|cargo\s+(mensual|fijo|por)|nota\s+de\s+cargo)\b/i },
+
+  // ── Ruido de liquidación/compensación interbancaria y programas propios del
+  //    banco (2026-12-07, pedido explícito del usuario) — nunca un pago
+  //    identificable de un cliente, así que nunca deberían quedar como
+  //    'Transferencia' genérica (ya qué "spei" los atraparía ahí primero) ni
+  //    sin categoría. Van ANTES de 'Transferencia' por eso mismo.
+  { label: 'Compensación bancaria',
+    re: /\b(comp\s+spei|compensaci[oó]n\s+por\s+retraso|mora\s+spei\s*normabanxico|pcomp)\b/i },
+  { label: 'Intereses bancarios',
+    re: /\bintereses?\s+ganados\b/i },
+  { label: 'Programa bancario (donativo/redondeo)',
+    re: /\bfundacion\s+bbva\s+mexic/i },
 
   // ── Servicios públicos y telecomunicaciones ───────────────────────────────
   { label: 'Pago de servicio',

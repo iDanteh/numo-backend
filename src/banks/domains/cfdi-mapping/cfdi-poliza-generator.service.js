@@ -1204,6 +1204,32 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
     facturasPorTicket.set(ticketKey, arr);
   }
 
+  // Ticket refacturado cuyo cobro ya va el día de su Factura Global (ver
+  // `_cobrosSinFacturaPorCentro`, caso Atzompa E0-261200304 2026-12-07): aquí,
+  // en el día de la factura nueva, su Cargo se oculta (`yaContabilizadoOtroDia`)
+  // aunque NUMO no la detecte como refacturación (NC CANCELACION de otro día).
+  const _diaRefDesde = diaGenDesde || [...diaCfdiPorClave.values()].filter(Boolean).sort()[0] || null;
+  const _diaRefHasta = diaGenHasta || [...diaCfdiPorClave.values()].filter(Boolean).sort().pop() || null;
+  let globalesPrevias = new Map();
+  if (_diaRefDesde && _diaRefHasta) {
+    const ini = new Date(`${_diaRefDesde}T00:00:00Z`); ini.setUTCDate(ini.getUTCDate() - 60);
+    globalesPrevias = await _globalesPorTicket({
+      tickets: new Set(resultadosAlmacen.filter(c => c.serieVenta && c.folioVenta).map(c => `${c.serieVenta}|${c.folioVenta}`)),
+      fechaInicio: ini.toISOString().slice(0, 10),
+      fechaFin: _diaRefHasta,
+    });
+  }
+  const _cobroYaEnGlobalPrevia = (cuenta, cobro, facturaKey, diaFactura) => {
+    const diaCobro = _diaMx(cobro.fecha);
+    if (!diaCobro || !diaFactura || diaCobro >= diaFactura) return false;
+    if (!_cobroVaAlDiaDeFactura(diaCobro, diaFactura)) return false;
+    if (cobro.claveCentro !== cuenta.serieVenta) return false;
+    const origen = (cobro.serieOrigen ?? '').toUpperCase();
+    if (origen !== 'CBT' && origen !== 'APS' && origen !== 'CCE' && !SERIES_CON_AUTH.includes(origen)) return false;
+    const fg = globalesPrevias.get(`${cuenta.serieVenta}|${cuenta.folioVenta}|${diaCobro}`);
+    return !!fg && `${fg.serie}|${fg.folio}` !== facturaKey;
+  };
+
   {
     for (const cuenta of resultadosAlmacen) {
       // `serieFactura`/`folioFactura` (2026-08-14, confirmado con datos
@@ -1470,8 +1496,9 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
             // Desde el corte del 1-nov, un cobro ANTERIOR a su factura se
             // contabiliza aquí (día de la factura) y ya no se oculta — ver
             // `FECHA_CORTE_COBRO_EN_DIA_FACTURA`.
-            yaContabilizadoOtroDia: !!(diaCfdi && diffDias !== null && diffDias > TOLERANCIA_DIAS_FACTURACION_DIFERIDA)
-              && !_cobroVaAlDiaDeFactura(_diaMx(cobro.fecha), diaCfdi),
+            yaContabilizadoOtroDia: (!!(diaCfdi && diffDias !== null && diffDias > TOLERANCIA_DIAS_FACTURACION_DIFERIDA)
+              && !_cobroVaAlDiaDeFactura(_diaMx(cobro.fecha), diaCfdi))
+              || _cobroYaEnGlobalPrevia(cuenta, cobro, key, diaCfdi),
           });
         }
       }
@@ -3154,6 +3181,10 @@ async function _foliosCancelacionDelDia({ rfc, ejercicio, periodo, fechaInicio, 
 // cruce, si el día anterior ya no lo tiene, el depósito sale el día de la
 // refactura. Cruce por `serie_venta_ticket`/`folio_venta_ticket` guardados
 // (ej. póliza 1749 Puerto Escondido 18-nov: O0|261100672 $8,220.49).
+// COBRO-PENDIENTE-FACTURA no cuenta (2026-12-07, caso Atzompa E0-261200304,
+// BBVA 063230 $25,225.86): es solo la hoja informativa del día del cobro, el
+// dinero se contabiliza el día de la factura — tomarlo como "ya contabilizado"
+// ocultaba el depósito en la refactura y no salía en ningún día.
 async function _ticketsConCobroYaContabilizado(claves, { rfc, fechaInicio }) {
   if (!claves.size || !fechaInicio) return new Set();
   const pares = [...claves].map(k => k.split('|'));
@@ -3167,8 +3198,9 @@ async function _ticketsConCobroYaContabilizado(claves, { rfc, fechaInicio }) {
         ${rfc ? 'AND p.rfc = :rfc' : ''}
         AND m.debe > 0
         AND COALESCE(m.tipo_origen, '') NOT ILIKE 'refacturaci%'
+        AND COALESCE(m.regla_nombre, '') <> :etiquetaPendiente
         AND (UPPER(m.serie_venta_ticket), m.folio_venta_ticket) IN (:pares)`,
-    { replacements: { fechaInicio, rfc, pares }, type: QueryTypes.SELECT },
+    { replacements: { fechaInicio, rfc, pares, etiquetaPendiente: ETIQUETA_COBRO_PENDIENTE_FACTURA }, type: QueryTypes.SELECT },
   );
   return new Set(rows.map(r => `${r.serie}|${r.folio}`));
 }
@@ -3350,6 +3382,11 @@ async function _cobrosSinFacturaPorCentro({ rfc, centro, fechaInicio, fechaFin }
     }
   }
 
+  const globalMismoDiaPorTicket = await _globalesPorTicket({
+    tickets: new Set((resultado ?? []).filter(c => c.serieVenta === centro && c.folioVenta).map(c => `${c.serieVenta}|${c.folioVenta}`)),
+    fechaInicio, fechaFin,
+  });
+
   const vistos = new Set();
   const porVenta = new Map(); // ventaKey -> [{ clave, monto }], mismo orden en que llegan los cobros
   for (const cuenta of resultado) {
@@ -3377,7 +3414,22 @@ async function _cobrosSinFacturaPorCentro({ rfc, centro, fechaInicio, fechaFin }
       // la confirmada: el respaldo por folio de ticket puede caer en un CFDI de
       // otro cliente con la misma numeración (ver `_facturaConfirmada`).
       const diaFacturaConfirmada = facturaKey && _facturaConfirmada(cuenta) ? (diaCfdiPorFolioFactura.get(facturaKey) ?? null) : null;
-      const pendienteFactura = _cobroVaAlDiaDeFactura(diaCobro, diaFacturaConfirmada);
+      let pendienteFactura = _cobroVaAlDiaDeFactura(diaCobro, diaFacturaConfirmada);
+      // Ticket refacturado (2026-12-07, caso Atzompa E0-261200304, BBVA 063230
+      // $25,225.86): estaba en la Factura Global E0-261200042 timbrada el MISMO
+      // día del cobro (3-dic); al día siguiente se sacó con NC CANCELACION y se
+      // facturó a GRUPO SINERGIA (E0-261200047). Kore re-liga el ticket a la
+      // factura nueva y ya no lo trae en el desglose de la global, así que el
+      // cobro quedaba "pendiente de facturar" para el 4-dic, donde la refactura
+      // lo oculta. Va el día de la global: ahí se cobró y se facturó.
+      let enGlobal = null;
+      if (pendienteFactura) {
+        const fg = globalMismoDiaPorTicket.get(`${ventaKey}|${diaCobro}`);
+        if (fg && `${fg.serie}|${fg.folio}` !== facturaKey) {
+          pendienteFactura = false;
+          enGlobal = `${fg.serie}-${fg.folio}`;
+        }
+      }
 
       if (facturaKey) {
         // PPD: su cobro es de Cobranza (CFDI de Pago), sin importar cuánto
@@ -3441,7 +3493,7 @@ async function _cobrosSinFacturaPorCentro({ rfc, centro, fechaInicio, fechaFin }
         const clave = (fp.claveSat ?? '').trim();
         if (!clave || monto <= 0) continue;
         if (!porVenta.has(ventaKey)) porVenta.set(ventaKey, []);
-        porVenta.get(ventaKey).push({ clave, monto, pendienteFactura, diaCobro });
+        porVenta.get(ventaKey).push({ clave, monto, pendienteFactura, diaCobro, enGlobal });
       }
     }
   }
@@ -3466,10 +3518,74 @@ async function _cobrosSinFacturaPorCentro({ rfc, centro, fechaInicio, fechaFin }
     const [ventaSerie, ventaFolio] = ventaKey.split('|');
     for (const r of renglones) {
       if (r.monto <= 0) continue;
-      detalle.push({ ventaSerie, ventaFolio, clave: r.clave, monto: Math.round(r.monto * 100) / 100, pendienteFactura: !!r.pendienteFactura, diaCobro: r.diaCobro ?? null });
+      detalle.push({ ventaSerie, ventaFolio, clave: r.clave, monto: Math.round(r.monto * 100) / 100, pendienteFactura: !!r.pendienteFactura, diaCobro: r.diaCobro ?? null, enGlobal: r.enGlobal ?? null });
     }
   }
   return detalle;
+}
+
+// Factura Global (ERP, `informacionGlobal`) de la MISMA sucursal que trae el
+// ticket en `documentosRelacionados`, por día propio del CFDI — clave
+// "SERIE|FOLIO_TICKET|AAAA-MM-DD" → { serie, folio } de la global. `tickets`:
+// claves "SERIE|FOLIO". Ver el caso de refacturación en
+// `_cobrosSinFacturaPorCentro` (día del cobro) y `_prefetchAjustesFacturaPropia`
+// (día de la refactura).
+async function _globalesPorTicket({ tickets, fechaInicio, fechaFin }) {
+  const mapa = new Map();
+  if (!tickets?.size || !fechaInicio || !fechaFin) return mapa;
+  const series = new Set();
+  const folios = new Set();
+  for (const k of tickets) {
+    const [serie, folio] = k.split('|');
+    if (serie && folio) { series.add(serie); folios.add(folio); }
+  }
+  if (!series.size) return mapa;
+  // `fecha` del ERP es la hora local guardada como UTC (ver `_diaCfdi`): un día
+  // de margen a cada lado y el filtro fino por `_diaCfdi`.
+  const desde = new Date(`${fechaInicio}T00:00:00Z`); desde.setUTCDate(desde.getUTCDate() - 1);
+  const hasta = new Date(`${fechaFin}T23:59:59.999Z`); hasta.setUTCDate(hasta.getUTCDate() + 1);
+  let docs = [];
+  try {
+    docs = await CFDI.find({
+      source: 'ERP',
+      serie: { $in: [...series] },
+      isActive: { $ne: false },
+      'informacionGlobal.mes': { $exists: true, $nin: [null, ''] },
+      fecha: { $gte: desde, $lte: hasta },
+      documentosRelacionados: { $elemMatch: { Serie: { $in: [...series] }, Folio: { $in: [...folios] } } },
+    }).select('serie folio fecha documentosRelacionados').lean();
+  } catch (err) {
+    const { logger } = require('../../../shared/utils/logger');
+    logger.warn(`[GlobalesPorTicket] Consulta de Facturas Globales falló (${err.message}), se omite.`);
+    return mapa;
+  }
+  // Global cancelada (2026-12-07, caso CEDIS A0-261113924 del 26-nov, cancelada
+  // en el SAT y reemitida el 27-nov como A0-261114493): no cuenta — el cobro
+  // va con la global vigente. Basta con que UNA copia (SAT o ERP, hay
+  // duplicados del ERP con estado distinto) diga Cancelado.
+  const canceladas = new Set();
+  if (docs?.length) {
+    try {
+      const pares = [...new Map(docs.map(d => [`${d.serie}|${d.folio}`, { serie: d.serie, folio: d.folio }])).values()];
+      const canc = await CFDI.find({ $or: pares, satStatus: 'Cancelado' }).select('serie folio').lean();
+      for (const c of canc ?? []) canceladas.add(`${c.serie}|${c.folio}`);
+    } catch (err) {
+      const { logger } = require('../../../shared/utils/logger');
+      logger.warn(`[GlobalesPorTicket] Consulta de globales canceladas falló (${err.message}), se omite.`);
+      return new Map();
+    }
+  }
+  for (const d of docs ?? []) {
+    if (canceladas.has(`${d.serie}|${d.folio}`)) continue;
+    const dia = _diaCfdi(d.fecha);
+    if (!dia || dia < fechaInicio || dia > fechaFin) continue;
+    for (const dr of d.documentosRelacionados ?? []) {
+      const k = `${dr.Serie}|${dr.Folio}`;
+      if (dr.Serie !== d.serie || !tickets.has(k)) continue;
+      mapa.set(`${k}|${dia}`, { serie: d.serie, folio: d.folio });
+    }
+  }
+  return mapa;
 }
 
 // Saldo a favor USADO en el día real del cobro cuando la factura que lo
@@ -5644,7 +5760,7 @@ async function generarPropuesta({ rfc, ejercicio, periodo, tipoPropuesta = 'D', 
       const cuentaDestinoSF = t.clave === '01' ? (cuentaMap[CODIGO_CUENTA_CAJA] ?? null) : (cuentaMap[CODIGO_CUENTA_BANCOS] ?? null);
       if (!cuentaDestinoSF || t.monto <= 0) continue;
       movimientosResult.push({
-        concepto:      `${t.pendienteFactura ? 'Cobro pendiente de facturar' : 'Cobros sin factura'} / ${t.ventaSerie}-${t.ventaFolio}`,
+        concepto:      `${t.pendienteFactura ? 'Cobro pendiente de facturar' : t.enGlobal ? `Cobro en Factura Global ${t.enGlobal}` : 'Cobros sin factura'} / ${t.ventaSerie}-${t.ventaFolio}`,
         serie:         null,
         centroCosto:   ccSinFacturaProp?.clave ?? null,
         centroCostoId: ccSinFacturaProp?.id    ?? null,
@@ -7555,7 +7671,7 @@ async function generarYGuardar({ rfc, ejercicio, periodo, tipoPropuesta = 'D', t
       const cuentaDestinoSFG = t.clave === '01' ? (cuentaMap[CODIGO_CUENTA_CAJA] ?? null) : (cuentaMap[CODIGO_CUENTA_BANCOS] ?? null);
       if (!cuentaDestinoSFG || t.monto <= 0) continue;
       todosLosMovimientos.push({
-        concepto:      `${t.pendienteFactura ? 'Cobro pendiente de facturar' : 'Cobros sin factura'} / ${t.ventaSerie}-${t.ventaFolio}`,
+        concepto:      `${t.pendienteFactura ? 'Cobro pendiente de facturar' : t.enGlobal ? `Cobro en Factura Global ${t.enGlobal}` : 'Cobros sin factura'} / ${t.ventaSerie}-${t.ventaFolio}`,
         serie:         null,
         centroCosto:   ccSinFacturaGuard?.clave ?? null,
         centroCostoId: ccSinFacturaGuard?.id    ?? null,

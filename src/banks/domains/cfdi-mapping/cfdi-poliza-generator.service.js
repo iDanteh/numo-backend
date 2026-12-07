@@ -898,6 +898,21 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
     if (!ticket || ticket.serie === 'OPA' || (ticket.serie === cfdi.serie && ticket.folio === cfdi.folio)) continue;
     ticketsPropioPorClave.set(`${cfdi.serie}|${cfdi.folio}`, ticket);
   }
+  // Factura Global: TODOS sus tickets, no solo el primero (2026-12-07, caso
+  // CEDIS A0-261114493 del 27-nov, 23 tickets: 19 cobrados el 26-nov y solo el
+  // primero, A0-261000318 $20,760.16, salía — los otros $246,554.93 quedaban en
+  // "Venta Sin Cobro"). Ver su uso abajo: solo valen si Kore confirma que la
+  // factura del ticket es esta misma global.
+  const ticketsGlobalPorClave = new Map(); // clave factura `serie|folio` -> Set `serie|folio` de tickets
+  for (const { cfdi } of candidatos) {
+    if (cfdi.metodoPago !== 'PUE' || !_esFacturaGlobalRefacturacion(cfdi, null)) continue;
+    const set = new Set(_extraerDocumentosRelacionados(cfdi)
+      .filter(t => t.serie === cfdi.serie && t.folio !== cfdi.folio)
+      .map(t => `${t.serie}|${t.folio}`));
+    if (set.size) ticketsGlobalPorClave.set(`${cfdi.serie}|${cfdi.folio}`, set);
+  }
+  const _esTicketDeSuGlobal = (c) => !!(c.serieFactura && c.folioFactura
+    && ticketsGlobalPorClave.get(`${c.serieFactura}|${c.folioFactura}`)?.has(`${c.serieVenta}|${c.folioVenta}`));
 
   const desglosePagoReal = new Map(); // `${serie}|${folio}` → [{ nombre, claveSat, monto }] (ABO/CPF/CFC — pago real de la venta)
   const puntosUsado = new Map();      // `${serie}|${folio}` → monto (solo CBT — redención de Club Tuberos, evento aparte)
@@ -1059,6 +1074,82 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
       resultadosSaldos.push(...rS);
     }
   }
+  // Tickets de una Factura Global cobrados otro día (ver `ticketsGlobalPorClave`):
+  // misma bandera, pero solo si Kore liga el ticket a ESA global
+  // (`serieFactura`/`folioFactura`) — una referencia "ruido" del docRel nunca
+  // coincide con la factura que Kore le asigna al ticket.
+  // `ticketsViaGlobal`: tickets que SOLO por este camino quedan sin límite de
+  // días — más abajo se revisa que su cobro de otro día no tenga ya Cargo en
+  // una póliza anterior (`diasYaContabilizadosGlobal`), para no duplicarlo.
+  const ticketsViaGlobal = new Set();
+  if (ticketsGlobalPorClave.size) {
+    for (const c of resultadosAlmacen) {
+      if (!_esTicketDeSuGlobal(c)) continue;
+      if (!c._viaTicketPropio) ticketsViaGlobal.add(`${c.serieVenta}|${c.folioVenta}`);
+      c._viaTicketPropio = true;
+    }
+    const yaPresentesG = new Set(resultadosAlmacen.map(c => `${c.serieVenta}|${c.folioVenta}`));
+    const yaPresentesSaldosG = new Set(resultadosSaldos.map(c => `${c.serieVenta}|${c.folioVenta}`));
+    const faltantesG = [...new Set([...ticketsGlobalPorClave.values()].flatMap(s => [...s]))]
+      .filter(k => !yaPresentesG.has(k))
+      .map(k => { const [serie, folio] = k.split('|'); return { serie, folio }; });
+    const LOTE = 150;
+    for (let i = 0; i < faltantesG.length; i += LOTE) {
+      const lote = faltantesG.slice(i, i + LOTE);
+      let rA = [];
+      let rS = [];
+      try {
+        [rA, rS] = await Promise.all([
+          obtenerDesglosesCobroAlmacen({ rfc, series: lote.map(t => t.serie), folios: lote.map(t => t.folio) }),
+          obtenerSaldosFavor({ rfc, series: lote.map(t => t.serie), folios: lote.map(t => t.folio) }),
+        ]);
+      } catch (err) {
+        const { logger } = require('../../../shared/utils/logger');
+        logger.warn(`[AjustesFacturaPropia] Tickets de Factura Global cobrados otro día: consulta falló (${err.message}), se omiten.`);
+        break;
+      }
+      const agregados = new Set();
+      for (const c of rA ?? []) {
+        if (!_esTicketDeSuGlobal(c)) continue;
+        const k = `${c.serieVenta}|${c.folioVenta}`;
+        c._viaTicketPropio = true;
+        resultadosAlmacen.push(c);
+        agregados.add(k);
+        ticketsViaGlobal.add(k);
+      }
+      // Su Saldo a Favor también (antes lo traía la verificación uno-a-uno de
+      // abajo, que ahora los salta por ya estar en `resultadosAlmacen`). Los
+      // no ligados a la global no se agregan: esa verificación los consulta
+      // completos (cobros + SF) como siempre.
+      for (const s of rS ?? []) {
+        const k = `${s.serieVenta}|${s.folioVenta}`;
+        if (!agregados.has(k) || yaPresentesSaldosG.has(k)) continue;
+        resultadosSaldos.push(s);
+      }
+    }
+  }
+  // Cobro de otro día de un ticket de `ticketsViaGlobal` que YA tiene Cargo en
+  // la póliza de ESE día (ej. la del día del cobro se generó cuando la global
+  // anterior todavía no estaba cancelada en el SAT): se oculta aquí, igual que
+  // `yaContabilizadoOtroDia`, para no contar el mismo dinero dos veces.
+  let diasYaContabilizadosGlobal = new Set();
+  if (ticketsViaGlobal.size && diaGenDesde) {
+    try {
+      diasYaContabilizadosGlobal = await _diasConCargoPorTicket(ticketsViaGlobal, { rfc, fechaInicio: diaGenDesde });
+    } catch (err) {
+      const { logger } = require('../../../shared/utils/logger');
+      logger.warn(`[AjustesFacturaPropia] Tickets de Factura Global: no se pudo revisar pólizas anteriores (${err.message}); sus cobros de otro día se ocultan para no duplicar.`);
+      diasYaContabilizadosGlobal = null; // null = no se sabe → ocultar
+    }
+  }
+  const _cobroGlobalYaContabilizado = (cuenta, cobro, diaFactura) => {
+    const k = `${cuenta.serieVenta}|${cuenta.folioVenta}`;
+    if (!ticketsViaGlobal.has(k)) return false;
+    const diaCobro = _diaMx(cobro.fecha);
+    if (!diaCobro || !diaFactura || diaCobro >= diaFactura) return false;
+    if (diasYaContabilizadosGlobal === null) return true;
+    return diasYaContabilizadosGlobal.has(`${String(cuenta.serieVenta).toUpperCase()}|${cuenta.folioVenta}|${diaCobro}`);
+  };
 
   // Verificación uno-a-uno de tickets "sin cobro" (2026-08-25, confirmado con
   // el usuario, caso real B0-260801256/$6,207.20; ampliado 2026-08-26 a
@@ -1498,7 +1589,8 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
             // `FECHA_CORTE_COBRO_EN_DIA_FACTURA`.
             yaContabilizadoOtroDia: (!!(diaCfdi && diffDias !== null && diffDias > TOLERANCIA_DIAS_FACTURACION_DIFERIDA)
               && !_cobroVaAlDiaDeFactura(_diaMx(cobro.fecha), diaCfdi))
-              || _cobroYaEnGlobalPrevia(cuenta, cobro, key, diaCfdi),
+              || _cobroYaEnGlobalPrevia(cuenta, cobro, key, diaCfdi)
+              || _cobroGlobalYaContabilizado(cuenta, cobro, diaCfdi),
           });
         }
       }
@@ -3209,6 +3301,31 @@ async function _ticketsConCobroYaContabilizado(claves, { rfc, fechaInicio }) {
     { replacements: { fechaInicio, rfc, pares, etiquetaPendiente: ETIQUETA_COBRO_PENDIENTE_FACTURA }, type: QueryTypes.SELECT },
   );
   return new Set(rows.map(r => `${r.serie}|${r.folio}`));
+}
+
+// Días (anteriores a `fechaInicio`) en que cada ticket ya tiene Cargo en una
+// póliza de Ingreso vigente — mismo criterio que `_ticketsConCobroYaContabilizado`,
+// pero con el día de la póliza: `SERIE|FOLIO|AAAA-MM-DD` (2026-12-08, tickets
+// de Factura Global cobrados otro día, CEDIS A0-261114493).
+async function _diasConCargoPorTicket(claves, { rfc, fechaInicio }) {
+  if (!claves.size || !fechaInicio) return new Set();
+  const pares = [...claves].map(k => { const [s, f] = k.split('|'); return [String(s).toUpperCase(), f]; });
+  const rows = await sequelize.query(
+    `SELECT DISTINCT UPPER(m.serie_venta_ticket) AS serie, m.folio_venta_ticket AS folio,
+            TO_CHAR(p.fecha, 'YYYY-MM-DD') AS dia
+       FROM poliza_movimientos m
+       JOIN polizas p ON p.id = m.poliza_id
+      WHERE p.tipo = 'I'
+        AND p.estado <> 'cancelada'
+        AND p.fecha < :fechaInicio
+        ${rfc ? 'AND p.rfc = :rfc' : ''}
+        AND m.debe > 0
+        AND COALESCE(m.tipo_origen, '') NOT ILIKE 'refacturaci%'
+        AND COALESCE(m.regla_nombre, '') NOT IN (:etiquetas)
+        AND (UPPER(m.serie_venta_ticket), m.folio_venta_ticket) IN (:pares)`,
+    { replacements: { fechaInicio, rfc, pares, etiquetas: [ETIQUETA_COBRO_PENDIENTE_FACTURA, 'COBRO-DIA-REAL' /* ETIQUETA_COBRO_YA_CONTABILIZADO de cfdi-mapping.service.js */] }, type: QueryTypes.SELECT },
+  );
+  return new Set(rows.map(r => `${r.serie}|${r.folio}|${r.dia}`));
 }
 
 // Busca facturas tipo I canceladas en SAT (dentro del mismo rango de uuids

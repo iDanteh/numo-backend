@@ -1316,12 +1316,32 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     const ops = batch.map((m) => ({
       updateOne: {
         filter: { hash: m.hash },
-        // `status: 'nuevo'` explícito (bug real 2026-12-01) — este bulkWrite es una
-        // operación nativa de Mongo, NO pasa por los defaults del schema de Mongoose.
-        // Sin esto, el documento se insertaba SIN el campo `status` (no con el valor
-        // 'nuevo'), y cualquier filtro status:'nuevo' (listMovements, dashboard, etc.)
-        // no lo encontraba porque el campo no existía, no porque valiera otra cosa.
-        update: { $setOnInsert: { ...m, categoria: null, uploadedBy: userId, isActive: true, status: 'nuevo' } },
+        // `status` explícito (bug real 2026-12-01) — este bulkWrite es una operación
+        // nativa de Mongo, NO pasa por los defaults del schema de Mongoose. Sin esto, el
+        // documento se insertaba SIN el campo `status` (no con ningún valor), y cualquier
+        // filtro status:'nuevo' (listMovements, dashboard, etc.) no lo encontraba porque
+        // el campo no existía, no porque valiera otra cosa.
+        //
+        // BUG REAL 2026-12-07 (reportado por el usuario): el fix de arriba ponía un literal
+        // fijo `status: 'nuevo'` DESPUÉS de `...m` en el mismo objeto — en JS, la clave que
+        // aparece después siempre gana, así que pisaba el `status: 'otros'` que el parser
+        // (bank.parser.js#isOtros/BBVA_OTROS/BANAMEX_OTROS) ya había resuelto por patrones
+        // propios de concepto (ej. BBVA: `/\bSQ\b/i`), totalmente independientes de
+        // bank_rules. Un movimiento BBVA con "SQ" en el concepto (SPEI entre bancos, ruido
+        // de compensación) quedaba en 'nuevo' en vez de 'otros' — y el cron tampoco lo
+        // corregía después, porque hoy no hay ninguna regla `cambiar_estado` configurada que
+        // lo reclasifique. Fix: respetar `m.status` cuando el parser YA resolvió 'otros'
+        // (mismo criterio que el resto de esta feature: solo 'otros' se aplica de
+        // inmediato), 'nuevo' en cualquier otro caso — sin depender de bank_rules.
+        update: {
+          $setOnInsert: {
+            ...m,
+            categoria:  null,
+            uploadedBy: userId,
+            isActive:   true,
+            status:     m.status === 'otros' ? 'otros' : 'nuevo',
+          },
+        },
         upsert: true,
       },
     }));

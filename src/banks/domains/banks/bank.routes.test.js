@@ -1603,7 +1603,7 @@ describe('GET /movements', () => {
       .query({ search: '1234' });
 
     const args = service.listMovements.mock.calls[0][0];
-    expect(args.status).toBe('no_identificado,reclasificado,identificado');
+    expect(args.status).toBe('no_identificado,reclasificado,nuevo,identificado');
   });
 
   test('sin status NI search, con banks:cobranza:identificados:all: el default NO cambia (sigue sin identificado)', async () => {
@@ -1612,7 +1612,7 @@ describe('GET /movements', () => {
     await request(app).get('/movements').set('x-test-permissions', OKPERMS);
 
     const args = service.listMovements.mock.calls[0][0];
-    expect(args.status).toBe('no_identificado,reclasificado');
+    expect(args.status).toBe('no_identificado,reclasificado,nuevo');
   });
 
   test('sin el permiso nuevo (scope OWN), con search: el default NO se ensancha (sigue sin identificado)', async () => {
@@ -1622,7 +1622,29 @@ describe('GET /movements', () => {
       .query({ search: '1234' });
 
     const args = service.listMovements.mock.calls[0][0];
-    expect(args.status).toBe('no_identificado,reclasificado');
+    expect(args.status).toBe('no_identificado,reclasificado,nuevo');
+  });
+
+  // Bug real (2026-12-08, reportado por el usuario): cobranza (scope OWN, sin ningún permiso
+  // extra) no podía encontrar depósitos recién importados en status 'nuevo' — ni con el
+  // buscador global (sin status explícito, cae en el default) ni filtrando explícitamente
+  // 'Nuevo' desde la pestaña Estatus. Este caso cubre el default; el explícito ya funcionaba
+  // (no hay bloqueo de 'nuevo' como el de 'otros') y queda cubierto por el caso general.
+  test('scope OWN sin status explícito: el default incluye nuevo (bug real cobranza no veía recién importados)', async () => {
+    await request(app).get('/movements').set('x-test-permissions', OKPERMS);
+
+    const args = service.listMovements.mock.calls[0][0];
+    expect(args.status).toBe('no_identificado,reclasificado,nuevo');
+  });
+
+  test('scope OWN con status=nuevo explícito: se respeta tal cual (no hay bloqueo como con "otros")', async () => {
+    await request(app)
+      .get('/movements')
+      .set('x-test-permissions', OKPERMS)
+      .query({ status: 'nuevo' });
+
+    const args = service.listMovements.mock.calls[0][0];
+    expect(args.status).toBe('nuevo');
   });
 
   test('con banks:cobranza:identificados:all pero status=otros: sigue vacío (el permiso nuevo NO desbloquea otros)', async () => {

@@ -60,6 +60,16 @@ function isBBVAPseudoAuth(banco, auth) {
   return !/\d/.test(trimmed);
 }
 
+// Helper centralizado: true si `auth` es un identificador de autorización real
+// (no vacío y no pseudo-auth BBVA). El patrón `auth && !isBBVAPseudoAuth(banco,
+// auth)` se repetía inline en buildSoftEnrich(), matchPorReferencia(),
+// matchSoft() y en bank.service.js#importFile() (Capas 1a/1c) — centralizado
+// acá para evitar que una copia quede desincronizada de las demás (bug real de
+// producción histórico por esta regla duplicada).
+function tieneAuthReal(banco, auth) {
+  return !!auth && !isBBVAPseudoAuth(banco, auth);
+}
+
 // Compara dos números de autorización ignorando ceros iniciales en los numéricos
 // y usando coincidencia exacta para los alfanuméricos.
 // Evita el bug de parseInt("ALPHA", 10) === NaN donde NaN !== NaN es siempre true,
@@ -79,8 +89,7 @@ function buildSoftEnrich(inc, cand) {
   const enrich = {};
   const existingAuthIsPseudo = isBBVAPseudoAuth(cand.banco, cand.numeroAutorizacion);
   if (
-    inc.numeroAutorizacion &&
-    !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion) &&
+    tieneAuthReal(inc.banco, inc.numeroAutorizacion) &&
     (!cand.numeroAutorizacion || existingAuthIsPseudo)
   ) {
     enrich.numeroAutorizacion = inc.numeroAutorizacion;
@@ -105,6 +114,24 @@ const BNET_RE = /\bBNET\s+0*(\d+)/i;
 // valida la ventana de fecha (eso ya lo filtró la query).
 const CROSS_DATE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
+// Tolerancia de importe/saldo (±1 centavo) para evitar falsos negativos por
+// punto flotante. Usada por montoIgual() (depósito y retiro) y por los
+// chequeos de saldo exacto de matchSoft() (Capa 1d) y matchCrossDate() (Capa 1e).
+const AMOUNT_TOLERANCE = 0.01;
+
+// Umbral mínimo de texto compartido (prefijo/sufijo) para conceptoComparte()
+// en Capa 1d (matchSoft). Exige 20 caracteres porque en esta capa SÍ puede
+// haber otro movimiento distinto con el mismo saldo+importe (no hay ventana
+// de fecha reducida de por medio) — un umbral alto reduce falsos positivos.
+const CONCEPTO_MIN_LEN_SOFT = 20;
+
+// Umbral mínimo de texto compartido (prefijo/sufijo) para conceptoComparte()
+// en Capa 1e (matchCrossDate). Umbral menor que el de Capa 1d (20) para cubrir
+// conceptos cortos pero descriptivos como "DEPOSITO EN EFECTIVO" (20 chars
+// exactos) — aceptable acá porque 1e ya exige mismo saldo exacto y el caller
+// (bank.service.js#importFile) ya acotó la ventana de fecha a ±7 días.
+const CONCEPTO_MIN_LEN_CROSSDATE = 10;
+
 // ── Helpers genéricos de comparación ─────────────────────────────────────────
 
 /**
@@ -119,8 +146,8 @@ const CROSS_DATE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  */
 function montoIgual(a, b, { permitirExistenteSinMonto = false } = {}) {
   const base =
-    (a.deposito != null && b.deposito != null && Math.abs(a.deposito - b.deposito) < 0.01) ||
-    (a.retiro   != null && b.retiro   != null && Math.abs(a.retiro   - b.retiro  ) < 0.01);
+    (a.deposito != null && b.deposito != null && Math.abs(a.deposito - b.deposito) < AMOUNT_TOLERANCE) ||
+    (a.retiro   != null && b.retiro   != null && Math.abs(a.retiro   - b.retiro  ) < AMOUNT_TOLERANCE);
   if (base) return true;
   if (
     permitirExistenteSinMonto &&
@@ -169,8 +196,8 @@ function matchPorReferencia(inc, ex) {
   // referenciaNumerica puede ser código de sucursal/ruta (no ID de transacción).
   // Si ambos lados tienen numeroAutorizacion real, debe coincidir; de lo contrario
   // dos transacciones distintas con misma ref+monto serían tratadas como duplicado.
-  const incomingHasAuth = inc.numeroAutorizacion && !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion);
-  const existingHasAuth = ex.numeroAutorizacion && !isBBVAPseudoAuth(ex.banco, ex.numeroAutorizacion);
+  const incomingHasAuth = tieneAuthReal(inc.banco, inc.numeroAutorizacion);
+  const existingHasAuth = tieneAuthReal(ex.banco, ex.numeroAutorizacion);
   if (incomingHasAuth && existingHasAuth) {
     return authMatch(inc.numeroAutorizacion, ex.numeroAutorizacion);
   }
@@ -200,8 +227,8 @@ function matchSoft(inc, cand) {
       // compartido entre múltiples pagos al mismo destinatario, NO un ID único
       // de transacción. Si ambos lados tienen auth real y distinto, el BNET es
       // cuenta destino; dejar pasar al chequeo de saldo que los distinguirá.
-      const incRealAuth = inc.numeroAutorizacion && !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion);
-      const cndRealAuth = cand.numeroAutorizacion && !isBBVAPseudoAuth(cand.banco, cand.numeroAutorizacion);
+      const incRealAuth = tieneAuthReal(inc.banco, inc.numeroAutorizacion);
+      const cndRealAuth = tieneAuthReal(cand.banco, cand.numeroAutorizacion);
       const authsDiffer = incRealAuth && cndRealAuth && !authMatch(inc.numeroAutorizacion, cand.numeroAutorizacion);
       if (!authsDiffer) return 'bnet';
       // authsDiffer=true → BNET es cuenta destino, no ID de transacción.
@@ -214,8 +241,7 @@ function matchSoft(inc, cand) {
   // no trae saldo (archivos de terceros o re-exportaciones sin columna de saldo).
   if (inc.banco === 'Banamex' && inc.saldo == null) {
     if (
-      inc.numeroAutorizacion &&
-      !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion) &&
+      tieneAuthReal(inc.banco, inc.numeroAutorizacion) &&
       cand.numeroAutorizacion &&
       authMatch(inc.numeroAutorizacion, cand.numeroAutorizacion)
     ) {
@@ -228,7 +254,7 @@ function matchSoft(inc, cand) {
   }
 
   // 2b. El saldo debe coincidir exactamente (±0.01).
-  const saldoOk = inc.saldo != null && cand.saldo != null && Math.abs(inc.saldo - cand.saldo) < 0.01;
+  const saldoOk = inc.saldo != null && cand.saldo != null && Math.abs(inc.saldo - cand.saldo) < AMOUNT_TOLERANCE;
   if (!saldoOk) return null;
 
   // BBVA: banco+fecha+monto+saldo iguales → mismo movimiento, sin verificar
@@ -236,8 +262,8 @@ function matchSoft(inc, cand) {
   // distintos según el tipo de estado de cuenta descargado).
   if (inc.banco === 'BBVA') return 'bbva-saldo';
 
-  // 3. El concepto debe compartir texto significativo (mín. 20 chars).
-  return conceptoComparte(inc.concepto, cand.concepto, 20) ? 'concepto' : null;
+  // 3. El concepto debe compartir texto significativo.
+  return conceptoComparte(inc.concepto, cand.concepto, CONCEPTO_MIN_LEN_SOFT) ? 'concepto' : null;
 }
 
 // ── Capa 1e: cross-date dedup (banco + saldo + importe, sin restricción de fecha) ─
@@ -250,19 +276,28 @@ function matchSoft(inc, cand) {
 // caller (bank.service.js#importFile), no acá.
 function matchCrossDate(inc, ex) {
   if (inc.banco !== ex.banco) return false;
-  const saldoMatch = Math.abs(inc.saldo - ex.saldo) < 0.01;
+  const saldoMatch = Math.abs(inc.saldo - ex.saldo) < AMOUNT_TOLERANCE;
   if (!saldoMatch) return false;
   if (!montoIgual(inc, ex)) return false;
   // BBVA cross-date: saldo+monto suficiente sin verificar concepto (misma
   // lógica que Capa 1d — BBVA usa formatos de texto incompatibles).
   if (inc.banco === 'BBVA') return true;
-  // Concepto: prefijo o sufijo común (mín. 10 chars). Umbral menor que Capa 1d
-  // (20) para cubrir conceptos cortos pero descriptivos como "DEPOSITO EN
-  // EFECTIVO" (20 chars exactos).
-  return conceptoComparte(inc.concepto, ex.concepto, 10);
+  // Concepto: prefijo o sufijo común.
+  return conceptoComparte(inc.concepto, ex.concepto, CONCEPTO_MIN_LEN_CROSSDATE);
 }
 
 // ── Cascade unificado (Fase 4: orquestador de Conciliación Real) ───────────
+
+// Códigos de capa que retorna evaluarCandidato(), nombrados según el orden de
+// evaluación de la cascada (1a-1e) ya documentado arriba de cada función.
+const MATCH_LAYER = {
+  HASH:       '1a', // hash idéntico
+  AUTH:       '1b', // matchPorAuth (numeroAutorizacion)
+  REFERENCIA: '1c', // matchPorReferencia (referenciaNumerica)
+  SOFT:       '1d', // matchSoft (saldo/concepto/BNET)
+  CROSS_DATE: '1e', // matchCrossDate (saldo+monto sin ventana de fecha)
+};
+
 /**
  * Evalúa una línea de estado de cuenta real contra un candidato (BankMovement)
  * en orden de capas 1a-1e y retorna la primera que coincide, o null si
@@ -277,21 +312,21 @@ function matchCrossDate(inc, ex) {
 function evaluarCandidato(linea, cand) {
   // 1a: hash idéntico (mismo criterio de dedup exacto que usa importFile()
   // antes de reservar secuenciales).
-  if (linea.hash && cand.hash && linea.hash === cand.hash) return '1a';
+  if (linea.hash && cand.hash && linea.hash === cand.hash) return MATCH_LAYER.HASH;
 
   if (
     linea.numeroAutorizacion &&
     !isBBVAPseudoAuth(linea.banco, linea.numeroAutorizacion) &&
     matchPorAuth(linea, cand)
-  ) return '1b';
+  ) return MATCH_LAYER.AUTH;
 
   if (
     linea.referenciaNumerica &&
     linea.referenciaNumerica !== '0' &&
     matchPorReferencia(linea, cand)
-  ) return '1c';
+  ) return MATCH_LAYER.REFERENCIA;
 
-  if (matchSoft(linea, cand)) return '1d';
+  if (matchSoft(linea, cand)) return MATCH_LAYER.SOFT;
 
   if (
     !linea.numeroAutorizacion &&
@@ -299,7 +334,7 @@ function evaluarCandidato(linea, cand) {
     linea.saldo != null &&
     (linea.deposito != null || linea.retiro != null) &&
     matchCrossDate(linea, cand)
-  ) return '1e';
+  ) return MATCH_LAYER.CROSS_DATE;
 
   return null;
 }
@@ -308,8 +343,13 @@ module.exports = {
   BBVA_PSEUDO_AUTH_RE,
   BNET_RE,
   CROSS_DATE_WINDOW_MS,
+  AMOUNT_TOLERANCE,
+  CONCEPTO_MIN_LEN_SOFT,
+  CONCEPTO_MIN_LEN_CROSSDATE,
+  MATCH_LAYER,
   isBBVAPseudoAuth,
   authMatch,
+  tieneAuthReal,
   buildSoftEnrich,
   montoIgual,
   conceptoComparte,

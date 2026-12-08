@@ -55,6 +55,7 @@ const BANK_PREFIX = {
 // comportamiento — ver bank-match.predicates.js / erp-cuadre.util.js).
 const {
   isBBVAPseudoAuth,
+  tieneAuthReal,
   buildSoftEnrich,
   matchPorAuth,
   matchPorReferencia,
@@ -781,8 +782,7 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     // y el reimport trae un valor real (no pseudo-auth BBVA).
     const existingAuthIsPseudo = isBBVAPseudoAuth(ex.banco, ex.numeroAutorizacion);
     if (
-      inc.numeroAutorizacion &&
-      !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion) &&
+      tieneAuthReal(inc.banco, inc.numeroAutorizacion) &&
       (!ex.numeroAutorizacion || existingAuthIsPseudo)
     ) {
       enrich.numeroAutorizacion = inc.numeroAutorizacion;
@@ -910,8 +910,7 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
       // Enriquecer numeroAutorizacion si el reimport la trae y el existente no la tiene
       const existingAuthIsPseudo = isBBVAPseudoAuth(existing.banco, existing.numeroAutorizacion);
       if (
-        incoming.numeroAutorizacion &&
-        !isBBVAPseudoAuth(incoming.banco, incoming.numeroAutorizacion) &&
+        tieneAuthReal(incoming.banco, incoming.numeroAutorizacion) &&
         (!existing.numeroAutorizacion || existingAuthIsPseudo)
       ) {
         enrichmentUpdates.push({ _id: existing._id, $set: { numeroAutorizacion: incoming.numeroAutorizacion }, via: 'capa1c' });

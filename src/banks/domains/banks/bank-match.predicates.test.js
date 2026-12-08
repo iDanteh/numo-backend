@@ -9,6 +9,7 @@
 // evaluarCandidato() pensado para el futuro orquestador (Fase 4).
 
 const {
+  MATCH_LAYER,
   isBBVAPseudoAuth,
   authMatch,
   buildSoftEnrich,
@@ -51,6 +52,12 @@ describe('isBBVAPseudoAuth / authMatch / buildSoftEnrich (movidas verbatim)', ()
     const inc = { banco: 'BBVA', numeroAutorizacion: 'BNET', referenciaNumerica: null };
     const cand = { banco: 'BBVA', numeroAutorizacion: null, referenciaNumerica: null };
     expect(buildSoftEnrich(inc, cand)).toBeNull();
+  });
+
+  test('buildSoftEnrich sobrescribe pseudo-auth existente (BNET) con el auth real del entrante', () => {
+    const inc = { banco: 'BBVA', numeroAutorizacion: '1234567', referenciaNumerica: null };
+    const cand = { banco: 'BBVA', numeroAutorizacion: 'BNET', referenciaNumerica: null };
+    expect(buildSoftEnrich(inc, cand)).toEqual({ numeroAutorizacion: '1234567' });
   });
 });
 
@@ -262,48 +269,56 @@ describe('matchCrossDate (Capa 1e)', () => {
 });
 
 describe('evaluarCandidato (cascade unificado 1a-1e, Fase 4)', () => {
-  test('hash idéntico -> "1a" aunque también calificaría para otra capa', () => {
+  test('hash idéntico -> MATCH_LAYER.HASH aunque también calificaría para otra capa', () => {
     const linea = { hash: 'abc', banco: 'BBVA', numeroAutorizacion: '111', deposito: 100 };
     const cand  = { hash: 'abc', banco: 'BBVA', numeroAutorizacion: '111', deposito: 100 };
-    expect(evaluarCandidato(linea, cand)).toBe('1a');
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.HASH);
   });
 
-  test('sin hash compartido, con auth real coincidente -> "1b"', () => {
+  test('sin hash compartido, con auth real coincidente -> MATCH_LAYER.AUTH', () => {
     const linea = { hash: 'x', banco: 'BBVA', numeroAutorizacion: '111', deposito: 100 };
     const cand  = { hash: 'y', banco: 'BBVA', numeroAutorizacion: '111', deposito: 100 };
-    expect(evaluarCandidato(linea, cand)).toBe('1b');
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.AUTH);
   });
 
   test('auth pseudo (BNET) no habilita 1b -> cae a capas siguientes', () => {
     const linea = { hash: 'x', banco: 'BBVA', numeroAutorizacion: 'BNET', referenciaNumerica: '999', deposito: 100 };
     const cand  = { hash: 'y', banco: 'BBVA', numeroAutorizacion: 'BNET', referenciaNumerica: '999', deposito: 100 };
-    expect(evaluarCandidato(linea, cand)).toBe('1c');
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.REFERENCIA);
   });
 
-  test('sin auth, con referenciaNumerica coincidente -> "1c"', () => {
+  test('sin auth, con referenciaNumerica coincidente -> MATCH_LAYER.REFERENCIA', () => {
     const linea = { hash: 'x', banco: 'Banamex', referenciaNumerica: '12345', deposito: 100 };
     const cand  = { hash: 'y', banco: 'Banamex', referenciaNumerica: '12345', deposito: 100 };
-    expect(evaluarCandidato(linea, cand)).toBe('1c');
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.REFERENCIA);
   });
 
   test('referenciaNumerica "0" (placeholder) no habilita 1c -> cae a 1d/1e', () => {
     const linea = { hash: 'x', banco: 'BBVA', referenciaNumerica: '0', deposito: 100, saldo: 500, concepto: 'DEPOSITO EFECTIVO PRACTIC XYZ' };
     const cand  = { hash: 'y', banco: 'BBVA', referenciaNumerica: '0', deposito: 100, saldo: 500, concepto: 'DEPOSITO EFECTIVO PRACTIC ABC' };
-    expect(evaluarCandidato(linea, cand)).toBe('1d');
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.SOFT);
   });
 
-  test('sin auth ni referencia, match por saldo+concepto -> "1d"', () => {
+  test('sin auth ni referencia, match por saldo+concepto -> MATCH_LAYER.SOFT', () => {
     const linea = { hash: 'x', banco: 'BBVA', deposito: 100, saldo: 500 };
     const cand  = { hash: 'y', banco: 'BBVA', deposito: 100, saldo: 500 };
-    expect(evaluarCandidato(linea, cand)).toBe('1d');
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.SOFT);
   });
 
-  test('sin auth, sin referencia, sin match de saldo exacto (1d falla) -> "1e" vía cross-date', () => {
+  test('sin auth, sin referencia, sin match de saldo exacto (1d y 1e fallan por tolerancia) -> null', () => {
     const linea = { hash: 'x', banco: 'BBVA', deposito: 100, saldo: 500 };
     const cand  = { hash: 'y', banco: 'BBVA', deposito: 100, saldo: 500.5 };
     // 1d exige saldo ±0.01 exacto (500 vs 500.5 no coincide) y matchCrossDate
     // tampoco (misma tolerancia de saldo) -> termina en null, no en 1e.
     expect(evaluarCandidato(linea, cand)).toBeNull();
+  });
+
+  test('sin auth, sin referencia, saldo exacto, concepto entre 10-19 chars (falla 1d, cumple 1e) -> MATCH_LAYER.CROSS_DATE', () => {
+    const linea = { hash: 'x', banco: 'Banamex', deposito: 100, saldo: 500, concepto: 'DEPOSITO EFECTIVO SUCURSAL CENTRO MX' };
+    const cand  = { hash: 'y', banco: 'Banamex', deposito: 100, saldo: 500, concepto: 'DEPOSITO EFECTIVO' };
+    // Concepto compartido (prefijo exacto, 17 chars): < 20 (umbral de 1d,
+    // matchSoft falla) pero >= 10 (umbral de 1e, matchCrossDate pasa).
+    expect(evaluarCandidato(linea, cand)).toBe(MATCH_LAYER.CROSS_DATE);
   });
 
   test('ningún candidato matchea -> null', () => {

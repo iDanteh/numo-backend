@@ -40,11 +40,21 @@ const router = express.Router();
  * Limita a depósitos; el comportamiento sobre los identificados depende del `scope`
  * declarado en rbac.js para el rol del usuario.
  *
- * Statuses visibles sin filtro explícito (default): no_identificado + reclasificado.
+ * Statuses visibles sin filtro explícito (default): no_identificado + reclasificado + nuevo.
  * Statuses bloqueados para roles restringidos: 'otros'.
  *
  * NOTA DE ESCALA: al agregar un nuevo status, evalúa si debe aparecer en DEFAULT_STATUSES
  * y si requiere un bloque explícito aquí (como 'otros' y 'identificado').
+ *
+ * Bug real (2026-12-08, reportado por el usuario): 'nuevo' (Conciliación Bancaria Fase 1,
+ * 2026-12-01) es el status real de un depósito recién importado hasta que el cron lo
+ * reclasifica (ver BankMovement.model.js y bankNuevoReclasificacionCron.js) — quedó fuera de
+ * este default al introducirse, así que un rol restringido (p.ej. cobranza) no podía
+ * encontrar depósitos 'nuevo' ni con el buscador de la pestaña Estatus (que sí los lista como
+ * opción, ver banks.component.ts#statusOptions) ni con el buscador global
+ * (_wireGlobalSearch, que nunca manda `status` explícito y cae en este default). El filtro
+ * explícito status=nuevo ya funcionaba (no hay bloqueo específico abajo, a diferencia de
+ * 'otros'); el hueco era solo este default.
  *
  * @param {object} query               - query params originales
  * @param {string} userId              - auth0 sub del usuario
@@ -53,7 +63,7 @@ const router = express.Router();
  * @param {boolean} [opts.forExport]   - en export 'otros' → cae en default en vez de vacío
  * @returns {{ query: object, empty: boolean }}
  */
-const RESTRICTED_DEFAULT_STATUSES = 'no_identificado,reclasificado';
+const RESTRICTED_DEFAULT_STATUSES = 'no_identificado,reclasificado,nuevo';
 
 /**
  * Ve movimientos ocultos-por-rol (regla 'ocultar' con ocultarRoles) sin necesitar

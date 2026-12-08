@@ -13,10 +13,19 @@
 jest.mock('./BankMovement.model');
 jest.mock('../../shared/socket');
 jest.mock('./drive-fichas.service');
+// deleteFicha() pasa por _resolverStatusGraciaNuevo() desde 2026-12-08 (ver
+// bank.service.graciaNuevo.test.js) — sin estos 2 mocks, getValue() real explota buscando
+// CONFIG_MASTER_KEY/la fila de Mongo. Ninguno de los fakeMov de este archivo trae `createdAt`
+// (queda undefined), así que SIEMPRE cae a la rama "gracia vencida"; con bank-rule.repository
+// devolviendo [] (sin reglas), el resultado es 'no_identificado', igual que antes del fix.
+jest.mock('../../../shared/services/global-config.service', () => ({ getValue: jest.fn() }));
+jest.mock('./repositories/bank-rule.repository');
 
 const BankMovement = require('./BankMovement.model');
 const { emitToBanco, emitToAll } = require('../../shared/socket');
 const { subirImagenFicha, eliminarImagenFicha, descargarImagenFicha } = require('./drive-fichas.service');
+const globalConfigService = require('../../../shared/services/global-config.service');
+const bankRuleRepo = require('./repositories/bank-rule.repository');
 const bankService = require('./bank.service');
 
 function fakeMov(overrides = {}) {
@@ -36,6 +45,8 @@ const USER = { _id: 'user-1', nombre: 'Ana', role: 'contabilidad' };
 
 beforeEach(() => {
   jest.clearAllMocks();
+  globalConfigService.getValue.mockResolvedValue('2');
+  bankRuleRepo.listByBanco = jest.fn().mockResolvedValue([]);
 });
 
 describe('setFicha', () => {

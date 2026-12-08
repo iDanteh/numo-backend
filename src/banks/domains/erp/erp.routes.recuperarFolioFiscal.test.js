@@ -46,6 +46,12 @@ jest.mock('./caja-transferencia-descartar-manual.service', () => ({ descartarMan
 jest.mock('./caja-transferencia-sync.service', () => ({ sincronizarTransferenciasCajasManual: jest.fn(), init: jest.fn() }));
 jest.mock('./netpay-transacciones.service', () => ({ consultarTransaccionesNetpay: jest.fn() }));
 jest.mock('../banks/BankMovement.model');
+// ErpFolioFiscalUltimaCorrida no estaba mockeado acá — _guardarUltimaCorridaFolioFiscal()
+// corre SIEMPRE al final de _recuperarFolioFiscalJob (éxito, stopped o error), y sin mock
+// el findOneAndUpdate real hacía que Mongoose bufferee el comando contra una conexión que
+// no existe en test, reventando el timeout de 5s de Jest en TODOS los tests de este
+// archivo. Mismo criterio que erp.routes.ultimaCorridaFolioFiscal.test.js.
+jest.mock('./ErpFolioFiscalUltimaCorrida.model');
 // global-config.service (conciliacion-manual-cxc-tags-identidad, PR2, gap de PR1):
 // _syncErpKoreJob/_recomputeErpKoreJob ahora llaman refrescarTagsIdentidad() al arrancar —
 // mismo criterio de mock que erp.routes.test.js (nunca tocar Postgres/pgcrypto real en tests).

@@ -1092,7 +1092,10 @@ describe('verConsultaSesion — "ver de nuevo" sin pedir un código nuevo (2026-
     });
   });
 
-  test('última vista permitida (usos restantes = 1) → limpia la sesión entera, usosRestantes: 0', async () => {
+  // Fix 2026-12-08 (bug real en producción): antes limpiaba token/expiración enteros al llegar a
+  // 0, lo que también tumbaba guardarEmailConsulta/guardarFechaNacimientoConsulta/
+  // guardarFotoConsulta — ver describes de esas 3 funciones más abajo.
+  test('última vista permitida (usos restantes = 1) → deja usosRestantes en 0 SIN limpiar token/expiración', async () => {
     const card = makeCardConSesion({ consultaSesionUsosRestantes: 1 });
     LoyaltyCard.findOne.mockResolvedValue(card);
     compararSesionToken.mockReturnValue(true);
@@ -1101,9 +1104,7 @@ describe('verConsultaSesion — "ver de nuevo" sin pedir un código nuevo (2026-
 
     expect(resultado.usosRestantes).toBe(0);
     expect(card.update).toHaveBeenCalledWith({
-      consultaSesionTokenHash: null,
-      consultaSesionUsosRestantes: null,
-      consultaSesionExpiraEn: null,
+      consultaSesionUsosRestantes: 0,
       ultimaConsultaAt: expect.any(Date),
       totalConsultas: 1,
     });
@@ -1186,6 +1187,20 @@ describe('guardarEmailConsulta — correo de contacto futuro, no consume un uso 
       statusCode: 422, code: 'LOYALTY_EMAIL_INVALIDO',
     });
     expect(card.update).not.toHaveBeenCalled();
+  });
+
+  // Bug real en producción (2026-12-08): agotar las vistas de "ver de nuevo" limpiaba la sesión
+  // entera (ver verConsultaSesion) y tumbaba esta acción también, aunque nunca debió depender de
+  // los usos restantes — ver _validarSesion/requiereUso.
+  test('usosRestantes agotados (0) pero token/expiración vigentes → SIGUE funcionando (no consume usos)', async () => {
+    const card = makeCardConSesion({ consultaSesionUsosRestantes: 0 });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    compararSesionToken.mockReturnValue(true);
+
+    const resultado = await guardarEmailConsulta(TELEFONO, SESION_TOKEN, 'cliente@correo.com');
+
+    expect(resultado).toEqual({ mensaje: expect.any(String), emailContacto: 'cliente@correo.com' });
+    expect(card.update).toHaveBeenCalledWith({ emailContacto: 'cliente@correo.com' });
   });
 
   test('email válido → persiste emailContacto, NO toca usosRestantes/ultimaConsultaAt/totalConsultas, devuelve emailContacto', async () => {
@@ -1293,6 +1308,18 @@ describe('guardarFechaNacimientoConsulta — fecha de nacimiento certificada por
       statusCode: 422, code: 'LOYALTY_FECHA_NACIMIENTO_INVALIDA',
     });
     expect(card.update).not.toHaveBeenCalled();
+  });
+
+  // Bug real en producción (2026-12-08): mismo caso que guardarEmailConsulta — ver su test
+  // equivalente más arriba.
+  test('usosRestantes agotados (0) pero token/expiración vigentes → SIGUE funcionando (no consume usos)', async () => {
+    const card = makeCardConSesion({ consultaSesionUsosRestantes: 0 });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    compararSesionToken.mockReturnValue(true);
+
+    const resultado = await guardarFechaNacimientoConsulta(TELEFONO, SESION_TOKEN, '2000-01-15');
+
+    expect(resultado).toEqual({ mensaje: expect.any(String), fechaNacimientoCliente: '2000-01-15' });
   });
 
   test('fecha válida → persiste fechaNacimientoCliente, NO toca usosRestantes/totalConsultas, devuelve el valor', async () => {
@@ -1403,6 +1430,19 @@ describe('guardarFotoConsulta — foto propia del cliente (2026-11-23)', () => {
     });
     expect(subirFotoCliente).not.toHaveBeenCalled();
     expect(card.update).not.toHaveBeenCalled();
+  });
+
+  // Bug real en producción (2026-12-08): mismo caso que guardarEmailConsulta — ver su test
+  // equivalente en el describe de arriba.
+  test('usosRestantes agotados (0) pero token/expiración vigentes → SIGUE funcionando (no consume usos)', async () => {
+    const card = makeCardConSesion({ consultaSesionUsosRestantes: 0 });
+    LoyaltyCard.findOne.mockResolvedValue(card);
+    compararSesionToken.mockReturnValue(true);
+    subirFotoCliente.mockResolvedValue({ driveFileId: 'drive-id-1', driveWebViewLink: 'https://drive.google.com/x' });
+
+    const resultado = await guardarFotoConsulta(TELEFONO, SESION_TOKEN, BUFFER, MIMETYPE);
+
+    expect(resultado).toEqual({ mensaje: expect.any(String) });
   });
 
   test('archivo válido → sube a Drive y persiste fotoUrl/fotoDriveFileId/fotoMimeType, devuelve mensaje sin el link', async () => {

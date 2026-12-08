@@ -113,13 +113,6 @@ const SERIE_FOLIO_RE = /^([A-Za-z0-9]{1,10})-(\d{1,20})$/;
 const REINTENTOS_DELAYS_MS = [500, 1500]; // 3 intentos en total (1 + 2 reintentos)
 const _sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// `usuarioAplicaNombre` desapareció del contrato (2026-11-06) — el ledger sigue queriendo un
-// `usuarioNombre` legible para el detalle de movimientos. Mientras no se pueda resolver el sub real
-// (ver `_resolverUsuarioNombre` abajo), se usa este valor fijo descriptivo como fallback, mismo
-// criterio que `ACTOR_WEBHOOK` en loyalty-kore-cliente.service.js. `usuarioId` SÍ sigue viniendo real
-// (`abono.usuarioAplicaId`).
-const USUARIO_NOMBRE_WEBHOOK = 'Kore (webhook venta)';
-
 function _refAcumulacion(serieFolio, idAbono) { return `${serieFolio}:${idAbono}:ACUMULACION`; }
 function _refCanje(serieFolio, idAbono) { return `${serieFolio}:${idAbono}:CANJE`; }
 // Fila separada para el bono de promoción (2026-10-27, pedido explícito del usuario) — mismo
@@ -328,7 +321,12 @@ async function _resolverUsuarioNombre(usuarioAplicaId, estado) {
   estado.usuariosResueltos = estado.usuariosResueltos || {};
   if (usuarioAplicaId in estado.usuariosResueltos) return estado.usuariosResueltos[usuarioAplicaId];
 
-  let nombre = USUARIO_NOMBRE_WEBHOOK;
+  // Fallback: el id crudo (sub de Auth0 o _id de Mongo del adaptador de Solicitudes de Cobro), no
+  // el texto fijo `USUARIO_NOMBRE_WEBHOOK` (pedido explícito del usuario, 2026-12-07) — la consulta
+  // pública del cliente muestra este nombre tal cual, y ahí no debe aparecer ningún texto de
+  // contexto ("sin registrar", etc.), solo el identificador para que el usuario pueda rastrear
+  // quién falta registrar en Numo.
+  let nombre = usuarioAplicaId;
   try {
     const user = await findByAuth0Sub(usuarioAplicaId);
     if (user?.nombre) nombre = user.nombre;

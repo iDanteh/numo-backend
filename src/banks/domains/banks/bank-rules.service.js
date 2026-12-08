@@ -291,17 +291,26 @@ async function reorderRules(ids) {
  * Recorre todos los movimientos de un banco y aplica reglas de tipo 'categorizar'
  * (incluye su campo extra de ocultar-por-rol) y 'cambiar_estado'. Las reglas de
  * bloqueo aplican al identificar.
+ *
+ * `matchExtra` (2026-12-01, Conciliación Bancaria fase 1): filtro Mongo adicional,
+ * usado por bankNuevoReclasificacionCron.js para acotar a los movimientos
+ * `status:'nuevo'` vencidos en vez de recorrer el banco entero — combinado con
+ * `$and` (no con spread directo) para no pisar el `$or` de `soloSinCategoria` si
+ * algún día se usan juntos.
  */
-async function applyRules(banco, soloSinCategoria = false) {
+async function applyRules(banco, opciones = {}) {
+  const { soloSinCategoria = false, matchExtra = {} } = opciones;
   const [catRules, cambiarEstadoRules] = await Promise.all([
     bankRuleRepo.listByBanco(banco, { accion: 'categorizar' }),
     bankRuleRepo.listByBanco(banco, { accion: 'cambiar_estado' }),
   ]);
 
-  const matchFilter = { banco, isActive: true };
+  const condiciones = [{ banco, isActive: true }];
   if (soloSinCategoria) {
-    matchFilter.$or = [{ categoria: null }, { categoria: { $exists: false } }];
+    condiciones.push({ $or: [{ categoria: null }, { categoria: { $exists: false } }] });
   }
+  if (Object.keys(matchExtra).length > 0) condiciones.push(matchExtra);
+  const matchFilter = condiciones.length > 1 ? { $and: condiciones } : condiciones[0];
 
   const BATCH = 500;
   let skip        = 0;

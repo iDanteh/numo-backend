@@ -3,6 +3,7 @@
 const ExcelJS = require('exceljs');
 const BankMovement = require('./BankMovement.model');
 const CorteDescarga = require('./CorteDescarga.model');
+const BankMovementClienteCodigoMatch = require('../clientes-codigo/BankMovementClienteCodigoMatch.model');
 const { _rangoAnioMesMexico, _inicioDiaMx, _finDiaMx } = require('./bank.service');
 const globalConfigService = require('../../../shared/services/global-config.service');
 const { BadRequestError, NotFoundError } = require('../../shared/errors/AppError');
@@ -282,6 +283,15 @@ function mediana(valores) {
   return ordenados.length % 2 === 0
     ? (ordenados[mid - 1] + ordenados[mid]) / 2
     : ordenados[mid];
+}
+
+// Percentil genérico (método del rango más cercano — mismo espíritu simple que mediana() de
+// arriba, sin interpolación): ordena y toma el índice `ceil(p/100 * n) - 1`. `p` en [0,100].
+function percentil(valores, p) {
+  if (!valores.length) return null;
+  const ordenados = [...valores].sort((a, b) => a - b);
+  const idx = Math.min(ordenados.length - 1, Math.max(0, Math.ceil((p / 100) * ordenados.length) - 1));
+  return ordenados[idx];
 }
 
 /**
@@ -1133,7 +1143,7 @@ function _fechaMexicoStr(fechaReal) {
  * @param {Date} [opts.mesOrigenInicio]
  * @param {Date} [opts.mesOrigenFin]
  */
-async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, mesOrigenInicio = null, mesOrigenFin = null }) {
+async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, mesOrigenInicio = null, mesOrigenFin = null, incluirDetalle = false }) {
   // Capturado UNA sola vez y pasado a cada llamada de _estadoAlCierre: así "¿fin es ahora mismo?"
   // se evalúa con el mismo instante para todo este cálculo (periodoInicio y periodoFin de TODOS
   // los movimientos), en vez de llamar new Date() de nuevo en cada invocación (fix 2026-11-12).
@@ -1147,7 +1157,7 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
     ...baseMatch,
     createdAt: createdAtMatch,
     status: { $in: ['no_identificado', 'identificado'] },
-  }).select('deposito createdAt status saldoErp primeraIdentificacionAt historialVinculacion identificadoPor fichaAt').lean();
+  }).select('banco folio fecha deposito createdAt status saldoErp primeraIdentificacionAt historialVinculacion identificadoPor fichaAt concepto numeroAutorizacion referenciaNumerica').lean();
 
   let inicialesCount = 0, inicialesSaldo = 0;
   let nuevosCount = 0, nuevosSaldo = 0;
@@ -1161,6 +1171,10 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
   // Para un corte histórico (no en vivo) este acumulador se ignora — `total.saldo` sigue siendo
   // la resta de los 3 de siempre, sin neteo (no hay forma confiable de saber el saldoErp pasado).
   let totalSaldoNetoEnVivo = 0;
+  // 2026-12-01 (drill-down de exportación "Identificados"): detalle por movimiento, solo cuando
+  // se pide explícito — nunca cambia el resto del cálculo ni se agrega al payload normal de
+  // getLedgerDiario/getLedgerMensual (ningún caller existente pasa incluirDetalle:true).
+  const identificadosDetalle = incluirDetalle ? [] : null;
 
   for (const mov of candidatos) {
     const importe = mov.deposito ?? 0;
@@ -1171,8 +1185,10 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
       // llamada a _estadoAlCierre(mov, periodoInicio).
       const identificadoAlFin = _estadoAlCierre(mov, periodoFin, ahora).identificado;
       nuevosCount++; nuevosSaldo += importe;
-      if (identificadoAlFin) { idDeNuevosCount++; idDeNuevosSaldo += importe; }
-      else totalSaldoNetoEnVivo += importeNeto;
+      if (identificadoAlFin) {
+        idDeNuevosCount++; idDeNuevosSaldo += importe;
+        if (incluirDetalle) identificadosDetalle.push({ ...mov, origen: 'nuevos' });
+      } else totalSaldoNetoEnVivo += importeNeto;
       continue;
     }
 
@@ -1187,8 +1203,10 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
     }
 
     inicialesCount++; inicialesSaldo += importe;
-    if (identificadoAlFin) { idDeInicialesCount++; idDeInicialesSaldo += importe; }
-    else totalSaldoNetoEnVivo += importeNeto;
+    if (identificadoAlFin) {
+      idDeInicialesCount++; idDeInicialesSaldo += importe;
+      if (incluirDetalle) identificadosDetalle.push({ ...mov, origen: 'iniciales' });
+    } else totalSaldoNetoEnVivo += importeNeto;
   }
 
   const identificadosCount = idDeInicialesCount + idDeNuevosCount;
@@ -1205,6 +1223,7 @@ async function _calcularLedgerBacklog({ baseMatch, periodoInicio, periodoFin, me
       count: inicialesCount + nuevosCount - identificadosCount,
       saldo: _esPeriodoEnVivo(periodoFin, ahora) ? totalSaldoNetoEnVivo : totalSaldoHistorico,
     },
+    ...(incluirDetalle ? { identificadosDetalle } : {}),
   };
 }
 
@@ -1663,6 +1682,202 @@ async function getAntiguedadDepositos({ banco = null, fecha = null } = {}) {
 }
 
 /**
+ * Mediana y percentil 90 del tiempo (en HORAS HÁBILES — ver horasHabilesEntre(), L-V 8-20h,
+ * sábado 8-15h, hora de México) que tarda un depósito identificado en resolverse, medido desde
+ * el inicio del día de su `fecha` (fecha real del depósito en el banco) hasta
+ * `_primeraIdentificacionEfectiva()`.
+ *
+ * REESCALADO 2026-11-25 (decisión explícita del usuario: los dos escenarios del modal de tiempo
+ * de identificación — este, "por código de cliente", y el hermano
+ * getTiempoIdentificacionCobranzaGlobal() de abajo — deben reportarse en la MISMA unidad para
+ * poder compararse en el mismo modal). Antes medía en días de reloj redondeados; la población,
+ * el ancla (`fecha`, no `createdAt`) y el fallback (`_primeraIdentificacionEfectiva`) NO
+ * cambiaron, solo la unidad de medida (reusa `horasHabilesEntre()`, no reimplementa el cálculo).
+ *
+ * REDISEÑADO 2026-11-25 (decisión explícita del usuario, revirtiendo la de 2026-11-24 de abajo):
+ * ya NO es sobre todos los depósitos identificados del banco — es SOLO sobre los depósitos
+ * donde se detectó el código del cliente en el concepto (cualquier nivel de confianza, incluida
+ * 'baja' — el usuario lo pidió así explícitamente, informado del ruido conocido tipo "WD-40"/
+ * "40 acrílicos", ver [[project_cortes_ajustes_tablas_apiladas]]/clientes-codigo.service.js).
+ * La población sale de `BankMovementClienteCodigoMatch` (persistida, ver
+ * clientes-codigo.service.js#actualizarMatches), no de un `$match` directo sobre BankMovement.
+ *
+ * Decisión de 2026-11-24 que SIGUE aplicando sin cambios: sobre TODOS los HISTÓRICAMENTE
+ * detectados (no por mes/día de ningún corte en particular — eso lo cubre
+ * getTiempoIdentificacionPorPeriodo() de abajo, nueva en este mismo rediseño).
+ *
+ * @param {string} [banco]
+ */
+async function getTiempoIdentificacionGlobal(banco = null) {
+  const matchQuery = {};
+  if (banco) matchQuery.banco = banco;
+  const bankMovementIds = await BankMovementClienteCodigoMatch.distinct('bankMovementId', matchQuery);
+  if (!bankMovementIds.length) return { medianaHoras: null, p90Horas: null, count: 0 };
+
+  const depositos = await BankMovement.find({ _id: { $in: bankMovementIds } })
+    .select('fecha primeraIdentificacionAt identificadoPor fichaAt').lean();
+
+  const horas = [];
+  for (const dep of depositos) {
+    if (!dep.fecha) continue;
+    const pid = _primeraIdentificacionEfectiva(dep);
+    if (!pid) continue;
+    const inicioDiaDeposito = _inicioDiaMx(_fechaMexicoStr(dep.fecha));
+    horas.push(horasHabilesEntre(inicioDiaDeposito, pid));
+  }
+
+  return {
+    medianaHoras: mediana(horas),
+    p90Horas: percentil(horas, 90),
+    count: horas.length,
+  };
+}
+
+// Semana ISO-8601 de una fecha (lunes a domingo, semana 1 = la que contiene el primer jueves
+// del año) — no existía ningún helper de semana en este archivo (el resto de Cortes agrupa por
+// mes/día de origen, nunca por semana calendario); implementación standard, acotada a esta
+// función nueva.
+function _claveSemanaIso(fechaReal) {
+  const mx = _comoRelojMexico(fechaReal);
+  const d = new Date(Date.UTC(mx.getUTCFullYear(), mx.getUTCMonth(), mx.getUTCDate()));
+  const diaIso = d.getUTCDay() || 7; // domingo (0) -> 7
+  d.setUTCDate(d.getUTCDate() + 4 - diaIso); // jueves de esta semana ISO
+  const inicioAnio = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const semana = Math.ceil((((d - inicioAnio) / MS_PER_HOUR / 24) + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(semana).padStart(2, '0')}`;
+}
+
+/**
+ * Tiempo de identificación (mismos criterios que getTiempoIdentificacionGlobal: HORAS HÁBILES —
+ * ver horasHabilesEntre() —, SOLO depósitos con código de cliente detectado) agrupado por MES DE
+ * ORIGEN o SEMANA ISO del depósito (nunca por fecha de identificación — mismo criterio que el
+ * resto de Cortes agrupa por periodo de origen, ver `mesOrigen` en
+ * getAntiguedadDepositosPorAnio/getLedgerMensual).
+ * Tercera métrica del modal de tiempo de identificación (2026-11-25, pedido explícito del
+ * usuario: "qué tanto demoran por mes/semana en identificar un depósito que el cliente anexó
+ * su código" — reusa mediana()/percentil() ya existentes, no los reimplementa). Reescalado a
+ * horas hábiles el mismo día (ver JSDoc de getTiempoIdentificacionGlobal) para ser comparable
+ * contra getTiempoIdentificacionCobranzaPorPeriodo() en el mismo modal.
+ *
+ * @param {object} opts
+ * @param {string} [opts.banco]
+ * @param {'mensual'|'semanal'} [opts.granularidad]
+ */
+async function getTiempoIdentificacionPorPeriodo({ banco = null, granularidad = 'mensual' } = {}) {
+  const claveDePeriodo = granularidad === 'semanal'
+    ? (fecha) => _claveSemanaIso(fecha)
+    : (fecha) => _fechaMexicoStr(fecha).slice(0, 7);
+
+  const matchQuery = {};
+  if (banco) matchQuery.banco = banco;
+  const bankMovementIds = await BankMovementClienteCodigoMatch.distinct('bankMovementId', matchQuery);
+  if (!bankMovementIds.length) return [];
+
+  const depositos = await BankMovement.find({ _id: { $in: bankMovementIds } })
+    .select('fecha primeraIdentificacionAt identificadoPor fichaAt').lean();
+
+  const horasPorPeriodo = new Map();
+  for (const dep of depositos) {
+    if (!dep.fecha) continue;
+    const pid = _primeraIdentificacionEfectiva(dep);
+    if (!pid) continue;
+    const inicioDiaDeposito = _inicioDiaMx(_fechaMexicoStr(dep.fecha));
+    const horas = horasHabilesEntre(inicioDiaDeposito, pid);
+    const periodo = claveDePeriodo(dep.fecha);
+    if (!horasPorPeriodo.has(periodo)) horasPorPeriodo.set(periodo, []);
+    horasPorPeriodo.get(periodo).push(horas);
+  }
+
+  return [...horasPorPeriodo.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([periodo, horas]) => ({
+      periodo,
+      medianaHoras: mediana(horas),
+      p90Horas: percentil(horas, 90),
+      count: horas.length,
+    }));
+}
+
+/**
+ * Escenario "Cobranza" del modal de tiempo de identificación de Cortes (2026-11-25): mediana y
+ * percentil 90, en HORAS HÁBILES (ver horasHabilesEntre()), de TODOS los depósitos identificados
+ * del banco — SIN filtro de código de cliente, a diferencia de getTiempoIdentificacionGlobal() de
+ * arriba. Ancla en `createdAt` (cuándo el depósito entró a Numo), no en `fecha` (fecha bancaria),
+ * porque este escenario mide la operación de cobranza (cuánto tarda el equipo en cerrarlo desde
+ * que lo tiene disponible), no el origen del depósito.
+ *
+ * Deliberadamente NO reusa getIndicadoresIdentificacion() (dashboard "Cobranza", módulo
+ * collections): esa función trae scoping propio que no aplica acá (default "hoy" si no hay
+ * year/month, scopeUserId por integrante del equipo, backlog, "casi identificados por saldo
+ * bajo") — comparte únicamente horasHabilesEntre(), sin arrastrar ese scoping. Agregado histórico
+ * completo (mismo criterio que getTiempoIdentificacionGlobal: todo lo identificado desde
+ * INDICADORES_DESDE, no solo "hoy").
+ *
+ * @param {string} [banco]
+ */
+async function getTiempoIdentificacionCobranzaGlobal(banco = null) {
+  const matchTiempo = {
+    ...buildBaseMatch({ banco }),
+    status: 'identificado',
+    primeraIdentificacionAt: { $ne: null },
+    createdAt: { $gte: INDICADORES_DESDE },
+  };
+  const depositos = await BankMovement.find(matchTiempo)
+    .select('createdAt primeraIdentificacionAt').lean();
+
+  const horas = depositos.map(d => horasHabilesEntre(d.createdAt, d.primeraIdentificacionAt));
+
+  return {
+    medianaHoras: mediana(horas),
+    p90Horas: percentil(horas, 90),
+    count: horas.length,
+  };
+}
+
+/**
+ * Versión por periodo (mes/semana ISO) de getTiempoIdentificacionCobranzaGlobal() — mismo
+ * criterio de agrupación por MES/SEMANA DE ORIGEN de `fecha` que getTiempoIdentificacionPorPeriodo()
+ * (nunca por fecha de identificación), para que ambos escenarios del modal compartan el mismo
+ * eje de periodos en el gráfico.
+ *
+ * @param {object} opts
+ * @param {string} [opts.banco]
+ * @param {'mensual'|'semanal'} [opts.granularidad]
+ */
+async function getTiempoIdentificacionCobranzaPorPeriodo({ banco = null, granularidad = 'mensual' } = {}) {
+  const claveDePeriodo = granularidad === 'semanal'
+    ? (fecha) => _claveSemanaIso(fecha)
+    : (fecha) => _fechaMexicoStr(fecha).slice(0, 7);
+
+  const matchTiempo = {
+    ...buildBaseMatch({ banco }),
+    status: 'identificado',
+    primeraIdentificacionAt: { $ne: null },
+    createdAt: { $gte: INDICADORES_DESDE },
+  };
+  const depositos = await BankMovement.find(matchTiempo)
+    .select('fecha createdAt primeraIdentificacionAt').lean();
+
+  const horasPorPeriodo = new Map();
+  for (const dep of depositos) {
+    if (!dep.fecha) continue;
+    const horas = horasHabilesEntre(dep.createdAt, dep.primeraIdentificacionAt);
+    const periodo = claveDePeriodo(dep.fecha);
+    if (!horasPorPeriodo.has(periodo)) horasPorPeriodo.set(periodo, []);
+    horasPorPeriodo.get(periodo).push(horas);
+  }
+
+  return [...horasPorPeriodo.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([periodo, horas]) => ({
+      periodo,
+      medianaHoras: mediana(horas),
+      p90Horas: percentil(horas, 90),
+      count: horas.length,
+    }));
+}
+
+/**
  * Antigüedad del backlog ACTUAL (depósitos que siguen sin identificar y completamente vacíos HOY
  * MISMO — NUNCA una reconstrucción histórica), agrupado por el MES DE ORIGEN del depósito (su
  * `fecha`, no un corte de fin de mes artificial) dentro de `anio`.
@@ -1943,6 +2158,92 @@ async function buildReporteCortes({ banco = null, usuario = null } = {}) {
   return buffer;
 }
 
+// Resuelve {periodoInicio, periodoFin} de UN período puntual (día o mes) pedido desde el
+// drill-down de exportación "Identificados" de Mensual/Diario — reusa los mismos enumeradores
+// que ya arman esas tablas (_enumerarDiasEnRango/_enumerarMesesParaLedger), nunca aritmética de
+// fecha nueva. Para el período EN CURSO (hoy / mes actual) da fin=ahora (en vivo), igual que la
+// tabla ya muestra; para uno pasado, fin=cierre real de ese día/mes.
+function _resolverPeriodoIdentificadosDetalle(granularidad, periodo) {
+  if (granularidad === 'diario') {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(periodo || '')) throw new BadRequestError('periodo inválido para granularidad diario (YYYY-MM-DD)');
+    const dias = _enumerarDiasEnRango({ desde: periodo, hasta: periodo, cantidad: 1 });
+    const dia = dias.find((d) => _fechaMexicoStr(d.inicio) === periodo);
+    if (!dia) throw new BadRequestError(`No se pudo resolver el día "${periodo}"`);
+    return dia;
+  }
+  if (granularidad === 'mensual') {
+    if (!/^\d{4}-\d{2}$/.test(periodo || '')) throw new BadRequestError('periodo inválido para granularidad mensual (YYYY-MM)');
+    const esMesActual = periodo === _hoyMexicoStr().slice(0, 7);
+    const meses = esMesActual
+      ? _enumerarMesesParaLedger({ desde: `${periodo}-01`, cantidad: 1 })
+      : _enumerarMesesParaLedger({ desde: `${periodo}-01`, hasta: `${periodo}-28`, cantidad: 1 });
+    const mes = meses.find((m) => m.mes === periodo);
+    if (!mes) throw new BadRequestError(`No se pudo resolver el mes "${periodo}"`);
+    return mes;
+  }
+  throw new BadRequestError('granularidad inválida (debe ser "diario" o "mensual")');
+}
+
+/**
+ * Excel del detalle de movimientos detrás de la celda "Identificados" de UNA fila puntual de
+ * Mensual o Diario (2026-12-01, pedido explícito del usuario tras auditar un caso real de
+ * producción: "102 movimientos, $9,777,468.23 — ¿a qué corresponden exactamente?"). Reusa
+ * _calcularLedgerBacklog({incluirDetalle:true}) — la MISMA función/loop que ya arma el agregado
+ * que ve el usuario en pantalla, nunca una query paralela que pueda desincronizarse.
+ *
+ * @param {object} opts
+ * @param {string} [opts.banco]
+ * @param {'diario'|'mensual'} opts.granularidad
+ * @param {string} opts.periodo `YYYY-MM-DD` (diario) o `YYYY-MM` (mensual).
+ */
+async function buildReporteIdentificadosDetalle({ banco = null, granularidad, periodo }) {
+  const { inicio: periodoInicio, fin: periodoFin } = _resolverPeriodoIdentificadosDetalle(granularidad, periodo);
+  const baseMatch = buildBaseMatch({ banco });
+  const { identificadosDetalle } = await _calcularLedgerBacklog({
+    baseMatch, periodoInicio, periodoFin, incluirDetalle: true,
+  });
+
+  const ORIGEN_LABEL = { iniciales: 'Backlog previo', nuevos: 'Nuevo del período' };
+
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Numo — Cortes de conciliación';
+  wb.created = new Date();
+
+  const ws = wb.addWorksheet('Detalle identificados');
+  ws.columns = [
+    { header: 'Folio', key: 'folio', width: 12 },
+    { header: 'Banco', key: 'banco', width: 14 },
+    { header: 'Fecha del depósito', key: 'fecha', width: 18 },
+    { header: 'Importe', key: 'importe', width: 16 },
+    { header: 'Fecha de importación a Numo', key: 'createdAt', width: 22 },
+    { header: 'Origen', key: 'origen', width: 18 },
+    { header: 'Concepto', key: 'concepto', width: 40 },
+    { header: 'Autorización', key: 'numeroAutorizacion', width: 16 },
+    { header: 'Referencia numérica', key: 'referenciaNumerica', width: 18 },
+  ];
+
+  const filas = identificadosDetalle
+    .map((mov) => ({
+      folio:               mov.folio ?? '',
+      banco:               mov.banco ?? '',
+      fecha:               mov.fecha ? _fechaMexicoStr(mov.fecha) : '',
+      importe:             mov.deposito ?? 0,
+      createdAt:           mov.createdAt ? new Date(mov.createdAt).toLocaleString('es-MX') : '',
+      origen:              ORIGEN_LABEL[mov.origen] ?? mov.origen,
+      concepto:            mov.concepto ?? '',
+      numeroAutorizacion:  mov.numeroAutorizacion ?? '',
+      referenciaNumerica:  mov.referenciaNumerica ?? '',
+      _importeOrden:       mov.deposito ?? 0,
+    }))
+    .sort((a, b) => b._importeOrden - a._importeOrden);
+
+  for (const fila of filas) { const { _importeOrden, ...resto } = fila; ws.addRow(resto); }
+  ws.getColumn('importe').numFmt = '#,##0.00';
+  _estilizarHojaCorte(ws);
+
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
 /**
  * Descarga el archivo real de una fila del historial de Cortes (ver listarDescargasCorte) desde
  * Drive — permite volver a bajar cualquier reporte generado en el pasado, no solo ver su delta.
@@ -2206,6 +2507,7 @@ module.exports = {
   horasHabilesEntre,
   promedio,
   mediana,
+  percentil,
   _matchScopeUserId,
   // Tolerancia de saldo restante bajo (2026-09-21, dashboard de Cobranza) — exportadas para
   // poder testearlas directo, mismo criterio que el resto de funciones puras de este archivo.
@@ -2241,6 +2543,17 @@ module.exports = {
   getLedgerPorHora,
   _enumerarHorasDelDia,
   getUltimosMovimientos,
+  // Mediana/percentil 90 del tiempo de identificación (2026-11-24, hero de Cortes; rescopeado
+  // 2026-11-25 a solo depósitos con código de cliente detectado, en horas hábiles) + serie por
+  // mes/semana (nueva).
+  getTiempoIdentificacionGlobal,
+  getTiempoIdentificacionPorPeriodo,
+  // Escenario "Cobranza" hermano de los dos de arriba (2026-11-25): mismas horas hábiles, sin
+  // filtro de código de cliente, ancla en createdAt — ver JSDoc de
+  // getTiempoIdentificacionCobranzaGlobal.
+  getTiempoIdentificacionCobranzaGlobal,
+  getTiempoIdentificacionCobranzaPorPeriodo,
+  _claveSemanaIso,
   // Antigüedad del backlog vacío (2026-11-06) — exportadas para testearlas directo.
   getAntiguedadDepositos,
   getAntiguedadDepositosPorAnio,
@@ -2256,4 +2569,8 @@ module.exports = {
   buildReporteCortes,
   listarDescargasCorte,
   descargarReporteCorteHistorico,
+  // Drill-down de exportación "Identificados" de Mensual/Diario (2026-12-01) — exportadas para
+  // testearlas directo.
+  buildReporteIdentificadosDetalle,
+  _resolverPeriodoIdentificadosDetalle,
 };

@@ -27,11 +27,17 @@ const bankMovementSchema = new mongoose.Schema({
   numeroAutorizacion: { type: String, trim: true, default: null },
   referenciaNumerica: { type: String, trim: true, default: null },
 
-  // Estado de conciliación del movimiento
+  // Estado de conciliación del movimiento. 'nuevo' (2026-12-01, Conciliación Bancaria fase 1):
+  // default real de un movimiento recién importado — reemplaza el default anterior
+  // ('no_identificado') excepto cuando una regla 'cambiar_estado'/'categorizar' resuelve
+  // 'otros', que sigue aplicándose de inmediato al importar (ver bank.service.js#importFile/
+  // importIndividual). Un cron (bankNuevoReclasificacionCron.js) reclasifica los 'nuevo' a
+  // 'no_identificado'/'reclasificado' tras DIAS_GRACIA_NUEVO días (Configuraciones Globales,
+  // sección bancos) vía bank-rules.service.js#applyRules().
   status: {
     type:    String,
-    enum:    ['no_identificado', 'identificado', 'otros', 'reclasificado'],
-    default: 'no_identificado',
+    enum:    ['nuevo', 'no_identificado', 'identificado', 'otros', 'reclasificado'],
+    default: 'nuevo',
     index:   true,
   },
 
@@ -357,9 +363,11 @@ bankMovementSchema.index({ fecha: -1, banco: 1 });
 bankMovementSchema.index({ numeroAutorizacion: 1, banco: 1 });
 bankMovementSchema.index({ banco: 1, status: 1 });
 bankMovementSchema.index({ banco: 1, categoria: 1 });
-// Soporta la agregación de porCategoria en getCards() (bank.service.js), que agrupa por
-// banco+categoria SIN acotar por banco en el $match — a diferencia del índice de arriba,
-// aquí categoria va primero porque es el campo que el $match sí filtra (excluye null/'').
+// 2026-12-02: este índice apoyaba la agregación de porCategoria en getCards() (bank.service.js),
+// eliminada junto con la columna "Categoría"/el motor de reglas en el frontend (Conciliación
+// Bancaria). Código de aplicación YA NO la usa — se deja el índice en su lugar (dropearlo es una
+// migración aparte, no un cambio de código) por si otra consulta futura se beneficia del mismo
+// par de campos; si nunca se reusa, candidato a eliminar en una limpieza de índices.
 bankMovementSchema.index({ categoria: 1, isActive: 1 });
 // Índices para el motor Match ERP
 bankMovementSchema.index({ isActive: 1, status: 1, deposito: 1 });

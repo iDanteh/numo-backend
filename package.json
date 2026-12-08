@@ -69,6 +69,7 @@
     "onnxruntime-node": "^1.27.0",
     "pdf-parse": "^1.1.1",
     "pdfjs-dist": "^3.11.174",
+    "pdfkit": "^0.21.0",
     "pg": "^8.20.0",
     "pg-hstore": "^2.3.4",
     "ppu-paddle-ocr": "^6.0.0",

@@ -6,6 +6,7 @@
 // para reusar _rangoAnioMesMexico/_inicioDiaMx/_finDiaMx).
 jest.mock('./BankMovement.model');
 jest.mock('./CorteDescarga.model');
+jest.mock('../clientes-codigo/BankMovementClienteCodigoMatch.model');
 jest.mock('../../shared/socket');
 jest.mock('./drive-fichas.service');
 jest.mock('./drive-cortes.service');
@@ -19,6 +20,7 @@ jest.mock('../../../shared/models/postgres', () => ({
 const ExcelJS = require('exceljs');
 const BankMovement = require('./BankMovement.model');
 const CorteDescarga = require('./CorteDescarga.model');
+const BankMovementClienteCodigoMatch = require('../clientes-codigo/BankMovementClienteCodigoMatch.model');
 const { subirReporteCorte, descargarReporteCorte } = require('./drive-cortes.service');
 const { User: PgUser } = require('../../../shared/models/postgres');
 const globalConfigService = require('../../../shared/services/global-config.service');
@@ -32,7 +34,10 @@ const {
   getLedgerMensual, _enumerarMesesParaLedger, getLedgerPorHora, _enumerarHorasDelDia,
   getUltimosMovimientos,
   getAntiguedadDepositos, getAntiguedadDepositosPorAnio, getAntiguedadPorDiaMesActual, _rangoAntiguedad,
+  getTiempoIdentificacionGlobal, getTiempoIdentificacionPorPeriodo, _claveSemanaIso,
+  getTiempoIdentificacionCobranzaGlobal, getTiempoIdentificacionCobranzaPorPeriodo,
   buildReporteCortes, listarDescargasCorte, descargarReporteCorteHistorico,
+  buildReporteIdentificadosDetalle, _resolverPeriodoIdentificadosDetalle,
 } = require('./bank-indicadores.service');
 
 // "Ahora" fijo para que los tests sean deterministas: miércoles 2026-10-07, 15:00 México
@@ -688,6 +693,27 @@ describe('_calcularLedgerBacklog (2026-10-30: ledger genérico, misma fórmula p
     // Partido por origen (2026-10-30): B viene de iniciales, E viene de nuevos — nunca mezclados.
     expect(ledger.identificadosDeIniciales).toEqual({ count: 1, saldo: 200 }); // B
     expect(ledger.identificadosDeNuevos).toEqual({ count: 1, saldo: 500 });    // E
+    // Sin incluirDetalle (default) no agrega la clave — shape IDÉNTICO al de siempre, ningún
+    // caller existente (getLedgerDiario/getLedgerMensual) debe ver un campo nuevo sin pedirlo.
+    expect(ledger.identificadosDetalle).toBeUndefined();
+  });
+
+  test('incluirDetalle:true agrega identificadosDetalle con exactamente los movimientos identificados en el periodo, con su origen', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { deposito: 100, createdAt: new Date('2026-09-01T12:00:00.000Z'), primeraIdentificacionAt: null, historialVinculacion: [] },
+      { deposito: 200, createdAt: new Date('2026-09-01T12:00:00.000Z'), primeraIdentificacionAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 2 * 86400000), historialVinculacion: [] },
+      { deposito: 300, createdAt: new Date('2026-09-01T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-08-01T12:00:00.000Z'), historialVinculacion: [] },
+      { deposito: 400, createdAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 3 * 86400000), primeraIdentificacionAt: null, historialVinculacion: [] },
+      { deposito: 500, createdAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 1 * 86400000), primeraIdentificacionAt: new Date(INICIO_CORTE_ESPERADO.getTime() + 4 * 86400000), historialVinculacion: [] },
+    ]) }) });
+
+    const ledger = await _calcularLedgerBacklog({
+      baseMatch: {}, periodoInicio: INICIO_CORTE_ESPERADO, periodoFin: CIERRE_ESPERADO, incluirDetalle: true,
+    });
+
+    expect(ledger.identificadosDetalle).toHaveLength(2);
+    const porDeposito = Object.fromEntries(ledger.identificadosDetalle.map((d) => [d.deposito, d.origen]));
+    expect(porDeposito).toEqual({ 200: 'iniciales', 500: 'nuevos' }); // B y E, mismo criterio que identificadosDeIniciales/identificadosDeNuevos arriba
   });
 
   test('una identificación revertida ANTES del fin del periodo no cuenta como identificados — sigue pendiente', async () => {
@@ -1417,6 +1443,196 @@ describe('getAntiguedadDepositos', () => {
   });
 });
 
+// getTiempoIdentificacionGlobal (2026-11-24: mediana/p90 desde `fecha` hasta
+// _primeraIdentificacionEfectiva. REESCOPEADO 2026-11-25, decisión explícita del usuario: la
+// población ya NO es "todos los identificados del banco" — es solo los bankMovementId que tengan
+// un match persistido en BankMovementClienteCodigoMatch, ver
+// clientes-codigo.service.js#actualizarMatches. REESCALADO el mismo día de días de reloj a HORAS
+// HÁBILES (ver horasHabilesEntre()), para ser comparable con getTiempoIdentificacionCobranzaGlobal
+// en el mismo modal — valores de horas obtenidos corriendo horasHabilesEntre() real contra estos
+// mismos fixtures, no calculados a mano.
+describe('getTiempoIdentificacionGlobal', () => {
+  test('calcula medianaHoras/p90Horas/count sobre los 3 fallbacks de fecha efectiva, acotado a los movimientos con match persistido', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce(['m1', 'm2', 'm3', 'm4']);
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      // fecha 2026-09-27 -> primeraIdentificacionAt 2026-10-01T12:00Z.
+      { fecha: new Date('2026-09-27T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') },
+      // fecha 2026-09-20 -> primeraIdentificacionAt 2026-10-01T06:00Z.
+      { fecha: new Date('2026-09-20T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T06:00:00.000Z') },
+      // fecha 2026-09-01, sin primeraIdentificacionAt -> fallback a identificadoPor[].fechaId (mínimo).
+      { fecha: new Date('2026-09-01T12:00:00.000Z'), identificadoPor: [{ fechaId: new Date('2026-10-06T06:00:00.000Z') }] },
+      // fecha 2026-08-01, sin primeraIdentificacionAt ni identificadoPor -> fallback a fichaAt.
+      { fecha: new Date('2026-08-01T12:00:00.000Z'), fichaAt: new Date('2026-10-01T06:00:00.000Z') },
+    ]) }) });
+
+    const result = await getTiempoIdentificacionGlobal();
+
+    // Valores obtenidos corriendo horasHabilesEntre() real contra estos fixtures (no calculados
+    // a mano) — ver el bloque de comentario arriba del describe.
+    expect(result).toEqual({ medianaHoras: 219, p90Horas: 579, count: 4 });
+    const [filtro] = BankMovement.find.mock.calls[0];
+    expect(filtro._id.$in).toEqual(['m1', 'm2', 'm3', 'm4']);
+  });
+
+  test('descarta un movimiento identificado sin ninguna fecha efectiva (defensivo) y sin `fecha`', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce(['m1', 'm2', 'm3']);
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { fecha: new Date('2026-09-27T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') }, // cuenta, 36h hábiles
+      { fecha: new Date('2026-09-27T12:00:00.000Z') }, // sin ninguna fecha efectiva -> descartado
+      { primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') }, // sin `fecha` -> descartado
+    ]) }) });
+
+    const result = await getTiempoIdentificacionGlobal();
+
+    expect(result).toEqual({ medianaHoras: 36, p90Horas: 36, count: 1 });
+  });
+
+  test('sin ningún match persistido: medianaHoras/p90Horas null, count 0, ni siquiera consulta BankMovement', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce([]);
+
+    const result = await getTiempoIdentificacionGlobal();
+
+    expect(result).toEqual({ medianaHoras: null, p90Horas: null, count: 0 });
+    expect(BankMovement.find).not.toHaveBeenCalled();
+  });
+
+  test('acota BankMovementClienteCodigoMatch.distinct al banco pedido', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce([]);
+    await getTiempoIdentificacionGlobal('BBVA');
+
+    expect(BankMovementClienteCodigoMatch.distinct).toHaveBeenCalledWith('bankMovementId', { banco: 'BBVA' });
+  });
+
+  test('sin banco: no filtra por banco en BankMovementClienteCodigoMatch', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce([]);
+    await getTiempoIdentificacionGlobal();
+
+    expect(BankMovementClienteCodigoMatch.distinct).toHaveBeenCalledWith('bankMovementId', {});
+  });
+});
+
+describe('_claveSemanaIso', () => {
+  test('jueves 2026-01-01 cae en la semana ISO 1 de 2026', () => {
+    expect(_claveSemanaIso(new Date('2026-01-01T12:00:00.000Z'))).toBe('2026-W01');
+  });
+
+  test('lunes 2025-12-29 (misma semana ISO que el jueves 2026-01-01) también es 2026-W01', () => {
+    expect(_claveSemanaIso(new Date('2025-12-29T12:00:00.000Z'))).toBe('2026-W01');
+  });
+});
+
+describe('getTiempoIdentificacionPorPeriodo', () => {
+  test('agrupa por mes de ORIGEN del depósito (no de identificación), mismos 3 fallbacks de fecha efectiva, en horas hábiles', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce(['m1', 'm2']);
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { fecha: new Date('2026-09-27T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') }, // sep
+      { fecha: new Date('2026-10-02T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-04T12:00:00.000Z') }, // oct
+    ]) }) });
+
+    const serie = await getTiempoIdentificacionPorPeriodo({});
+
+    expect(serie).toEqual([
+      { periodo: '2026-09', medianaHoras: 36, p90Horas: 36, count: 1 },
+      { periodo: '2026-10', medianaHoras: 19, p90Horas: 19, count: 1 },
+    ]);
+  });
+
+  test('granularidad "semanal" agrupa por semana ISO del depósito, en horas hábiles', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce(['m1']);
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { fecha: new Date('2026-01-01T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-01-03T12:00:00.000Z') },
+    ]) }) });
+
+    const serie = await getTiempoIdentificacionPorPeriodo({ granularidad: 'semanal' });
+
+    expect(serie).toEqual([{ periodo: '2026-W01', medianaHoras: 24, p90Horas: 24, count: 1 }]);
+  });
+
+  test('sin ningún match persistido: array vacío, ni siquiera consulta BankMovement', async () => {
+    BankMovementClienteCodigoMatch.distinct.mockResolvedValueOnce([]);
+
+    const serie = await getTiempoIdentificacionPorPeriodo({ banco: 'BBVA' });
+
+    expect(serie).toEqual([]);
+    expect(BankMovement.find).not.toHaveBeenCalled();
+  });
+});
+
+// getTiempoIdentificacionCobranzaGlobal/PorPeriodo (2026-11-25): escenario hermano SIN filtro de
+// código de cliente — toma TODOS los `status:'identificado'` del banco, ancla en `createdAt` (no
+// en `fecha`), misma unidad horas hábiles. A diferencia de los tests de arriba, acá NO se usa
+// BankMovementClienteCodigoMatch en absoluto — es la prueba de que la población es distinta.
+describe('getTiempoIdentificacionCobranzaGlobal', () => {
+  test('calcula medianaHoras/p90Horas/count sobre createdAt->primeraIdentificacionAt, sin filtrar por código de cliente', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { createdAt: new Date('2026-09-27T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') },
+      { createdAt: new Date('2026-09-20T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T06:00:00.000Z') },
+    ]) }) });
+
+    const result = await getTiempoIdentificacionCobranzaGlobal();
+
+    expect(result).toEqual({ medianaHoras: 69.5, p90Horas: 103, count: 2 });
+    expect(BankMovementClienteCodigoMatch.distinct).not.toHaveBeenCalled();
+    const [filtro] = BankMovement.find.mock.calls[0];
+    expect(filtro.status).toBe('identificado');
+    expect(filtro.primeraIdentificacionAt).toEqual({ $ne: null });
+  });
+
+  test('acota por banco vía buildBaseMatch', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([]) }) });
+
+    await getTiempoIdentificacionCobranzaGlobal('BBVA');
+
+    const [filtro] = BankMovement.find.mock.calls[0];
+    expect(filtro.banco).toBe('BBVA');
+  });
+
+  test('sin depósitos: medianaHoras/p90Horas null, count 0', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([]) }) });
+
+    const result = await getTiempoIdentificacionCobranzaGlobal();
+
+    expect(result).toEqual({ medianaHoras: null, p90Horas: null, count: 0 });
+  });
+});
+
+describe('getTiempoIdentificacionCobranzaPorPeriodo', () => {
+  test('agrupa por mes de ORIGEN de `fecha` (no por createdAt ni por identificación), horas desde createdAt', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { fecha: new Date('2026-09-15T12:00:00.000Z'), createdAt: new Date('2026-09-27T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') },
+      { fecha: new Date('2026-10-20T12:00:00.000Z'), createdAt: new Date('2026-10-02T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-04T12:00:00.000Z') },
+    ]) }) });
+
+    const serie = await getTiempoIdentificacionCobranzaPorPeriodo({});
+
+    expect(serie).toEqual([
+      { periodo: '2026-09', medianaHoras: 36, p90Horas: 36, count: 1 },
+      { periodo: '2026-10', medianaHoras: 19, p90Horas: 19, count: 1 },
+    ]);
+    expect(BankMovementClienteCodigoMatch.distinct).not.toHaveBeenCalled();
+  });
+
+  test('descarta un depósito sin `fecha` (no se puede ubicar en ningún periodo)', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { createdAt: new Date('2026-09-27T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-10-01T12:00:00.000Z') },
+    ]) }) });
+
+    const serie = await getTiempoIdentificacionCobranzaPorPeriodo({});
+
+    expect(serie).toEqual([]);
+  });
+
+  test('granularidad "semanal" agrupa por semana ISO de `fecha`', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      { fecha: new Date('2026-01-01T12:00:00.000Z'), createdAt: new Date('2026-01-01T12:00:00.000Z'), primeraIdentificacionAt: new Date('2026-01-03T12:00:00.000Z') },
+    ]) }) });
+
+    const serie = await getTiempoIdentificacionCobranzaPorPeriodo({ granularidad: 'semanal' });
+
+    expect(serie).toEqual([{ periodo: '2026-W01', medianaHoras: 24, p90Horas: 24, count: 1 }]);
+  });
+});
+
 describe('getAntiguedadDepositosPorAnio', () => {
   test('agrupa por MES DE ORIGEN del depósito, no por un corte de fin de mes — un depósito de enero aparece SOLO en enero, con antigüedad contra HOY', async () => {
     BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
@@ -1702,5 +1918,94 @@ describe('listarDescargasCorte', () => {
     await listarDescargasCorte({ banco: 'BBVA' });
 
     expect(CorteDescarga.find).toHaveBeenCalledWith({ banco: 'BBVA' });
+  });
+});
+
+// Drill-down de exportación "Identificados" de Mensual/Diario (2026-12-01, pedido explícito del
+// usuario tras auditar un caso real de producción). AHORA_MX = miércoles 2026-10-07 15:00 México.
+describe('_resolverPeriodoIdentificadosDetalle', () => {
+  test('granularidad diario, día de HOY -> fin en vivo (= ahora)', () => {
+    const { inicio, fin } = _resolverPeriodoIdentificadosDetalle('diario', '2026-10-07');
+    expect(inicio).toEqual(new Date(Date.UTC(2026, 9, 7, 6, 0, 0))); // medianoche México de hoy
+    expect(fin).toEqual(AHORA_MX); // en vivo, no medianoche
+  });
+
+  test('granularidad diario, día PASADO -> fin cerrado (fin de ese día, no "ahora")', () => {
+    const { inicio, fin } = _resolverPeriodoIdentificadosDetalle('diario', '2026-10-05');
+    expect(inicio).toEqual(new Date(Date.UTC(2026, 9, 5, 6, 0, 0)));
+    expect(fin).not.toEqual(AHORA_MX);
+    expect(fin.getTime()).toBeLessThan(AHORA_MX.getTime());
+  });
+
+  test('granularidad mensual, mes EN CURSO -> fin en vivo (= ahora)', () => {
+    const { inicio, fin, mes } = _resolverPeriodoIdentificadosDetalle('mensual', '2026-10');
+    expect(mes).toBe('2026-10');
+    expect(inicio).toEqual(INICIO_MES_ESPERADO);
+    expect(fin).toEqual(AHORA_MX);
+  });
+
+  test('granularidad mensual, mes PASADO -> fin cerrado (cierre real de ese mes, no "ahora")', () => {
+    const { fin, mes } = _resolverPeriodoIdentificadosDetalle('mensual', '2026-09');
+    expect(mes).toBe('2026-09');
+    expect(fin).not.toEqual(AHORA_MX);
+    expect(fin.getTime()).toBeLessThan(AHORA_MX.getTime());
+  });
+
+  test('granularidad inválida -> BadRequestError', () => {
+    expect(() => _resolverPeriodoIdentificadosDetalle('semanal', '2026-10-07')).toThrow(BadRequestError);
+  });
+
+  test('periodo mal formado -> BadRequestError (diario exige YYYY-MM-DD, mensual exige YYYY-MM)', () => {
+    expect(() => _resolverPeriodoIdentificadosDetalle('diario', '2026-10')).toThrow(BadRequestError);
+    expect(() => _resolverPeriodoIdentificadosDetalle('mensual', '2026-10-07')).toThrow(BadRequestError);
+  });
+});
+
+describe('buildReporteIdentificadosDetalle', () => {
+  test('arma 1 hoja con exactamente los movimientos identificados en el período, ordenados por importe descendente', async () => {
+    // Período PASADO (2026-10-01, antes de AHORA_MX=2026-10-07) a propósito — así
+    // _estadoAlCierre usa reconstrucción histórica vía primeraIdentificacionAt, no `mov.status`
+    // (que no viene seteado en estos fixtures, igual que el resto de este describe).
+    const INICIO_DIA = new Date(Date.UTC(2026, 9, 1, 6, 0, 0)); // medianoche México 2026-10-01
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([
+      // No identificado en el período -> no debe aparecer en el detalle.
+      {
+        folio: '000001', banco: 'BBVA', deposito: 100, fecha: new Date('2026-09-01T12:00:00.000Z'), createdAt: new Date('2026-09-01T12:00:00.000Z'),
+        primeraIdentificacionAt: null, historialVinculacion: [],
+      },
+      // Nuevo del período (createdAt dentro del día) e identificado el mismo día -> "Nuevo del período".
+      {
+        folio: '000002', banco: 'Banamex', deposito: 500, fecha: new Date(INICIO_DIA.getTime() + 2 * 3600000), createdAt: new Date(INICIO_DIA.getTime() + 2 * 3600000),
+        primeraIdentificacionAt: new Date(INICIO_DIA.getTime() + 3 * 3600000), historialVinculacion: [],
+        concepto: 'SPEI RECIBIDO', numeroAutorizacion: 'A1', referenciaNumerica: 'R1',
+      },
+      // Backlog previo (createdAt de un mes antes), identificado DENTRO del período -> "Backlog previo".
+      {
+        folio: '000003', banco: 'BBVA', deposito: 2000, fecha: new Date('2026-09-01T12:00:00.000Z'), createdAt: new Date('2026-09-01T12:00:00.000Z'),
+        primeraIdentificacionAt: new Date(INICIO_DIA.getTime() + 1 * 3600000), historialVinculacion: [],
+      },
+    ]) }) });
+
+    const buffer = await buildReporteIdentificadosDetalle({ banco: null, granularidad: 'diario', periodo: '2026-10-01' });
+    const wb = await leerWorkbook(buffer);
+    const ws = wb.getWorksheet('Detalle identificados');
+
+    expect(ws.getRow(1).values.filter(Boolean)).toEqual([
+      'Folio', 'Banco', 'Fecha del depósito', 'Importe', 'Fecha de importación a Numo',
+      'Origen', 'Concepto', 'Autorización', 'Referencia numérica',
+    ]);
+    // Importe descendente: 2000 (000003) primero, 500 (000002) después — 100 (000001) nunca aparece.
+    expect(ws.getRow(2).getCell(1).value).toBe('000003');
+    expect(ws.getRow(2).getCell(6).value).toBe('Backlog previo');
+    expect(ws.getRow(3).getCell(1).value).toBe('000002');
+    expect(ws.getRow(3).getCell(6).value).toBe('Nuevo del período');
+    expect(ws.rowCount).toBe(3); // header + 2 filas, 000001 excluido
+  });
+
+  test('pasa `banco` al filtro de BankMovement', async () => {
+    BankMovement.find.mockReturnValueOnce({ select: () => ({ lean: () => Promise.resolve([]) }) });
+    await buildReporteIdentificadosDetalle({ banco: 'BBVA', granularidad: 'diario', periodo: '2026-10-01' });
+    const [filtro] = BankMovement.find.mock.calls[0];
+    expect(filtro.banco).toBe('BBVA');
   });
 });

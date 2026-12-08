@@ -212,9 +212,12 @@ const VENDEDOR_COLUMNAS_REQUERIDAS = ['Tarjeta', 'Saldo'];
 /**
  * Parsea el Excel "reporteClientesPorVendedor" (reemplaza a puntos.pdf, pedido
  * explícito del usuario 2026-10-29) — hoja "Clientes por Vendedor", encabezados
- * en la FILA 3 (no la 1), datos desde la fila 4. Solo se usan `Tarjeta` y
- * `Saldo` — `Cliente`/`Vendedor`/`Fecha de registro` no aportan nada que
- * clientes.csv no traiga ya igual o mejor.
+ * en la FILA 3 (no la 1), datos desde la fila 4. Se usan `Tarjeta` y `Saldo`
+ * (`Cliente`/`Fecha de registro` no aportan nada que clientes.csv no traiga ya
+ * igual o mejor) y, desde 2026-12-04, también `Vendedor`: antes se descartaba
+ * a propósito, pero el usuario pidió explícitamente conservar el nombre del
+ * vendedor para asociarlo a la tarjeta del cliente (ver
+ * loyalty-import-apply.service.js, que la enriquece solo si viene vacía).
  *
  * `Tarjeta` viene con tipo mixto en el archivo real: a veces string con ceros a
  * la izquierda ("016"), a veces número puro (9277) — `_celda()` ya la lee como
@@ -231,8 +234,12 @@ const VENDEDOR_COLUMNAS_REQUERIDAS = ['Tarjeta', 'Saldo'];
  * eso nunca se descarta una fila por tener Saldo 0, igual que hacía el parser
  * de puntos.pdf que reemplaza.
  *
+ * `Vendedor` es opcional: el reporte no siempre trae esa columna llena, y
+ * reportes viejos re-subidos pueden no tenerla — una fila sin ella queda con
+ * `vendedorNombre: ''`, nunca rompe el parseo.
+ *
  * @param {Buffer} buffer
- * @returns {Promise<Array<{ tarjetaRaw: string, tarjetaNormalizada: string, nombre: string, saldo: number }>>}
+ * @returns {Promise<Array<{ tarjetaRaw: string, tarjetaNormalizada: string, nombre: string, saldo: number, vendedorNombre: string }>>}
  */
 async function parseVendedorXlsx(buffer) {
   const workbook = new ExcelJS.Workbook();
@@ -257,6 +264,7 @@ async function parseVendedorXlsx(buffer) {
     const tarjetaRaw = _celda(row, colMap, 'Tarjeta');
     const nombre = _celda(row, colMap, 'Cliente');
     const saldoRaw = _celda(row, colMap, 'Saldo');
+    const vendedorNombre = _celda(row, colMap, 'Vendedor');
 
     // Fila completamente vacía (línea en blanco al final del reporte) → se descarta.
     if (!tarjetaRaw && !nombre) continue;
@@ -269,6 +277,7 @@ async function parseVendedorXlsx(buffer) {
       tarjetaNormalizada: normalizarTarjeta(tarjetaRaw),
       nombre,
       saldo,
+      vendedorNombre,
     });
   }
 

@@ -94,6 +94,23 @@ const LoyaltyCard = sequelize.define('LoyaltyCard', {
     allowNull: true,
     comment:   'Bloqueo temporal tras 5 intentos fallidos del código de recuperación: 15 min desde el 5to fallo.',
   },
+  // ── Backoff incremental al REGENERAR el código (2026-12-02, pedido explícito del usuario) ──────
+  // Distinto de recuperacionIntentosFallidos/recuperacionBloqueadaHasta (ESE es el lockout por
+  // ADIVINAR mal el código, ya existente) — este es el lockout por pedir un código NUEVO muchas
+  // veces seguidas, que antes no tenía ningún freno (y de paso, pedir un código nuevo borraba
+  // cualquier lockout existente de recuperacionBloqueadaHasta — ver solicitarCodigo() en
+  // loyalty-recovery.service.js, bug real cerrado junto con este feature).
+  recuperacionSolicitudesContador: {
+    type:         DataTypes.INTEGER,
+    allowNull:    false,
+    defaultValue: 0,
+    comment:      'Solicitudes de código consecutivas en la ventana activa (ver recuperacionUltimaSolicitudEn) — reset perezoso tras 24h sin solicitudes, mismo criterio de lectura que consultaCodigoMesContador.',
+  },
+  recuperacionUltimaSolicitudEn: {
+    type:      DataTypes.DATE,
+    allowNull: true,
+    comment:   'Timestamp de la última solicitud de código real (no de un intento bloqueado por backoff). Si pasaron más de 24h, recuperacionSolicitudesContador se trata como 0 sin importar su valor guardado.',
+  },
   createdById: {
     type:      DataTypes.STRING(200),
     allowNull: true,
@@ -133,6 +150,23 @@ const LoyaltyCard = sequelize.define('LoyaltyCard', {
     type:      DataTypes.STRING(50),
     allowNull: true,
     comment:   'monedero de Kore tal cual (solo auditoría/trazabilidad del match — nunca se usa para lógica de negocio).',
+  },
+  // Vendedor asociado al cliente (2026-12-04, pedido explícito del usuario) — dos fuentes posibles,
+  // nunca en conflicto porque escriben el mismo par de columnas: 1) el webhook `POST
+  // /api/loyalty/kore/clientes` (campo opcional `vendedor: {id, nombre}`, ver
+  // loyalty-kore-cliente.service.js), "último valor gana" igual que nivel/tarjetaLegada; 2) el
+  // import de `reporteClientesPorVendedor.xlsx` (columna "Vendedor", hasta ahora descartada — ver
+  // loyalty-import.parser.js), que solo trae el NOMBRE (nunca un id), y solo ENRIQUECE
+  // `vendedorNombre` si viene vacío (nunca pisa un valor real ya cargado por el webhook).
+  // Ambas opcionales a propósito: ya existen tarjetas reales sin este dato.
+  vendedorId: {
+    type:      DataTypes.STRING(50),
+    allowNull: true,
+    comment:   'Id del vendedor en Kore, tal cual (nunca reconstruido) — mismo criterio que koreClienteId. Solo lo trae el webhook de catálogo; el import de Excel no tiene id, solo nombre.',
+  },
+  vendedorNombre: {
+    type:      DataTypes.STRING(200),
+    allowNull: true,
   },
   // Apellidos (2026-10-23) — enfoque ADITIVO: `nombre` sigue siendo el combinado "Nombre
   // Apellidos" que usa TODO el sistema (listados/NIP/WhatsApp/búsqueda/Excel/kore-match), esta

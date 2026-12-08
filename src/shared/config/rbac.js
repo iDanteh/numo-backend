@@ -58,6 +58,16 @@ const PERMISSIONS = Object.freeze({
   // extraPermissions (pantalla Usuarios), mismo mecanismo que BANKS_COBRANZA_ALL.
   BANKS_COBRANZA_IDENTIFICADOS_ALL: 'banks:cobranza:identificados:all',
 
+  // Ver la columna "Categoría" de la tabla de movimientos y el botón "Reglas" (frontend,
+  // banks.component.html). 2026-12-02: con Conciliación Bancaria (estatus 'nuevo'/'conciliado',
+  // ver architecture_conciliacion_bancaria_nuevo_conciliado) la categorización manual deja de
+  // ser necesaria — se oculta por defecto para que no se le siga dando uso, SIN atarlo a
+  // role==='admin' (quien lo necesite durante la transición lo recibe vía extraPermissions,
+  // igual que BANKS_COBRANZA_ALL). No reemplaza BANKS_MOVEMENT_CATEGORIA (edición inline) ni
+  // BANKS_RULES (backend de banks/rules) — es solo visibilidad de UI, ambos permisos de abajo
+  // siguen siendo los que protegen las rutas reales. Permiso nuevo, sin asignar a ningún rol.
+  BANKS_CATEGORIZACION: 'banks:categorizacion',
+
   // Catálogo de cuentas contables
   ACCOUNT_PLAN_READ:   'account-plan:read',
   ACCOUNT_PLAN_WRITE:  'account-plan:write',
@@ -251,6 +261,14 @@ const PERMISSIONS = Object.freeze({
   // contabilidad/cobranza/tienda. Admin lo tiene por el wildcard '*'; se extiende por
   // persona vía extraPermissions (pantalla Usuarios) si alguien más lo necesita.
   LOYALTY_AUDITORIA:       'loyalty:auditoria',
+
+  // Pago de comisiones (2026-12-03, pedido explícito del usuario) — flujo nuevo que mezcla DOS
+  // riesgos a la vez (acredita puntos Y libera efectivo real de caja sobre una venta), más
+  // sensible que LOYALTY_MOVIMIENTOS (acumulación/canje rutinarios de mostrador). Mismo criterio
+  // que LOYALTY_AJUSTES/LOYALTY_TARJETAS_NIVEL/LOYALTY_CONFIG/LOYALTY_AUDITORIA: exclusivo de
+  // admin a propósito, NUNCA asignado a un rol completo — admin lo tiene por el wildcard '*'; se
+  // extiende por persona vía extraPermissions (pantalla Usuarios) si alguien más lo necesita.
+  LOYALTY_COMISIONES:      'loyalty:comisiones',
 
   // Kiosco de facturación (2026-10-26) — muestra el espacio "Kiosco de facturación" en
   // "Espacios de NUMO" y permite pedir el pase con el que se entra a su panel de

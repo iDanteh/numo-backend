@@ -195,6 +195,11 @@ async function _procesarCancelacionPuntos({ koreClienteId, telefono, koreEventoI
   }
 }
 
+// Cap del lote de congelamiento (2026-12-03, pedido explícito del usuario — Kore necesita dar
+// de baja/cancelar puntos de varias tarjetas a la vez). Mismo valor y mismo criterio que
+// MAX_VENTAS_POR_LOTE (loyalty-kore-venta.service.js).
+const MAX_CONGELAMIENTO_POR_LOTE = 100;
+
 async function _procesarDesactivacionTarjeta({ koreClienteId, telefono }) {
   const card = await _resolverCard({ koreClienteId, telefono });
 
@@ -259,4 +264,74 @@ async function procesarCongelamientoKore(payload) {
   return _procesarDesactivacionTarjeta({ koreClienteId: koreClienteIdTrim, telefono: telefonoNorm });
 }
 
-module.exports = { procesarCongelamientoKore };
+/**
+ * Punto de entrada del webhook `POST /api/loyalty/kore/desactivaciones` — lote de
+ * eventos de congelamiento, contraparte en lote de `procesarCongelamientoKore` (2026-12-03: ya
+ * soporta AMBOS eventos, `cancelacion_puntos` y `desactivacion_tarjeta` en el mismo lote —
+ * inicialmente este endpoint solo cubría `desactivacion_tarjeta`, se generalizó antes de pasarle
+ * el swagger a Kore porque todavía no hay contrato externo que romper). Mismo criterio exacto que
+ * `procesarLoteVentasKore` (loyalty-kore-venta.service.js): en SERIE (nunca `Promise.all` — cada
+ * ítem hace su propia escritura y no hay nada que paralelizar de forma segura), cada ítem
+ * independiente — un error en uno no aborta el resto del lote, el resultado de cada uno viaja en
+ * `resultados[]` en vez de un 4xx/5xx para todo el request.
+ *
+ * `evento` es REQUERIDO por ítem (uno de `EVENTOS_VALIDOS`) — a propósito no hay default
+ * implícito, justo para no introducir ambigüedad antes de compartir el contrato con Kore.
+ * `koreEventoId` es requerido SOLO si `evento === 'cancelacion_puntos'`: ese evento mueve puntos
+ * reales y necesita una clave de idempotencia REAL (mismo criterio que el evento único, ver
+ * `_procesarCancelacionPuntos`). `desactivacion_tarjeta` sigue sin exigirlo — es idempotente por
+ * naturaleza (ver docstring de `_procesarDesactivacionTarjeta`), nunca tuvo una clave de
+ * idempotencia real que lo requiera.
+ */
+async function procesarLoteCongelamientoKore(desactivaciones) {
+  if (!Array.isArray(desactivaciones) || desactivaciones.length === 0) {
+    throw new BadRequestError('desactivaciones debe ser un arreglo no vacío.');
+  }
+  if (desactivaciones.length > MAX_CONGELAMIENTO_POR_LOTE) {
+    throw new BadRequestError(`No se pueden procesar más de ${MAX_CONGELAMIENTO_POR_LOTE} desactivaciones en un solo lote.`);
+  }
+
+  const resultados = [];
+  for (const item of desactivaciones) {
+    const {
+      evento, koreClienteId, telefono, koreEventoId, motivo,
+    } = item ?? {};
+    try {
+      if (!EVENTOS_VALIDOS.includes(evento)) {
+        throw new BadRequestError(`evento inválido: "${evento}". Debe ser uno de: ${EVENTOS_VALIDOS.join(', ')}.`);
+      }
+
+      const koreClienteIdTrim = _requerido(koreClienteId, 'koreClienteId');
+      const telefonoTrim = _requerido(telefono, 'telefono');
+      let telefonoNorm;
+      try {
+        telefonoNorm = normalizarTelefono(telefonoTrim);
+      } catch (err) {
+        throw new BadRequestError(err.message);
+      }
+
+      let resultado;
+      if (evento === 'cancelacion_puntos') {
+        const koreEventoIdTrim = _requerido(koreEventoId, 'koreEventoId');
+        // eslint-disable-next-line no-await-in-loop -- en serie a propósito, ver docstring arriba.
+        resultado = await _procesarCancelacionPuntos({
+          koreClienteId: koreClienteIdTrim, telefono: telefonoNorm, koreEventoId: koreEventoIdTrim, motivo: motivo ?? null,
+        });
+      } else {
+        // eslint-disable-next-line no-await-in-loop -- en serie a propósito, ver docstring arriba.
+        resultado = await _procesarDesactivacionTarjeta({ koreClienteId: koreClienteIdTrim, telefono: telefonoNorm });
+      }
+      resultados.push({ koreClienteId: koreClienteIdTrim, success: true, ...resultado });
+    } catch (err) {
+      resultados.push({
+        koreClienteId: koreClienteId ?? null,
+        success: false,
+        error: err.message,
+        statusCode: err.statusCode ?? 500,
+      });
+    }
+  }
+  return { resultados };
+}
+
+module.exports = { procesarCongelamientoKore, procesarLoteCongelamientoKore };

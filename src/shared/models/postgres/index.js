@@ -783,6 +783,45 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS monto_base_calculo DECIMAL(14,2)
   `).catch(e => console.warn('[syncModels] ADD COLUMN monto_base_calculo (loyalty_points_ledger):', e.message));
 
+  // Pago de comisiones (8% en efectivo, ver loyalty-ledger.service.js#registrarPagoComisiones) —
+  // columna nueva sobre loyalty_points_ledger, que YA existía con datos reales: idempotente, igual
+  // criterio que monto_venta_total/monto_base_calculo arriba.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS monto_asociado DECIMAL(14,2)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN monto_asociado (loyalty_points_ledger):', e.message));
+
+  // Agente del Pago de comisiones (2026-12-03, pedido explícito del usuario, input manual por
+  // ahora) — columna nueva sobre loyalty_points_ledger, que YA existía: idempotente, mismo
+  // criterio que monto_asociado arriba.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS agente VARCHAR(200)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN agente (loyalty_points_ledger):', e.message));
+
+  // Firmantes del comprobante de Pago de comisiones (2026-12-03, pedido explícito del usuario) —
+  // snapshot de RECIBO/ELABORÓ/AUTORIZA al momento de confirmar, mismo criterio idempotente que
+  // agente/monto_asociado arriba.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS recibe VARCHAR(200),
+      ADD COLUMN IF NOT EXISTS elabora VARCHAR(200),
+      ADD COLUMN IF NOT EXISTS autoriza VARCHAR(200)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN recibe/elabora/autoriza (loyalty_points_ledger):', e.message));
+
+  // Folio propio y dedicado de "Pago de comisiones" (2026-12-03, pedido explícito del usuario:
+  // "contador propio... arrancando con el folio 0001") — secuencia nativa de Postgres (atómica por
+  // definición vía nextval(), sin lockear ninguna fila a mano) + columna que la guarda como
+  // snapshot en la fila COMISION_EFECTIVO. `CREATE SEQUENCE IF NOT EXISTS` + `ADD COLUMN IF NOT
+  // EXISTS`: mismo criterio idempotente que el resto de este archivo.
+  await LoyaltyPointsLedger.sequelize.query(`
+    CREATE SEQUENCE IF NOT EXISTS pago_comisiones_folio_seq START WITH 1
+  `).catch(e => console.warn('[syncModels] CREATE SEQUENCE pago_comisiones_folio_seq:', e.message));
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS folio_comprobante INTEGER
+  `).catch(e => console.warn('[syncModels] ADD COLUMN folio_comprobante (loyalty_points_ledger):', e.message));
+
   // Columnas nuevas sobre loyalty_cards, que YA existía con datos reales
   // (2026-10-20, recuperación de NIP en 2 pasos) — mismo motivo que el bloque
   // de loyalty_pending_enrollments de abajo: .sync({force:false}) nunca altera
@@ -956,6 +995,25 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS canje_intentos_fallidos  INTEGER NOT NULL DEFAULT 0,
       ADD COLUMN IF NOT EXISTS canje_bloqueada_hasta    TIMESTAMPTZ
   `).catch(e => console.warn('[syncModels] ADD COLUMN canje_codigo_* (loyalty_cards):', e.message));
+
+  // Backoff incremental al regenerar el código OTP (2026-12-02, consulta pública) — columnas
+  // nuevas sobre loyalty_cards, que YA existía con datos reales: idempotente, mismo patrón que
+  // el resto de este archivo. Ver LoyaltyCard.js y loyalty-recovery.service.js#solicitarCodigo.
+  await LoyaltyCard.sequelize.query(`
+    ALTER TABLE loyalty_cards
+      ADD COLUMN IF NOT EXISTS recuperacion_solicitudes_contador INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS recuperacion_ultima_solicitud_en  TIMESTAMPTZ
+  `).catch(e => console.warn('[syncModels] ADD COLUMN recuperacion_solicitudes_contador/recuperacion_ultima_solicitud_en (loyalty_cards):', e.message));
+
+  // Vendedor asociado al cliente (2026-12-04, pedido explícito del usuario) — columnas nuevas
+  // sobre loyalty_cards, que YA existía con datos reales: idempotente, mismo patrón que el resto
+  // de este archivo. Ver LoyaltyCard.js, loyalty-kore-cliente.service.js (webhook, campo opcional
+  // `vendedor: {id, nombre}`) y loyalty-import.parser.js (columna "Vendedor" del Excel, solo nombre).
+  await LoyaltyCard.sequelize.query(`
+    ALTER TABLE loyalty_cards
+      ADD COLUMN IF NOT EXISTS vendedor_id      VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS vendedor_nombre  VARCHAR(200)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN vendedor_id/vendedor_nombre (loyalty_cards):', e.message));
 }
 
 module.exports = { User, BankConfig, BankRule, AccountPlan, Entity, PeriodoFiscal, CierreMesHistorico, ReportePorFacturar, Permission, Role, Poliza, PolizaMovimiento, CfdiMappingRule, CentroCosto, Terminal, ClienteCatalogo, CobroSucursalPendiente, CobroSucursalPendienteCobranza, Notificacion, ConfigSection, GlobalConfig, ConfigAuditLog, PolizaAuditLog, LoyaltyCard, LoyaltyPointsLedger, LoyaltyTierHistory, LoyaltyCardAuditLog, LoyaltyAdjustmentReason, LoyaltyPendingEnrollment, LoyaltyPromotion, LoyaltySecurityEvent, LoyaltyKoreConcepto, LoyaltyKoreFormaPago, LoyaltyKoreNivel, LoyaltyKoreVentaFallida, LoyaltyKoreVentaLog, LoyaltyWhatsappDeliveryStatus, syncModels };

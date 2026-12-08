@@ -501,6 +501,46 @@ describe('obtenerFotoFolderId / guardarFotoFolderId', () => {
   });
 });
 
+describe('obtenerComprobanteComisionesConfig / guardarComprobanteComisionesConfig', () => {
+  test('obtenerComprobanteComisionesConfig lee las 6 claves de la sección lealtad y nunca devuelve null (\'\' si no se configuró)', async () => {
+    globalConfigService.getValue.mockImplementation(async (section, clave) => {
+      if (clave === 'COMPROBANTE_COMISION_RFC') return 'XAXX010101000';
+      if (clave === 'COMPROBANTE_COMISION_ELABORA') return 'Ana Admin';
+      return null; // resto "nunca configurado" — no debe inventarse (D11)
+    });
+
+    const cfg = await configService.obtenerComprobanteComisionesConfig();
+
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('lealtad', 'COMPROBANTE_COMISION_RFC');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('lealtad', 'COMPROBANTE_COMISION_ELABORA');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('lealtad', 'COMPROBANTE_COMISION_AUTORIZA');
+    expect(cfg).toEqual({
+      rfc: 'XAXX010101000', telefono: '', fax: '', correo: '',
+      elabora: 'Ana Admin', autoriza: '',
+    });
+  });
+
+  test('guardarComprobanteComisionesConfig es un patch parcial: solo escribe las llaves presentes', async () => {
+    globalConfigService.getValue.mockResolvedValue('');
+
+    await configService.guardarComprobanteComisionesConfig({ elabora: '  Ana Admin  ', autoriza: '  Carlos Jefe  ' }, USER);
+
+    expect(globalConfigService.setValue).toHaveBeenCalledTimes(2);
+    expect(globalConfigService.setValue).toHaveBeenCalledWith(
+      'lealtad', 'COMPROBANTE_COMISION_ELABORA', 'Ana Admin',
+      expect.objectContaining({ tipo: 'texto', usuarioId: '1', usuarioNombre: 'Admin' }),
+    );
+    expect(globalConfigService.setValue).toHaveBeenCalledWith(
+      'lealtad', 'COMPROBANTE_COMISION_AUTORIZA', 'Carlos Jefe',
+      expect.objectContaining({ tipo: 'texto' }),
+    );
+    // No se tocó ninguna otra llave (rfc/telefono/fax/correo) — patch parcial real.
+    expect(globalConfigService.setValue).not.toHaveBeenCalledWith(
+      'lealtad', 'COMPROBANTE_COMISION_RFC', expect.anything(), expect.anything(),
+    );
+  });
+});
+
 describe('obtenerHistorial', () => {
   test('resuelve sección lealtad + clave a la fila de GlobalConfig y delega en listAuditLog(configId)', async () => {
     ConfigSection.findOne.mockResolvedValue({ id: 7, clave: 'lealtad' });
@@ -1176,6 +1216,46 @@ describe('listarNivelesKore', () => {
     LoyaltyKoreNivel.findAll.mockResolvedValue([]);
     await configService.listarNivelesKore({ soloActivos: true });
     expect(LoyaltyKoreNivel.findAll).toHaveBeenCalledWith({ where: { activo: true }, order: [['porcentaje', 'ASC']] });
+  });
+});
+
+// Rango de nivel (2026-12-02, pedido explícito del usuario) — reemplaza comparar `nivel` a texto
+// plano (ej. `=== 'Oro'`) en el frontend, ver tierRank en lealtad-consulta.component.ts.
+describe('obtenerRangoNivel', () => {
+  test('nombre vacío/null: null sin consultar la base', async () => {
+    expect(await configService.obtenerRangoNivel(null)).toBeNull();
+    expect(await configService.obtenerRangoNivel('')).toBeNull();
+    expect(LoyaltyKoreNivel.findAll).not.toHaveBeenCalled();
+  });
+
+  test('nivel en el medio del catálogo activo (3 niveles, ordenados por porcentaje ASC)', async () => {
+    LoyaltyKoreNivel.findAll.mockResolvedValue([
+      makeNivel({ nombre: 'Bronce', porcentaje: 1 }),
+      makeNivel({ nombre: 'Plata', porcentaje: 2 }),
+      makeNivel({ nombre: 'Oro', porcentaje: 3 }),
+    ]);
+
+    const resultado = await configService.obtenerRangoNivel('Plata');
+
+    expect(LoyaltyKoreNivel.findAll).toHaveBeenCalledWith({ where: { activo: true }, order: [['porcentaje', 'ASC']] });
+    expect(resultado).toEqual({ rango: 2, total: 3 });
+  });
+
+  test('primer y último nivel del catálogo: rango 1 y rango = total', async () => {
+    LoyaltyKoreNivel.findAll.mockResolvedValue([
+      makeNivel({ nombre: 'Bronce', porcentaje: 1 }),
+      makeNivel({ nombre: 'Plata', porcentaje: 2 }),
+      makeNivel({ nombre: 'Oro', porcentaje: 3 }),
+    ]);
+
+    expect(await configService.obtenerRangoNivel('Bronce')).toEqual({ rango: 1, total: 3 });
+    expect(await configService.obtenerRangoNivel('Oro')).toEqual({ rango: 3, total: 3 });
+  });
+
+  test('nombre que no existe entre los activos (nivel desactivado/huérfano): null', async () => {
+    LoyaltyKoreNivel.findAll.mockResolvedValue([makeNivel({ nombre: 'Plata', porcentaje: 2 })]);
+
+    expect(await configService.obtenerRangoNivel('Nivel Viejo Desactivado')).toBeNull();
   });
 });
 

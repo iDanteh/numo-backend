@@ -396,6 +396,81 @@ async function guardarOtpWhatsappConfig({
 }
 
 /**
+ * BACKOFF de regeneración del código OTP de la consulta pública (2026-12-02, pedido explícito del
+ * usuario — "lo podemos hacer incrementable? para poder controlar los tiempos a mi gusto").
+ * Consumido por `loyalty-recovery.service.js#solicitarCodigo`: cada vez que una tarjeta pide un
+ * código NUEVO (regenera), debe esperar un tiempo creciente — paso2/3/4 son la 2da/3ra/4ta
+ * solicitud consecutiva, paso5 es el tope para la 5ta en adelante. `resetHoras` es la ventana tras
+ * la cual, sin ninguna solicitud nueva, la racha se cuenta de nuevo desde 0.
+ *
+ * 5 config keys separadas (`GlobalConfig` sección `lealtad`, `tipo:'numero'` cada una) en vez de
+ * una sola `tipo:'lista'` (como ESPECIALIDADES) — un campo numérico simple por paso encaja con la
+ * grilla de esta pantalla sin tener que armar un editor de progresión a medida, y cada paso puede
+ * ajustarse independiente del resto. Defaults = los valores que vivían hardcodeados antes de
+ * hacerse configurable (30s/2min/10min/30min, reset 24h) — una instalación que nunca toque esta
+ * config no cambia de comportamiento.
+ */
+const BACKOFF_REGENERACION_DEFAULTS = Object.freeze({
+  paso2Seg: 30, paso3Seg: 2 * 60, paso4Seg: 10 * 60, paso5Seg: 30 * 60, resetHoras: 24,
+});
+
+function _validarBackoffEntero(valor, etiqueta) {
+  const n = Number(valor);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new BadRequestError(`${etiqueta} debe ser un número entero mayor o igual a 0.`);
+  }
+  return n;
+}
+
+async function obtenerBackoffRegeneracionConfig() {
+  const claves = [
+    'BACKOFF_REGENERACION_PASO2_SEG', 'BACKOFF_REGENERACION_PASO3_SEG',
+    'BACKOFF_REGENERACION_PASO4_SEG', 'BACKOFF_REGENERACION_PASO5_SEG',
+    'BACKOFF_REGENERACION_RESET_HORAS',
+  ];
+  const [paso2, paso3, paso4, paso5, reset] = await Promise.all(
+    claves.map((clave) => globalConfigService.getValue(SECTION, clave).catch(() => null)),
+  );
+  // Defensivo (mismo criterio que obtenerSesionConsultaUsosMax): valor guardado inválido cae al
+  // default en vez de propagar NaN — nunca debería pasar (guardarBackoffRegeneracionConfig valida
+  // antes de persistir), pero un dato corrupto no debe tumbar solicitarCodigo.
+  const num = (valor, def) => {
+    const n = Number(valor);
+    return (valor !== null && Number.isInteger(n) && n >= 0) ? n : def;
+  };
+  return {
+    paso2Seg:   num(paso2, BACKOFF_REGENERACION_DEFAULTS.paso2Seg),
+    paso3Seg:   num(paso3, BACKOFF_REGENERACION_DEFAULTS.paso3Seg),
+    paso4Seg:   num(paso4, BACKOFF_REGENERACION_DEFAULTS.paso4Seg),
+    paso5Seg:   num(paso5, BACKOFF_REGENERACION_DEFAULTS.paso5Seg),
+    resetHoras: num(reset, BACKOFF_REGENERACION_DEFAULTS.resetHoras),
+  };
+}
+
+/** Los 5 campos SIEMPRE viajan juntos (a diferencia de guardarOtpWhatsappConfig, acá no hay
+ *  secretos ni patch parcial) — el frontend precarga los 5 desde el GET antes de permitir
+ *  guardar. Sin validación cruzada entre pasos (ej. que paso3 >= paso2): mismo criterio que el
+ *  resto de esta pantalla, se confía en que el admin configure números con sentido. */
+async function guardarBackoffRegeneracionConfig(valores, user) {
+  const { usuarioId, usuarioNombre } = _userLabel(user);
+  const paso2Seg   = _validarBackoffEntero(valores?.paso2Seg,   'La espera del 2do intento');
+  const paso3Seg   = _validarBackoffEntero(valores?.paso3Seg,   'La espera del 3er intento');
+  const paso4Seg   = _validarBackoffEntero(valores?.paso4Seg,   'La espera del 4to intento');
+  const paso5Seg   = _validarBackoffEntero(valores?.paso5Seg,   'La espera tope (5to intento en adelante)');
+  const resetHoras = _validarBackoffEntero(valores?.resetHoras, 'La ventana de reinicio');
+
+  const base = { usuarioId, usuarioNombre, tipo: 'numero' };
+  await Promise.all([
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO2_SEG', String(paso2Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO3_SEG', String(paso3Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO4_SEG', String(paso4Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_PASO5_SEG', String(paso5Seg), base),
+    globalConfigService.setValue(SECTION, 'BACKOFF_REGENERACION_RESET_HORAS', String(resetHoras), base),
+  ]);
+  return { paso2Seg, paso3Seg, paso4Seg, paso5Seg, resetHoras };
+}
+
+/**
  * ESPECIALIDADES (2026-10-23) — catálogo de referencia para altas futuras de clientes, vive en
  * `GlobalConfig` sección `lealtad` (mismo mecanismo que los %), `tipo:'lista'` (JSON array de
  * strings). Se gestiona DESDE acá (loyalty:config/loyalty:read), nunca desde el `config:manage`
@@ -452,6 +527,58 @@ async function guardarFotoFolderId(valor, user) {
     tipo: 'texto', usuarioId, usuarioNombre,
   });
   return limpio;
+}
+
+/**
+ * COMPROBANTE DE PAGO DE COMISIONES (2026-12-03, pedido explícito del usuario) — datos
+ * configurables del comprobante PDF que arma `pago-comisiones-comprobante.pdf.js`: RFC/teléfono/
+ * fax/correo de la empresa (antes hardcodeados en el renderer) y los nombres de "Elaboró"/
+ * "Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración de Tuberos"
+ * — NO son overridables por operación, son la única fuente de verdad). Mismo mecanismo que el
+ * resto de esta pantalla (`GlobalConfig` sección 'lealtad', D11: nunca se inventa un valor —
+ * vacío si nunca se configuró, el renderer ya tolera '—'/blanco).
+ *
+ * NO hay un "Recibe (default)" acá (2026-12-04, pedido explícito del usuario: lo sacamos) — ese
+ * campo no tiene sentido como default de empresa, "quien recibe" es siempre el cliente de la
+ * operación puntual. El modal (`pago-comisiones-modal.component.ts`) lo bloquea al nombre real de
+ * la tarjeta elegida, sin pasar por config.
+ *
+ * Caché de GlobalConfig (ver global-config.service.js): es un Map en memoria POR PROCESO. Este
+ * proyecto corre clusterizado en producción (ver src/cluster.js, CLUSTER_WORKERS) — un cambio
+ * guardado en un worker no se refleja en los demás hasta que reinicien. Deuda ya conocida y
+ * aceptada en otros consumidores de GlobalConfig (ver memoria del proyecto); no se resuelve acá.
+ */
+const COMPROBANTE_COMISIONES_CLAVES = {
+  rfc:      'COMPROBANTE_COMISION_RFC',
+  telefono: 'COMPROBANTE_COMISION_TELEFONO',
+  fax:      'COMPROBANTE_COMISION_FAX',
+  correo:   'COMPROBANTE_COMISION_CORREO',
+  elabora:  'COMPROBANTE_COMISION_ELABORA',
+  autoriza: 'COMPROBANTE_COMISION_AUTORIZA',
+};
+
+/** Todos los valores, '' si nunca se configuró uno (nunca null — el renderer/modal esperan string). */
+async function obtenerComprobanteComisionesConfig() {
+  const entradas = await Promise.all(
+    Object.entries(COMPROBANTE_COMISIONES_CLAVES).map(async ([campo, clave]) => {
+      const valor = await globalConfigService.getValue(SECTION, clave).catch(() => null);
+      return [campo, valor ?? ''];
+    }),
+  );
+  return Object.fromEntries(entradas);
+}
+
+/** Patch parcial — mismo criterio que guardarOtpWhatsappConfig: solo escribe las llaves presentes. */
+async function guardarComprobanteComisionesConfig(valores = {}, user) {
+  const { usuarioId, usuarioNombre } = _userLabel(user);
+  const base = { usuarioId, usuarioNombre, tipo: 'texto' };
+
+  for (const [campo, clave] of Object.entries(COMPROBANTE_COMISIONES_CLAVES)) {
+    if (valores[campo] === undefined) continue;
+    // eslint-disable-next-line no-await-in-loop -- 7 claves como mucho, secuencial sin problema.
+    await globalConfigService.setValue(SECTION, clave, String(valores[campo] ?? '').trim(), base);
+  }
+  return obtenerComprobanteComisionesConfig();
 }
 
 /**
@@ -942,6 +1069,22 @@ async function obtenerPorcentajeNivel(nombre) {
   return Number(fila.porcentaje);
 }
 
+/** Posición de un nivel dentro del catálogo activo, ordenado por `porcentaje` ascendente
+ *  (2026-12-02, pedido explícito del usuario) — reemplaza comparar `nombre` a texto plano (ej.
+ *  `=== 'Oro'`/`'Plata'`) en la consulta pública, que se rompía en silencio apenas Kore renombraba
+ *  o agregaba un nivel (Kore es dueño del catálogo, ver docstring de LoyaltyKoreNivel.js).
+ *  `rango` es 1-based (1 = el de menor `porcentaje`); `total` es la cantidad de niveles activos.
+ *  Devuelve `null` si el nombre no existe entre los activos (tarjeta con un nivel desactivado/
+ *  huérfano) — el caller decide el fallback. Reusa `listarNivelesKore` (misma fuente que ya usa el
+ *  grid de "Niveles de Kore" en Configuración de Tuberos) en vez de duplicar el ORDER BY. */
+async function obtenerRangoNivel(nombre) {
+  if (!nombre) return null;
+  const niveles = await listarNivelesKore({ soloActivos: true });
+  const indice = niveles.findIndex(n => n.nombre === nombre);
+  if (indice === -1) return null;
+  return { rango: indice + 1, total: niveles.length };
+}
+
 /** Único campo editable por Numo. `esInicial:true` limpia cualquier otra fila que ya lo tuviera —
  *  mismo criterio explícito que `esPuntos` en actualizarFormaPagoKore (en vez de dejar que el
  *  índice único parcial tire un error de constraint poco legible). */
@@ -970,6 +1113,8 @@ module.exports = {
   guardarConsultaCodigoMaxMes,
   obtenerSesionConsultaUsosMax,
   guardarSesionConsultaUsosMax,
+  obtenerBackoffRegeneracionConfig,
+  guardarBackoffRegeneracionConfig,
   obtenerCanjeCodigoVigenciaMin,
   guardarCanjeCodigoVigenciaMin,
   obtenerPermitirSaldoNegativoCanje,
@@ -984,6 +1129,8 @@ module.exports = {
   guardarEspecialidades,
   obtenerFotoFolderId,
   guardarFotoFolderId,
+  obtenerComprobanteComisionesConfig,
+  guardarComprobanteComisionesConfig,
   obtenerHistorial,
   listarReasons,
   crearReason,
@@ -1004,6 +1151,7 @@ module.exports = {
   listarNivelesKore,
   actualizarNivelKore,
   obtenerPorcentajeNivel,
+  obtenerRangoNivel,
   // Reexportada (prefijo `_`, mismo criterio que loyalty-ledger.service.js#_resolverCentroCostoPorSerieFolio)
   // para que loyalty-kore-nivel.service.js (webhook) reuse la MISMA lógica de adopción de fila
   // transicional que el sync, sin duplicarla.

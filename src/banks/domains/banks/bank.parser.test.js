@@ -32,7 +32,7 @@ async function bufferConFilasBBVA(filas) {
 }
 
 describe('parseBankFile — BBVA', () => {
-  test('FUNDACION BBVA MEXIC / FBB###### (débito periódico): numeroAutorizacion sale null', async () => {
+  test('FUNDACION BBVA MEXIC / FBB###### (débito periódico): numeroAutorizacion sale null, status \'otros\' y categoría propia', async () => {
     const buffer = await bufferConFilasBBVA([
       [
         new Date('2026-10-01T00:00:00.000Z'),
@@ -45,6 +45,10 @@ describe('parseBankFile — BBVA', () => {
     expect(movements).toHaveLength(1);
     expect(movements[0].numeroAutorizacion).toBeNull();
     expect(movements[0].retiro).toBe(4000);
+    // 2026-12-07 (pedido explícito del usuario): antes de este fix quedaba en
+    // 'no_identificado' con categoria null — ahora 'otros' + etiqueta propia.
+    expect(movements[0].status).toBe('otros');
+    expect(movements[0].categoria).toBe('Programa bancario (donativo/redondeo)');
   });
 
   test('control: una transferencia SPEI normal con número de autorización real NO se ve afectada', async () => {
@@ -61,7 +65,7 @@ describe('parseBankFile — BBVA', () => {
     expect(movements[0].numeroAutorizacion).toBe('1234567');
   });
 
-  test('comisiones/IVA/ventas de TERMINALES PUNTO DE VENTA: numeroAutorizacion sale null', async () => {
+  test('comisiones/IVA/ventas de TERMINALES PUNTO DE VENTA: numeroAutorizacion sale null y status \'otros\'', async () => {
     const buffer = await bufferConFilasBBVA([
       [
         new Date('2026-10-19T00:00:00.000Z'),
@@ -89,6 +93,7 @@ describe('parseBankFile — BBVA', () => {
     expect(movements).toHaveLength(4);
     for (const m of movements) {
       expect(m.numeroAutorizacion).toBeNull();
+      expect(m.status).toBe('otros');
     }
   });
 
@@ -155,5 +160,39 @@ describe('parseBankFile — BBVA', () => {
     for (const m of movements) {
       expect(m.numeroAutorizacion).toBeNull();
     }
+  });
+});
+
+// bank.parser.BBVA_OTROS.test.js inline — regresión 2026-12-07 (pedido explícito del
+// usuario): patrones migrados de bank_rules (reglas 'categorizar' con
+// estadoDestino:'otros', banco BBVA/Banamex) hacia el parser, porque bank_rules deja
+// de tener funcionalidad real (ver comentario junto a BBVA_OTROS/BANAMEX_OTROS en
+// bank.parser.js). No migrado: la regla "MOVER OTROS" (condición "CUENTRAS PROPIAS",
+// probable typo de "CUENTAS PROPIAS") — no se replica tal cual.
+describe('parseBankFile — status \'otros\' migrado de bank_rules', () => {
+  test.each([
+    ['COMP SPEI', 'COMP SPEI / COMP SPEI 1234567890', 'Compensación bancaria'],
+    ['COMPENSACION POR RETRASO', 'COMPENSACION POR RETRASO / REF123456', 'Compensación bancaria'],
+    ['MORA SPEI NORMABANXICO', 'MORA SPEI NORMABANXICO / COMPENSACION DE 8846APR1202605085280762645', 'Compensación bancaria'],
+    ['INTERESES GANADOS', 'INTERESES GANADOS', 'Intereses bancarios'],
+  ])('BBVA: concepto con "%s" sale con status \'otros\' y su categoría propia', async (_label, concepto, categoriaEsperada) => {
+    const buffer = await bufferConFilasBBVA([
+      [new Date('2026-10-01T00:00:00.000Z'), concepto, null, 54.37, 1000000],
+    ]);
+    const { movements } = await parseBankFile(buffer, 'BBVA');
+
+    expect(movements).toHaveLength(1);
+    expect(movements[0].status).toBe('otros');
+    expect(movements[0].categoria).toBe(categoriaEsperada);
+  });
+
+  test('BBVA: un concepto normal (sin ningún patrón de \'otros\') sigue en \'no_identificado\'', async () => {
+    const buffer = await bufferConFilasBBVA([
+      [new Date('2026-10-01T00:00:00.000Z'), 'SPEI RECIBIDOBANORTE / 1234567 Ref. cliente real', null, 5000, 1000000],
+    ]);
+    const { movements } = await parseBankFile(buffer, 'BBVA');
+
+    expect(movements).toHaveLength(1);
+    expect(movements[0].status).toBe('no_identificado');
   });
 });

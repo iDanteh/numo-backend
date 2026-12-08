@@ -112,6 +112,15 @@ describe('ConciliacionRealRun schema', () => {
     expect(found).toBeDefined();
   });
 
+  test('índice único parcial {banco:1,year:1,month:1} con estado="aplicada" — invariante "una corrida aplicada vigente por banco+mes"', () => {
+    const indexes = ConciliacionRealRun.schema.indexes();
+    const found = indexes.find(([fields, opts]) =>
+      fields.banco === 1 && fields.year === 1 && fields.month === 1 &&
+      !('createdAt' in fields) && opts && opts.unique === true);
+    expect(found).toBeDefined();
+    expect(found[1].partialFilterExpression).toEqual({ estado: 'aplicada' });
+  });
+
   test('collection name: conciliacion_real_runs', () => {
     expect(ConciliacionRealRun.collection.name).toBe('conciliacion_real_runs');
   });

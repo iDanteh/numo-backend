@@ -388,9 +388,12 @@ const bankMovementSchema = new mongoose.Schema({
       },
       // Snapshot de erpDiferencia(mov) al momento de esta corrida (con signo).
       diferencia: { type: Number, default: null },
-      // Índice de la línea del estado de cuenta (ConciliacionRealRun.lineas[].idx) que
-      // matcheó este movimiento — null cuando no aplica (p. ej. 'sobra').
-      lineaIdx: { type: Number, default: null },
+      // Índice(s) de la línea del estado de cuenta (ConciliacionRealRun.lineas[].idx) que
+      // matcheó(ron) este movimiento — 1 elemento en el caso normal, 2+ cuando
+      // estado==='ambiguo' por 2+ líneas reclamando el mismo movimiento, [] cuando no aplica
+      // (p. ej. 'sobra'). Mismo patrón que ConciliacionRealRun.lineas[].movementIds (array,
+      // default []) para el lado simétrico de esta misma relación.
+      lineaIdx: { type: [Number], default: [] },
     },
     // Sin default propio a propósito: queda `undefined` hasta que conciliacion-real.service.js
     // evalúe este movimiento por primera vez (ver "Migration / Rollout" en design.md —

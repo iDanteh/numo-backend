@@ -47,12 +47,41 @@ describe('BankMovement schema — conciliacionReal (conciliacion-bancaria-estado
     expect(path.defaultValue).toBe(false);
   });
 
-  test('conciliacionReal.conciliadoEn/runId/diferencia/lineaIdx: default null', () => {
+  test('conciliacionReal.conciliadoEn/runId/diferencia: default null', () => {
     const sub = BankMovement.schema.path('conciliacionReal').schema;
     expect(sub.path('conciliadoEn').defaultValue).toBeNull();
     expect(sub.path('runId').defaultValue).toBeNull();
     expect(sub.path('diferencia').defaultValue).toBeNull();
-    expect(sub.path('lineaIdx').defaultValue).toBeNull();
+  });
+
+  test('conciliacionReal.lineaIdx: array de Number, default []', () => {
+    const doc = new BankMovement({
+      banco: 'BBVA',
+      fecha: new Date('2026-12-01'),
+      conciliacionReal: { estado: 'diferencia' },
+    });
+    const path = BankMovement.schema.path('conciliacionReal').schema.path('lineaIdx');
+    expect(path.instance).toBe('Array');
+    expect(path.caster.instance).toBe('Number');
+    expect(doc.conciliacionReal.lineaIdx).toEqual([]);
+  });
+
+  test('conciliacionReal.lineaIdx guarda 1 solo índice en el caso normal', () => {
+    const doc = new BankMovement({
+      banco: 'BBVA',
+      fecha: new Date('2026-12-01'),
+      conciliacionReal: { estado: 'conciliado', lineaIdx: [3] },
+    });
+    expect(doc.conciliacionReal.lineaIdx).toEqual([3]);
+  });
+
+  test('conciliacionReal.lineaIdx guarda 2+ índices en el caso ambiguo (movimiento reclamado por 2+ líneas)', () => {
+    const doc = new BankMovement({
+      banco: 'BBVA',
+      fecha: new Date('2026-12-01'),
+      conciliacionReal: { estado: 'ambiguo', lineaIdx: [3, 7] },
+    });
+    expect(doc.conciliacionReal.lineaIdx).toEqual([3, 7]);
   });
 
   test('conciliacionReal.capa: reusa MATCH_LAYER de bank-match.predicates.js + null, default null', () => {

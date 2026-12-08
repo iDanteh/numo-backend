@@ -132,4 +132,14 @@ const conciliacionRealRunSchema = new mongoose.Schema({
 // dentro de cada banco+año+mes.
 conciliacionRealRunSchema.index({ banco: 1, year: 1, month: 1, createdAt: -1 });
 
+// Garantiza a nivel de base de datos el invariante documentado arriba ("la corrida más
+// reciente siempre gana"): como mucho un documento `estado:'aplicada'` por combinación
+// banco+year+month. La Fase 4 (servicio orquestador) debe voltear la corrida 'aplicada'
+// anterior a 'reemplazada' ANTES de insertar la nueva corrida como 'aplicada', en la misma
+// operación/transacción — de lo contrario este índice rechaza el insert.
+conciliacionRealRunSchema.index(
+  { banco: 1, year: 1, month: 1 },
+  { unique: true, partialFilterExpression: { estado: 'aplicada' } },
+);
+
 module.exports = mongoose.model('ConciliacionRealRun', conciliacionRealRunSchema);

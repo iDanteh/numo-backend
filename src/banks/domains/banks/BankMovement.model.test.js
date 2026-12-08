@@ -29,3 +29,48 @@ describe('BankMovement schema — campos nuevos (conciliacion-manual-cxc-tags-id
     expect(koreIdPath.defaultValue).toBeNull();
   });
 });
+
+// conciliacion-bancaria-estado-cuenta-real (PR2, Fase 2): sub-documento conciliacionReal,
+// eje SEPARADO de `status` que no se toca. Mismo criterio de prueba de forma (shape) que el
+// resto de este archivo — sin conexión real a Mongo.
+describe('BankMovement schema — conciliacionReal (conciliacion-bancaria-estado-cuenta-real)', () => {
+  test('conciliacionReal.estado: enum conciliado/diferencia/ambiguo/sobra/null, default null', () => {
+    const path = BankMovement.schema.path('conciliacionReal').schema.path('estado');
+    expect(path.enumValues.filter(Boolean).sort()).toEqual(['ambiguo', 'conciliado', 'diferencia', 'sobra']);
+    expect(path.enumValues).toContain(null);
+    expect(path.defaultValue).toBeNull();
+  });
+
+  test('conciliacionReal.conciliado: Boolean, default false', () => {
+    const path = BankMovement.schema.path('conciliacionReal').schema.path('conciliado');
+    expect(path.instance).toBe('Boolean');
+    expect(path.defaultValue).toBe(false);
+  });
+
+  test('conciliacionReal.conciliadoEn/runId/diferencia/lineaIdx: default null', () => {
+    const sub = BankMovement.schema.path('conciliacionReal').schema;
+    expect(sub.path('conciliadoEn').defaultValue).toBeNull();
+    expect(sub.path('runId').defaultValue).toBeNull();
+    expect(sub.path('diferencia').defaultValue).toBeNull();
+    expect(sub.path('lineaIdx').defaultValue).toBeNull();
+  });
+
+  test('conciliacionReal.capa: reusa MATCH_LAYER de bank-match.predicates.js + null, default null', () => {
+    const { MATCH_LAYER } = require('./bank-match.predicates');
+    const path = BankMovement.schema.path('conciliacionReal').schema.path('capa');
+    expect(path.enumValues.filter(Boolean).sort()).toEqual(Object.values(MATCH_LAYER).sort());
+    expect(path.enumValues).toContain(null);
+    expect(path.defaultValue).toBeNull();
+  });
+
+  test('conciliacionReal queda undefined por default (sin default propio) — se lee como "nunca evaluado"', () => {
+    const doc = new BankMovement({ banco: 'BBVA', fecha: new Date('2026-12-01') });
+    expect(doc.conciliacionReal).toBeUndefined();
+  });
+
+  test('índice {banco:1, "conciliacionReal.runId":1} existe', () => {
+    const indexes = BankMovement.schema.indexes();
+    const found = indexes.find(([fields]) => fields.banco === 1 && fields['conciliacionReal.runId'] === 1);
+    expect(found).toBeDefined();
+  });
+});

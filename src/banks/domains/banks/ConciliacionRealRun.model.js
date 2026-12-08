@@ -1,0 +1,135 @@
+'use strict';
+const mongoose = require('mongoose');
+const { MATCH_LAYER } = require('./bank-match.predicates');
+
+// ConciliacionRealRun — conciliacion-bancaria-estado-cuenta-real (Fase 2, 2026-12-08):
+// un documento por cada corrida de conciliacion-real.service.js#correrConciliacion (Fase 4),
+// para un banco+mes. Es la UNIDAD de historia: guarda tanto el resumen (para el history
+// endpoint) como el detalle línea por línea del estado de cuenta real subido, INCLUYENDO
+// las líneas "falta en Numo" — esas no tienen un BankMovement al que colgarse, así que viven
+// acá y no en una colección aparte (ver design.md "Architecture Decisions" — un mes son unos
+// pocos miles de líneas, muy por debajo del límite de 16MB de un doc; guard: 422 arriba de
+// 20k líneas, ver Fase 3/4).
+//
+// Cada re-subida del mismo banco+mes crea un runId nuevo y re-evalúa el mes completo desde
+// cero ("la corrida más reciente gana" — ver spec.md "Progressive Re-upload"): la corrida
+// `aplicada` anterior pasa a `reemplazada`. `revertirCorrida` (Fase 4) solo permite revertir
+// la corrida `aplicada` más reciente de su banco+mes (LIFO, 409 si no es la última — cada
+// `de` es la `a` de la corrida previa, revertir fuera de orden corrompería la cadena).
+const conciliacionRealRunSchema = new mongoose.Schema({
+  // UUID generado por conciliacion-real.service.js (crypto.randomUUID(), mismo patrón que
+  // el resto del módulo — ver bank.service.js). No autogenerado por el schema.
+  runId: { type: String, required: true, unique: true },
+
+  // Mismo dominio de valores que BankMovement.banco — sin enum propio acá a propósito, para
+  // no duplicar esa lista y arriesgar que diverjan. La Fase 3 (parser) restringe en runtime
+  // a BBVA/Banamex; este modelo no repite esa restricción.
+  banco: { type: String, required: true, index: true },
+
+  // "Mes" = el mes calendario que el usuario eligió al subir el archivo (_rangoAnioMesMexico),
+  // NO inferido de las fechas de las líneas — ver spec.md "Month Scope".
+  year:  { type: Number, required: true },
+  month: { type: Number, required: true }, // 1-12
+
+  archivo: {
+    nombre: { type: String, default: null },
+    sha256: { type: String, default: null },
+  },
+
+  usuario: {
+    userId: { type: String, default: null },
+    nombre: { type: String, default: null },
+  },
+
+  // 'aplicada'   — corrida vigente, su resultado es el que se ve reflejado en BankMovement.conciliacionReal
+  // 'reemplazada' — una re-subida posterior del mismo banco+mes la reemplazó
+  // 'revertida'  — un usuario con banks:admin la revirtió (ver revertidaPor/revertidaEn)
+  estado: {
+    type:     String,
+    enum:     ['aplicada', 'reemplazada', 'revertida'],
+    default:  'aplicada',
+    index:    true,
+  },
+
+  // Conteos para el history endpoint (GET /conciliacion-real/corridas) sin tener que recorrer
+  // `lineas[]` cada vez. Mismas 6 categorías que la respuesta de correrConciliacion (ver
+  // design.md "Data Flow" — run summary).
+  resumen: {
+    conciliado:  { type: Number, default: 0 },
+    diferencia:  { type: Number, default: 0 },
+    ambiguo:     { type: Number, default: 0 },
+    falta:       { type: Number, default: 0 },
+    sobra:       { type: Number, default: 0 },
+    fueraDeMes:  { type: Number, default: 0 },
+  },
+
+  // Una entrada por cada línea del estado de cuenta real subido (incluidas las que no
+  // matchearon ningún BankMovement — 'falta' — y las 'fuera_mes', que se registran pero no
+  // participan del matching). `idx` es el índice 0-based de la línea dentro del archivo
+  // original — es el mismo valor que BankMovement.conciliacionReal.lineaIdx para las líneas
+  // que sí matchearon.
+  lineas: {
+    type: [{
+      idx: { type: Number, required: true },
+
+      // Snapshot de los campos tal como el parser los leyó del estado de cuenta real.
+      fecha:               { type: Date,   default: null },
+      concepto:            { type: String, default: null },
+      deposito:            { type: Number, default: null },
+      retiro:              { type: Number, default: null },
+      saldo:               { type: Number, default: null },
+      numeroAutorizacion:  { type: String, default: null },
+      referenciaNumerica:  { type: String, default: null },
+
+      // 'conciliado'  — Capa A matcheó y (retiro, o diferencia===0 exacto)
+      // 'diferencia'  — Capa A matcheó pero diferencia!=0 (visible-no-conciliado)
+      // 'ambiguo'     — 2+ candidatos para esta línea, o el candidato fue reclamado por 2+ líneas
+      // 'falta'       — ningún BankMovement comparte fecha+importe+numeroAutorizacion/referencia ("missing in Numo")
+      // 'fuera_mes'   — la línea cae fuera del mes seleccionado; no participó del matching
+      resultado: {
+        type:     String,
+        enum:     ['conciliado', 'diferencia', 'ambiguo', 'falta', 'fuera_mes'],
+        required: true,
+      },
+
+      // BankMovement(s) que esta línea matcheó — 0 cuando resultado es 'falta'/'fuera_mes',
+      // 1 en el caso normal, 2+ cuando resultado==='ambiguo' por candidato múltiple.
+      movementIds: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'BankMovement' }], default: [] },
+
+      // Capa de match (bank-match.predicates.js#MATCH_LAYER) que resolvió esta línea — null
+      // cuando resultado es 'falta'/'fuera_mes'/'ambiguo' (ambiguo no tiene una capa única).
+      capa: {
+        type:    String,
+        enum:    [...Object.values(MATCH_LAYER), null],
+        default: null,
+      },
+
+      // Snapshot de erpDiferencia(mov) para esta línea — null cuando no aplica.
+      diferencia: { type: Number, default: null },
+    }],
+    default: [],
+  },
+
+  // BankMovement ids del banco+mes que ninguna línea del estado de cuenta referenció
+  // ("extra en Numo") — no tienen entrada propia en `lineas[]` porque no vienen del archivo
+  // subido, así que se listan aparte.
+  sobraIds: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'BankMovement' }], default: [] },
+
+  // Se llena únicamente cuando estado pasa a 'revertida' (mismo patrón que
+  // NetpayReporte.eliminadoPor/eliminadoEn).
+  revertidaPor: {
+    userId: { type: String, default: null },
+    nombre: { type: String, default: null },
+  },
+  revertidaEn: { type: Date, default: null },
+}, {
+  timestamps: true,
+  collection: 'conciliacion_real_runs',
+});
+
+// Soporta listarCorridas({banco, year, month}) (Fase 4) y el guard de re-subida ("¿cuál es
+// la corrida 'aplicada' vigente de este banco+mes?") — orden descendente por fecha de creación
+// dentro de cada banco+año+mes.
+conciliacionRealRunSchema.index({ banco: 1, year: 1, month: 1, createdAt: -1 });
+
+module.exports = mongoose.model('ConciliacionRealRun', conciliacionRealRunSchema);

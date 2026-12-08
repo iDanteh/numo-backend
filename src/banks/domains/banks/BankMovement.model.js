@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { MATCH_LAYER } = require('./bank-match.predicates');
 
 const bankMovementSchema = new mongoose.Schema({
   banco: {
@@ -348,6 +349,53 @@ const bankMovementSchema = new mongoose.Schema({
     }],
     default: [],
   },
+
+  // conciliacion-bancaria-estado-cuenta-real (Fase 2, 2026-12-08): eje de conciliación
+  // SEPARADO de `status` — `status` nunca se toca por este flujo. Lo llena/limpia
+  // conciliacion-real.service.js (Fase 4) una vez por línea de estado de cuenta real
+  // matcheada (Capa A) a este movimiento. `estado===null` significa "nunca evaluado por
+  // este flujo" (doc preexistente, o movimiento fuera del banco+mes de cualquier corrida).
+  // Reemplazado completo (no acumulativo) en cada re-corrida del mismo banco+mes — ver
+  // "Progressive Re-upload" en spec.md: la corrida más reciente siempre gana.
+  conciliacionReal: {
+    type: {
+      // 'conciliado'   — Capa A matcheó Y (retiro, o diferencia===0 exacto)
+      // 'diferencia'   — Capa A matcheó pero diferencia!=0 (visible-no-conciliado)
+      // 'ambiguo'      — Capa A encontró 2+ candidatos, o este movimiento fue reclamado
+      //                  por 2+ líneas del estado de cuenta
+      // 'sobra'        — este movimiento está en el banco+mes de la corrida pero ninguna
+      //                  línea del estado de cuenta lo referencia ("extra en Numo")
+      estado: {
+        type:    String,
+        enum:    ['conciliado', 'diferencia', 'ambiguo', 'sobra', null],
+        default: null,
+      },
+      // true ÚNICAMENTE cuando estado==='conciliado'. Tolerancia $0 exacta (ver
+      // erpDiferencia(mov)===0 en conciliacion-real.service.js) — MÁS ESTRICTA que
+      // erpCuadra()/ERP_TOLERANCE=1.00, que sigue intacto para `identificado` en el resto
+      // del sistema. NO confundir ambos criterios.
+      conciliado:   { type: Boolean, default: false },
+      conciliadoEn: { type: Date,    default: null },
+      // Corrida (ConciliacionRealRun.runId) que dejó este resultado — permite revertir
+      // selectivamente (mismo patrón que _changelog.runId/identificadoPor.runId).
+      runId: { type: String, default: null },
+      // Capa de match (bank-match.predicates.js#MATCH_LAYER) que resolvió esta línea
+      // contra este movimiento — null cuando no hubo match (p. ej. 'sobra').
+      capa: {
+        type:    String,
+        enum:    [...Object.values(MATCH_LAYER), null],
+        default: null,
+      },
+      // Snapshot de erpDiferencia(mov) al momento de esta corrida (con signo).
+      diferencia: { type: Number, default: null },
+      // Índice de la línea del estado de cuenta (ConciliacionRealRun.lineas[].idx) que
+      // matcheó este movimiento — null cuando no aplica (p. ej. 'sobra').
+      lineaIdx: { type: Number, default: null },
+    },
+    // Sin default propio a propósito: queda `undefined` hasta que conciliacion-real.service.js
+    // evalúe este movimiento por primera vez (ver "Migration / Rollout" en design.md —
+    // undefined se lee como "nunca evaluado", igual que los docs preexistentes al deploy).
+  },
 }, {
   timestamps: true,
   collection: 'bank_movements',
@@ -386,6 +434,9 @@ bankMovementSchema.index({ erpIds: 1, isActive: 1 });
 // `{status:1, createdAt:1}` de arriba) — este índice se queda porque getCorteConciliacion() SÍ
 // lo necesita, no porque lo siga usando la de antigüedad.
 bankMovementSchema.index({ status: 1, fecha: 1 });
+// conciliacion-bancaria-estado-cuenta-real (Fase 2): soporta revertirCorrida() (Fase 4) —
+// "traeme todos los movimientos que esta corrida tocó" sin escanear todo `banco`.
+bankMovementSchema.index({ banco: 1, 'conciliacionReal.runId': 1 });
 
 // Índice de texto para el buscador
 bankMovementSchema.index({

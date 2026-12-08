@@ -6,7 +6,7 @@ const repo = require('./repositories/poliza.repository');
 const audit = require('./poliza-audit.service');
 const { NotFoundError, BadRequestError: ValidationError, ForbiddenError } = require('../../shared/errors/AppError');
 const { AccountPlan, CfdiMappingRule, PolizaMovimiento, Poliza, CentroCosto, Terminal } = require('../../../shared/models/postgres');
-const { Op } = require('sequelize');
+const { Op, QueryTypes } = require('sequelize');
 const { sequelize } = require('../../../config/database.postgres');
 const BankMovement = require('../banks/BankMovement.model');
 const CFDI = require('../../../visor/models/CFDI');
@@ -4237,6 +4237,136 @@ async function construirTicketsPorFactura(cfdiUuids) {
  *   export (todo opcional, cae al cálculo por default si no viene):
  *   { fecha, folioContado, folioCredito, conceptoContado, conceptoCredito }
  */
+// Hoja "Tickets cobrados otro día" (2026-12-08, pedido del usuario): tickets
+// timbrados en ESTA póliza (Factura Global o factura propia) cuyo cobro fue
+// otro día — la contraparte de "Cobros pendientes de facturar". Sale solo de
+// lo guardado en poliza_movimientos (sin consultar Kore): el día del cobro es
+// la póliza donde el ticket quedó como COBRO-PENDIENTE-FACTURA, o la que trae
+// su Cargo cuando aquí quedó oculto (COBRO-DIA-REAL). Marca con ⚠ los dos
+// casos que no deberían pasar: Cargo aquí Y en otro día, u oculto aquí sin
+// Cargo en ningún otro día.
+const _claveTicketOtroDia = (serie, folio) => (serie && folio ? `${String(serie).trim().toUpperCase()}|${String(folio).trim()}` : null);
+const _fechaDMA = (iso) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso ?? ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : '';
+};
+
+// Tickets de esta póliza que pueden venir de otro día: Cargo real, Cargo
+// oculto COBRO-DIA-REAL y "DEPOSITO EN EFECTIVO" no conciliado (informativo).
+function _ticketsPropiosOtroDia(poliza, movimientos) {
+  const porClave = new Map();
+  const agregar = (clave, datos) => {
+    if (!clave) return;
+    const k = `${clave}|${datos.tipo}`;
+    const prev = porClave.get(k);
+    if (prev) { prev.monto = Math.round((prev.monto + datos.monto) * 100) / 100; return; }
+    porClave.set(k, { clave, ...datos, monto: Math.round(datos.monto * 100) / 100 });
+  };
+  const facturaPorUuid = new Map();
+  for (const m of movimientos) {
+    if (m.cfdiUuid && m.serie && !facturaPorUuid.has(m.cfdiUuid)) facturaPorUuid.set(m.cfdiUuid, m.serie);
+    if (!(Number(m.debe) > 0)) continue;
+    if (m.tipoComprobante === 'E' || m.metodoPago === 'PPD') continue;
+    if (m.tipoOrigen === 'Venta Sin Cobro') continue;
+    const regla = m.reglaNombre ?? '';
+    if (regla === ETIQUETA_COBRO_PENDIENTE_FACTURA || regla.startsWith('SF')) continue;
+    const oculto = regla === ETIQUETA_COBRO_YA_CONTABILIZADO;
+    if (!oculto && m.tipoOrigen === 'Cobro Sucursal') continue; // cobro de otra sucursal, no timbrado aquí
+    agregar(_claveTicketOtroDia(m.serieVentaTicket, m.folioVentaTicket), {
+      tipo: oculto ? 'oculto' : 'cargo',
+      ticket: `${m.serieVentaTicket}-${m.folioVentaTicket}`,
+      factura: m.serie ?? '',
+      formaPago: m.formaPago ?? '',
+      monto: Number(m.debe) || 0,
+    });
+  }
+  for (const d of poliza.depositosEfectivoNoConciliados ?? []) {
+    const [serie, ...resto] = String(d.serie ?? '').split('-');
+    const folio = resto.join('-');
+    agregar(_claveTicketOtroDia(serie, folio), {
+      tipo: 'deposito',
+      ticket: d.serie,
+      factura: facturaPorUuid.get(d.cfdiUuid) ?? '',
+      formaPago: 'DEP. EFECTIVO',
+      monto: Number(d.monto) || 0,
+    });
+  }
+  return [...porClave.values()];
+}
+
+// Arma las filas a partir de los tickets propios y de sus renglones en OTRAS
+// pólizas de Ingreso vigentes (`otras`: { clave, polizaNumero, fecha,
+// ventaFecha, reglaNombre }). Solo salen tickets con evidencia de otro día.
+function _armarFilasTicketsOtroDia({ fechaPoliza, propios, otras }) {
+  const dia = String(fechaPoliza ?? '').slice(0, 10);
+  const otrasPorClave = new Map();
+  for (const o of otras) {
+    if (!o.clave || String(o.fecha).slice(0, 10) === dia) continue;
+    const arr = otrasPorClave.get(o.clave) ?? [];
+    arr.push(o);
+    otrasPorClave.set(o.clave, arr);
+  }
+  const ordenFecha = (a, b) => String(a.fecha).localeCompare(String(b.fecha));
+  const filas = [];
+  for (const p of propios) {
+    const lista = (otrasPorClave.get(p.clave) ?? []).sort(ordenFecha);
+    const pendientes = lista.filter(o => o.reglaNombre === ETIQUETA_COBRO_PENDIENTE_FACTURA);
+    const cargos = lista.filter(o => o.reglaNombre !== ETIQUETA_COBRO_PENDIENTE_FACTURA && o.reglaNombre !== ETIQUETA_COBRO_YA_CONTABILIZADO);
+    const pend = pendientes[0];
+    const fechaPend = pend ? (pend.ventaFecha || pend.fecha) : null;
+    const ref = (o) => `póliza ${o.polizaNumero} del ${_fechaDMA(o.fecha)}`;
+    let fila = null;
+    if (p.tipo === 'oculto') {
+      fila = cargos.length
+        ? { fechaCobro: cargos[0].fecha, polizaCobro: cargos[0].polizaNumero, estado: `Oculto aquí: su cargo está en la ${ref(cargos[0])}` }
+        : { fechaCobro: fechaPend, polizaCobro: pend?.polizaNumero ?? '', estado: '⚠ Oculto aquí y sin cargo en ninguna otra póliza' };
+    } else if (p.tipo === 'cargo') {
+      if (cargos.length) {
+        fila = { fechaCobro: fechaPend ?? cargos[0].fecha, polizaCobro: pend?.polizaNumero ?? cargos[0].polizaNumero, estado: `⚠ Cargo aquí y también en la ${ref(cargos[0])}` };
+      } else if (pend) {
+        fila = { fechaCobro: fechaPend, polizaCobro: pend.polizaNumero, estado: `Cargo en esta póliza (pendiente de facturar en la ${ref(pend)})` };
+      }
+    } else if (p.tipo === 'deposito' && pend) {
+      fila = { fechaCobro: fechaPend, polizaCobro: pend.polizaNumero, estado: 'Depósito en efectivo no conciliado: informativo, sin cargo' };
+    }
+    if (!fila) continue;
+    filas.push({
+      ticket: p.ticket, factura: p.factura, formaPago: p.formaPago, monto: p.monto,
+      fechaCobro: _fechaDMA(fila.fechaCobro), polizaCobro: fila.polizaCobro ?? '', estado: fila.estado,
+      _orden: String(fila.fechaCobro ?? ''),
+    });
+  }
+  filas.sort((a, b) => a._orden.localeCompare(b._orden) || String(a.ticket).localeCompare(String(b.ticket)));
+  return filas.map(({ _orden, ...f }) => f);
+}
+
+async function _ticketsCobradosOtroDia(poliza, movimientos) {
+  if (poliza.tipo !== 'I') return [];
+  const propios = _ticketsPropiosOtroDia(poliza, movimientos);
+  if (!propios.length) return [];
+  const pares = [...new Set(propios.map(p => p.clave))].map(k => k.split('|'));
+  const rows = await sequelize.query(
+    `SELECT UPPER(m.serie_venta_ticket) AS serie, m.folio_venta_ticket AS folio,
+            p.numero AS "polizaNumero", TO_CHAR(p.fecha, 'YYYY-MM-DD') AS fecha,
+            TO_CHAR(m.venta_fecha, 'YYYY-MM-DD') AS "ventaFecha", m.regla_nombre AS "reglaNombre"
+       FROM poliza_movimientos m
+       JOIN polizas p ON p.id = m.poliza_id
+      WHERE p.tipo = 'I'
+        AND p.estado <> 'cancelada'
+        AND p.id <> :id
+        AND p.rfc = :rfc
+        AND p.fecha BETWEEN (CAST(:fecha AS date) - 120) AND (CAST(:fecha AS date) + 120)
+        AND m.debe > 0
+        AND COALESCE(m.tipo_comprobante, '') <> 'E'
+        AND COALESCE(m.tipo_origen, '') NOT IN ('Venta Sin Cobro', 'Cobro Sucursal')
+        AND COALESCE(m.regla_nombre, '') NOT LIKE 'SF%'
+        AND (UPPER(m.serie_venta_ticket), m.folio_venta_ticket) IN (:pares)`,
+    { replacements: { id: poliza.id, rfc: poliza.rfc, fecha: String(poliza.fecha).slice(0, 10), pares }, type: QueryTypes.SELECT },
+  );
+  const otras = rows.map(r => ({ ...r, clave: _claveTicketOtroDia(r.serie, r.folio) }));
+  return _armarFilasTicketsOtroDia({ fechaPoliza: poliza.fecha, propios, otras });
+}
+
 async function exportContpaqXlsx(id, overrides = {}) {
   let poliza = await repo.findByIdLight(id);
   if (!poliza) throw new NotFoundError('Póliza');
@@ -4251,6 +4381,18 @@ async function exportContpaqXlsx(id, overrides = {}) {
   }
 
   let movimientos = poliza.movimientos ?? [];
+
+  // Hoja "Tickets cobrados otro día" (ver `_ticketsCobradosOtroDia`): con la
+  // póliza completa. Si la consulta falla, el Excel sale sin esa hoja.
+  let filasTicketsOtroDia = [];
+  if (poliza.tipo === 'I') {
+    try {
+      filasTicketsOtroDia = await _ticketsCobradosOtroDia(poliza, movimientos);
+    } catch (err) {
+      const { logger } = require('../../../shared/utils/logger');
+      logger.warn(`[exportContpaqXlsx] tickets cobrados otro día no disponible para póliza ${poliza.id}: ${err.message}`);
+    }
+  }
 
   // Folio CONTPAQi de Ingreso: nunca fuera del rango de la sucursal (ver
   // RANGOS_FOLIO_CONTPAQ_INGRESO). Con la póliza completa, antes del filtro
@@ -4723,13 +4865,13 @@ async function exportContpaqXlsx(id, overrides = {}) {
         tipoVenta: grupo,
         folio:     bloquesGrupo[0].folio,
         // MOSTRADOR también solo en Ventas (las facturas de mostrador son ventas).
-        workbook:  _construirWorkbookPoliza(poliza, bloquesGrupo, fechaFinal, nombresClientes, otrosIngresosGrupo, saldoFavorUsadoGrupo, netpayInfoGrupo, grupo === 'Ventas', grupo === 'Ventas' ? filasCobroPendienteFactura : [], uuidsSinAD),
+        workbook:  _construirWorkbookPoliza(poliza, bloquesGrupo, fechaFinal, nombresClientes, otrosIngresosGrupo, saldoFavorUsadoGrupo, netpayInfoGrupo, grupo === 'Ventas', grupo === 'Ventas' ? filasCobroPendienteFactura : [], uuidsSinAD, grupo === 'Ventas' ? filasTicketsOtroDia : []),
       });
     }
     return { poliza, workbooks };
   }
 
-  const workbook = _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, filasOtrosIngresos, filasSaldoFavorUsado, netpayInfo, true, filasCobroPendienteFactura, uuidsSinAD);
+  const workbook = _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, filasOtrosIngresos, filasSaldoFavorUsado, netpayInfo, true, filasCobroPendienteFactura, uuidsSinAD, filasTicketsOtroDia);
   return { poliza, workbooks: [{ tipoVenta: null, folio: bloques[0]?.folio, workbook }] };
 }
 
@@ -4955,7 +5097,7 @@ async function _unificarRenglonesPorDepositoBancario(bloques) {
  * (todos los bloques en un archivo) o 1 llamada POR bloque para CEDIS (cada
  * bloque en su propio archivo).
  */
-function _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, filasOtrosIngresos = [], filasSaldoFavorUsado = [], netpayInfo = null, incluirMostrador = true, filasCobroPendienteFactura = [], uuidsSinAD = null) {
+function _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, filasOtrosIngresos = [], filasSaldoFavorUsado = [], netpayInfo = null, incluirMostrador = true, filasCobroPendienteFactura = [], uuidsSinAD = null, filasTicketsOtroDia = []) {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('poliza');
 
@@ -5427,6 +5569,33 @@ function _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, 
       row.getCell('monto').numFmt = '#,##0.00';
     }
     wsCobrosPend.autoFilter = { from: 'A1', to: 'G1' };
+  }
+
+  // Contraparte de la hoja anterior (2026-12-08): tickets timbrados en esta
+  // póliza cuyo cobro fue otro día (ver `_ticketsCobradosOtroDia`).
+  if (filasTicketsOtroDia.length > 0) {
+    const wsOtroDia = workbook.addWorksheet('Tickets cobrados otro día');
+    wsOtroDia.columns = [
+      { header: 'Ticket',                 key: 'ticket',      width: 18 },
+      { header: 'Factura timbrada aquí',  key: 'factura',     width: 20 },
+      { header: 'Forma de pago',          key: 'formaPago',   width: 15 },
+      { header: 'Monto',                  key: 'monto',       width: 14 },
+      { header: 'Fecha del cobro',        key: 'fechaCobro',  width: 15 },
+      { header: 'Póliza del cobro',       key: 'polizaCobro', width: 15 },
+      { header: 'Cómo quedó',             key: 'estado',      width: 70 },
+    ];
+    wsOtroDia.getRow(1).font = { bold: true };
+    wsOtroDia.getRow(1).eachCell(cell => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
+    });
+    for (const f of filasTicketsOtroDia) {
+      const row = wsOtroDia.addRow(f);
+      row.getCell('monto').numFmt = '#,##0.00';
+      if (String(f.estado).startsWith('⚠')) {
+        row.eachCell(cell => { cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFE699' } }; });
+      }
+    }
+    wsOtroDia.autoFilter = { from: 'A1', to: 'G1' };
   }
 
   if (poliza.pendientesPorFacturar?.length > 0) {
@@ -6319,4 +6488,5 @@ module.exports = {
   _extraerCobrosSucursal, _ordenarCobrosIngreso, _armarBloqueContado: armarBloqueContado,
   _construirWorkbookPoliza,
   _uuidsSoloCobroOtraSucursal,
+  _ticketsPropiosOtroDia, _armarFilasTicketsOtroDia, _ticketsCobradosOtroDia,
 };

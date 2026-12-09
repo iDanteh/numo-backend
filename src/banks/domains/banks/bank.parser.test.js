@@ -198,10 +198,11 @@ describe('parseBankFile — status \'otros\' migrado de bank_rules', () => {
 });
 
 // Movidos desde bank.parser.estado-cuenta-real.test.js (Fase 3, PR3a — el parser
-// Excel de estado de cuenta real se eliminó; ver bank.parser.js y design.md
-// "Excel `parseEstadoCuentaReal` (commit 0b12f429)": REPLACE). parseBankFile
-// (plantilla oficial) es independiente de ese parser eliminado y debe seguir
-// exigiendo la hoja de firma sin cambios.
+// Excel de estado de cuenta real se eliminó; decisión de diseño documentada en
+// Engram, topic sdd/conciliacion-bancaria-estado-cuenta-real/design, sección
+// Fase 3: "Excel `parseEstadoCuentaReal` (commit 0b12f429)": REPLACE).
+// parseBankFile (plantilla oficial) es independiente de ese parser eliminado
+// y debe seguir exigiendo la hoja de firma sin cambios.
 describe('regresión: parseBankFile (plantilla oficial) no depende del parser de estado de cuenta real', () => {
   test('parseBankFile sigue exigiendo la hoja de firma y rechaza un archivo sin ella', async () => {
     const wb = new ExcelJS.Workbook();

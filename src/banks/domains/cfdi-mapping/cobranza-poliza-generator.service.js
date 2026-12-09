@@ -276,6 +276,7 @@ async function _prefetchDoctosPago(cfdiConRegla, rfc) {
     return { cobros, exacto: false }; // ninguna combinación explica el monto: comportamiento previo
   };
 
+  const porAsignar = [];
   for (const [uuid, doctos] of doctosPorUuid.entries()) {
     const fechaPago = fechaPagoPorUuid.get(uuid);
     const diaPago = _diaMx(fechaPago);
@@ -301,13 +302,24 @@ async function _prefetchDoctosPago(cfdiConRegla, rfc) {
         d.montoSF = Math.round(sf * 100) / 100;
         d.sfOrigenes = [...porOrigen.entries()].map(([origen, monto]) => ({ origen, monto: Math.round(monto * 100) / 100 }));
       }
-      const cobrosDisponibles = ventas.flatMap(k => cobrosCrudosPorFactura.get(k) ?? []).filter(c => !cobrosYaAsignados.has(c));
-      const objetivo = Math.round((d.monto - (d.montoSF || 0)) * 100) / 100;
-      const { cobros: cobrosDelPago, exacto } = elegirCobrosDelPago(cobrosDisponibles, objetivo, fechaPago);
-      if (exacto) cobrosDelPago.forEach(c => cobrosYaAsignados.add(c));
-      d.desglosePagoReal = extraerFormasPagoDelDia(cobrosDelPago, fechaPago);
+      porAsignar.push({ d, ventas, fechaPago, objetivo: Math.round((d.monto - (d.montoSF || 0)) * 100) / 100 });
     }
   }
+  // Primero los complementos que tienen cobros que cuadran exacto, después el
+  // resto con lo que sobre (2026-12-09, AUTOOBRA A0-261204346, Cobranza 8-dic:
+  // complementos A0-261205211 $250.12 y A0-261205210 $4,792.70 de la misma
+  // factura; Kore solo tiene el cobro de $4,792.70. El de $250.12 iba primero,
+  // no cuadraba y tomaba ese cobro → banco $4,792.70 dos veces).
+  const asignar = (p, soloExacto) => {
+    const cobrosDisponibles = p.ventas.flatMap(k => cobrosCrudosPorFactura.get(k) ?? []).filter(c => !cobrosYaAsignados.has(c));
+    const { cobros: cobrosDelPago, exacto } = elegirCobrosDelPago(cobrosDisponibles, p.objetivo, p.fechaPago);
+    if (soloExacto && !exacto) return false;
+    if (exacto) cobrosDelPago.forEach(c => cobrosYaAsignados.add(c));
+    p.d.desglosePagoReal = extraerFormasPagoDelDia(cobrosDelPago, p.fechaPago);
+    return true;
+  };
+  const pendientesDesglose = porAsignar.filter(p => !asignar(p, true));
+  for (const p of pendientesDesglose) asignar(p, false);
 
   return { doctosPorUuid };
 }
@@ -615,10 +627,16 @@ function cfdiToMovimientosCobranza(cfdi, rule, cuentaMap, context = {}) {
           if (ivaNI > 0)      movs.push({ ...baseNI, cuentaId: cuentaMap[CODIGO_CUENTA_IVA_SALDO_FAVOR],            debe: ivaNI });
         } else if (restanteLinea > 0) {
           if (puedeSplitReal) {
+            // Nunca más que lo que paga este complemento: si los cobros de Kore
+            // que le tocaron suman de más (no hubo combinación exacta), el
+            // cargo se corta en su monto — antes salía el cobro completo y la
+            // póliza quedaba descuadrada (AUTOOBRA A0-261204346, 8-dic).
+            let porCargar = restanteLinea;
             desgloseFactura.forEach(fp => {
-              const montoLinea = Math.round((Number(fp.monto) || 0) * 100) / 100;
+              const montoLinea = Math.min(Math.round((Number(fp.monto) || 0) * 100) / 100, porCargar);
               if (montoLinea <= 0) return;
               cargoReal(fp, montoLinea);
+              porCargar = parseFloat((porCargar - montoLinea).toFixed(2));
             });
           } else {
             movs.push({ ...baseFactura, cuentaId: cuentaMap[rule.cuentaCargo] ?? null, debe: restanteLinea, haber: 0, _esCargoPrincipal: true });

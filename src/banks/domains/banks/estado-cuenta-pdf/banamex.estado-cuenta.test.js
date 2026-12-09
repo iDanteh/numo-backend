@@ -539,6 +539,26 @@ describe('parseEstadoCuentaBanamex', () => {
     }));
   });
 
+  test('reconoce la granularidad REAL de pdfjs (verificación empírica 2026-12-09 contra el PDF real de Banamex): "DD MES" fundidos en 1 solo TextItem (ej. "01 OCT"), a diferencia del patrón "1 token por palabra" (2 tokens separados) que asumían los fixtures de arriba', () => {
+    const lineas = [
+      ...preambulo({ depositosCant: 1, depositosMonto: '13,547.92', retirosCant: 0, retirosMonto: '0.00' }),
+      // Movimiento REAL: "01 OCT" como 1 solo token (no "01" y "OCT" separados).
+      linea(1, 122.7, [
+        tok('01 OCT', 17.7, 45.7),
+        tok('PAGO RECIBIDO DE BANORTE POR', 54.9, 192.7),
+      ]),
+      continuacion(1, 112.5, 'ORDEN DE ANA ISABEL CRUZ PEREZ'),
+      lineaHora({ y: 100, montoStr: '13,547.92', montoXEnd: X_DEPOSITOS_END }),
+      lineaFin(),
+    ];
+
+    const { lineas: movimientos } = parseEstadoCuentaBanamex(lineas);
+
+    expect(movimientos).toHaveLength(1);
+    expect(movimientos[0].concepto).toBe('PAGO RECIBIDO DE BANORTE POR | ORDEN DE ANA ISABEL CRUZ PEREZ');
+    expect(movimientos[0].deposito).toBe(13547.92);
+  });
+
   test('sin encabezado de columnas reconocible (FECHA/CONCEPTO/RETIROS/DEPOSITOS/SALDO) -> 422 LAYOUT_NO_RECONOCIDO', () => {
     const lineas = [
       lineaCorte(),

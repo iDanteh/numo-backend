@@ -136,6 +136,11 @@ const MESES_NOMBRE = {
 const RE_CORTE = /ESTADO\s+DE\s+CUENTA\s+AL\s+(\d{1,2})\s+DE\s+([A-ZÑ]+)\s+DE\s+(\d{4})/i;
 const RE_FECHA_TOKEN = /^(\d{2})$/;
 const RE_MES_TOKEN = /^[A-ZÑ]{3}$/i;
+// Verificación empírica 2026-12-09 contra el PDF real de Banamex (hallazgo
+// confirmado, ver cabecera del archivo): pdfjs funde "DD MES" en UN solo
+// TextItem (ej. "01 OCT"), a diferencia de los 2 tokens separados ("01" y
+// "OCT") que asumían los fixtures sintéticos de PR3d.
+const RE_FECHA_MES_UNIDO = /^(\d{2})\s+([A-ZÑ]{3})$/i;
 const RE_FIN_SECCION = /\bSALDO\s+MINIMO\s+REQUERIDO\b|\bCOMISIONES\s+COBRADAS\b/i;
 const RE_PIE_CONTROL = /^\d{6}\.[A-Z0-9]+\.OD\.\d{4}\.\d{2}$/i;
 const RE_MONTO = /^\d{1,3}(,\d{3})*\.\d{2}$/;
@@ -179,10 +184,16 @@ function _esEncabezadoColumnas(linea) {
  * empírico real, ver cabecera) se confundiría con un inicio de movimiento.
  */
 function _esInicioMovimiento(linea, xInicioFecha) {
-  if (linea.tokens.length < 2) return false;
+  if (linea.tokens.length < 1) return false;
   if (xInicioFecha !== null && Math.abs(linea.tokens[0].x - xInicioFecha) > TOLERANCIA_X_FECHA) {
     return false;
   }
+  // Formato real (verificación empírica 2026-12-09, ver RE_FECHA_MES_UNIDO):
+  // "DD MES" fundido en UN solo token.
+  if (RE_FECHA_MES_UNIDO.test(linea.tokens[0].str)) return true;
+  // Formato legado/sintético (fixtures PR3d): "DD" y "MES" en 2 tokens
+  // separados.
+  if (linea.tokens.length < 2) return false;
   return RE_FECHA_TOKEN.test(linea.tokens[0].str) && RE_MES_TOKEN.test(linea.tokens[1].str);
 }
 
@@ -407,16 +418,32 @@ function parseEstadoCuentaBanamex(lineasVisuales) {
           );
         }
 
-        const [diaToken, mesAbrev, ...resto] = linea.tokens;
-        const mes = MESES_ABREV[mesAbrev.str.toUpperCase()];
+        // Formato real vs. legado/sintético (ver RE_FECHA_MES_UNIDO y nota de
+        // cabecera, verificación empírica 2026-12-09): "DD MES" puede venir
+        // en 1 solo token fundido (real) o en 2 tokens separados (fixtures
+        // de PR3d).
+        const matchUnido = linea.tokens[0].str.match(RE_FECHA_MES_UNIDO);
+        let diaStr;
+        let mesAbrevStr;
+        let resto;
+        if (matchUnido) {
+          [, diaStr, mesAbrevStr] = matchUnido;
+          resto = linea.tokens.slice(1);
+        } else {
+          diaStr = linea.tokens[0].str;
+          mesAbrevStr = linea.tokens[1].str;
+          resto = linea.tokens.slice(2);
+        }
+
+        const mes = MESES_ABREV[mesAbrevStr.toUpperCase()];
         if (!Number.isInteger(mes) || mes < 1 || mes > 12) {
           _lanzarLayoutNoReconocido(
-            `Abreviatura de mes no reconocida ("${mesAbrev.str}") en una fecha de movimiento Banamex.`,
+            `Abreviatura de mes no reconocida ("${mesAbrevStr}") en una fecha de movimiento Banamex.`,
           );
         }
 
         movimientoAbierto = {
-          dia: Number(diaToken.str),
+          dia: Number(diaStr),
           mes,
           descripcionBase: resto.map((t) => t.str).join(' '),
           cuerpo: [],

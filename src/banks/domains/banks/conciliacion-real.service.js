@@ -24,17 +24,22 @@
 //      que sobreescribe la tolerancia $1/erpCuadra() de spec.md para ESTA
 //      clasificación específica): retiro -> conciliado solo por Capa A; no-retiro ->
 //      conciliado = identificado && erpDiferencia(mov)===0.
-//   5. Persistir: ConciliacionRealRun nueva ('aplicada'), voltear la 'aplicada'
-//      anterior del mismo banco+mes a 'reemplazada', y bulkWrite sobre BankMovement
-//      (conciliacionReal + _changelog). Todo dentro de conTransaccion()
-//      (banks/shared/utils/mongo-tx.js) — transacción real cuando hay soporte
-//      (replica set), fallback a escritura secuencial en Mongo standalone. El
-//      índice único parcial {banco,year,month,estado:'aplicada'} (PR2) sigue
-//      protegiendo la invariante aun sin transacción.
+//   5. Persistir (ver persistir() más abajo para el detalle completo, corregido tras
+//      la review de PR4 — 2 CRITICAL): la corrida nueva se inserta como 'procesando'
+//      (no compite con el índice único parcial), LUEGO se aplica el bulkWrite sobre
+//      BankMovement, y SOLO si eso tiene éxito se voltea (optimistic lock por runId)
+//      la 'aplicada' anterior y se promueve la nueva a 'aplicada'. Todo dentro de
+//      conTransaccion() (banks/shared/utils/mongo-tx.js) — transacción real cuando
+//      hay soporte (replica set), fallback a escritura secuencial en Mongo
+//      standalone (la topología real del stress-test del repo: `mongo:7` sin
+//      `--replSet`) donde NO hay atomicidad real entre los 3 escrituras — de ahí el
+//      orden "procesando -> bulkWrite -> flip condicionado -> promover" en vez de
+//      crear la corrida directo como 'aplicada'.
 
 const { randomUUID } = require('crypto');
 
 const { conTransaccion } = require('../../shared/utils/mongo-tx');
+const { logger } = require('../../../shared/utils/logger');
 const BankMovement = require('./BankMovement.model');
 const ConciliacionRealRun = require('./ConciliacionRealRun.model');
 const { evaluarCandidato, CROSS_DATE_WINDOW_MS } = require('./bank-match.predicates');
@@ -259,27 +264,51 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
     month: m,
     archivo: { nombre: archivo?.nombre ?? null, sha256: archivo?.sha256 ?? null },
     usuario: _usuarioSnapshot(usuario),
-    estado: 'aplicada',
+    estado: 'procesando',
     resumen,
     lineas: lineasFinal,
     sobraIds,
   };
 
-  async function persistir(session) {
-    // Voltea la corrida 'aplicada' vigente de este banco+mes (si existe) ANTES de
-    // insertar la nueva — el índice único parcial {banco,year,month,estado:'aplicada'}
-    // (ConciliacionRealRun.model.js, agregado en PR2) es el que garantiza que dos
-    // corridas concurrentes para el mismo banco+mes no puedan quedar ambas 'aplicada':
-    // si dos llamadas voltean la misma corrida anterior y ambas intentan insertar,
-    // solo una gana el índice — la otra revienta con E11000 (ver catch abajo).
-    await ConciliacionRealRun.findOneAndUpdate(
-      { banco, year: y, month: m, estado: 'aplicada' },
-      { $set: { estado: 'reemplazada' } },
+  // Marca best-effort (nunca lanza) una corrida 'procesando' como 'fallida' cuando
+  // algo revienta antes de poder promoverla — no bloquea el índice único parcial
+  // (que solo mira estado:'aplicada'), así que esto es solo para que
+  // listarCorridas() no la muestre como ambigua/colgada; si el marcado mismo
+  // falla, se loguea y se sigue (el error original siempre se re-lanza).
+  async function marcarFallida(session) {
+    await ConciliacionRealRun.updateOne(
+      { runId, estado: 'procesando' },
+      { $set: { estado: 'fallida' } },
       { session },
-    );
+    ).catch((err) => {
+      logger.warn(`[conciliacion-real] no se pudo marcar 'fallida' la corrida ${runId}: ${err.message}`);
+    });
+  }
 
+  async function persistir(session) {
+    // Captura la corrida 'aplicada' vigente de este banco+mes (si hay) justo antes
+    // de escribir nada — es la base del optimistic locking de más abajo. Sin esto,
+    // dos corridas concurrentes del mismo banco+mes podían pisarse en silencio sin
+    // ningún 409 (CRITICAL #2 de la review de PR4): conTransaccion() NO da
+    // atomicidad real en Mongo standalone (ver encabezado del archivo), así que la
+    // única forma de detectar la carrera es comparar contra este snapshot.
+    const corridaVigente = await ConciliacionRealRun.findOne(
+      { banco, year: y, month: m, estado: 'aplicada' },
+      null,
+      { session },
+    ).lean();
+    const corridaVigenteId = corridaVigente?.runId ?? null;
+
+    // 1) Insertar la corrida nueva en 'procesando'. Este estado NO compite con el
+    //    índice único parcial {banco,year,month,estado:'aplicada'} (PR2) — insertar
+    //    acá todavía no puede bloquear ni competir con ninguna otra corrida.
     const [runDoc] = await ConciliacionRealRun.create([nuevaCorrida], { session });
 
+    // 2) Aplicar los cambios a BankMovement ANTES de prometer nada a 'aplicada'
+    //    (CRITICAL #1 de la review de PR4): si esto revienta a medio camino en
+    //    Mongo standalone (sin transacción real), la corrida nueva queda
+    //    'procesando' -> 'fallida' y la 'aplicada' anterior sigue intacta — ya no
+    //    puede quedar una corrida 'aplicada' huérfana bloqueando el índice único.
     if (movUpdates.size > 0) {
       const ops = [];
       for (const [id, conciliacionReal] of movUpdates) {
@@ -303,10 +332,48 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
           },
         });
       }
-      await BankMovement.bulkWrite(ops, { ordered: false, session });
+      try {
+        await BankMovement.bulkWrite(ops, { ordered: false, session });
+      } catch (err) {
+        await marcarFallida(session);
+        throw err;
+      }
     }
 
-    return runDoc;
+    // 3) Solo con BankMovement ya consistente: voltear la corrida anterior (si la
+    //    había) condicionado a que siga siendo la MISMA que vimos en el paso 1
+    //    (optimistic lock por runId). Si ya no lo es, otra corrida de este
+    //    banco+mes se aplicó mientras esta se procesaba: se rechaza con 409 en vez
+    //    de pisarla en silencio.
+    if (corridaVigenteId) {
+      const flip = await ConciliacionRealRun.findOneAndUpdate(
+        { banco, year: y, month: m, estado: 'aplicada', runId: corridaVigenteId },
+        { $set: { estado: 'reemplazada' } },
+        { session },
+      );
+      if (!flip) {
+        await marcarFallida(session);
+        logger.warn(`[conciliacion-real] corrida ${runId} abortada: otra corrida ya reemplazó la vigente de ${banco} ${y}-${m} mientras se procesaba.`);
+        throw new ConflictError(
+          `Otra corrida reemplazó la conciliación vigente de ${banco} ${y}-${m} mientras esta se procesaba. Vuelve a intentar.`,
+        );
+      }
+    }
+
+    // 4) Promover la corrida nueva a 'aplicada'. Si no había corrida vigente en el
+    //    paso 1 pero alguien insertó una entre tanto, este $set choca con el
+    //    índice único parcial (E11000 — mismo contrato de error que antes, ver
+    //    catch de correrConciliacion abajo).
+    const promovida = await ConciliacionRealRun.findOneAndUpdate(
+      { runId, estado: 'procesando' },
+      { $set: { estado: 'aplicada' } },
+      { session, new: true },
+    );
+    if (!promovida) {
+      throw new Error(`conciliacion-real: no se pudo promover la corrida ${runId} a 'aplicada' (estado inesperado).`);
+    }
+
+    return promovida;
   }
 
   let runDoc;
@@ -364,8 +431,12 @@ async function revertirCorrida(runId, usuario) {
     );
   }
 
-  async function persistir(session) {
-    await BankMovement.updateMany(
+  // Nombrada distinto de persistir() (correrConciliacion, arriba) a propósito —
+  // dos funciones locales con el mismo nombre en el mismo archivo son fáciles de
+  // confundir al leer sin IDE con scope resaltado (WARNING no bloqueante de la
+  // review de PR4).
+  async function persistirRevert(session) {
+    const resultado = await BankMovement.updateMany(
       { banco: run.banco, 'conciliacionReal.runId': runId },
       [
         {
@@ -418,6 +489,18 @@ async function revertirCorrida(runId, usuario) {
       { session },
     );
 
+    // CRITICAL #1 de la review de PR4: antes NUNCA se verificaba el resultado de
+    // updateMany(), así que un pipeline que no encontraba la entrada de
+    // _changelog a revertir (p.ej. changelog ya corrupto/revertido por otra vía)
+    // reportaba éxito sin haber revertido nada. matchedCount>0 && modifiedCount===0
+    // significa justo eso: había movimientos de esta corrida pero ninguno cambió.
+    if (resultado.matchedCount > 0 && resultado.modifiedCount === 0) {
+      logger.warn(`[conciliacion-real] revertirCorrida: ${resultado.matchedCount} movimiento(s) de la corrida ${runId} no se pudieron revertir (changelog inconsistente).`);
+      throw new Error(
+        `No se pudo revertir la corrida ${runId}: ${resultado.matchedCount} movimiento(s) encontrados pero ninguno se revirtió (changelog inconsistente).`,
+      );
+    }
+
     run.estado = 'revertida';
     run.revertidaPor = _usuarioSnapshot(usuario);
     run.revertidaEn = new Date();
@@ -428,7 +511,7 @@ async function revertirCorrida(runId, usuario) {
 
   let runActualizado;
   try {
-    runActualizado = await conTransaccion(persistir);
+    runActualizado = await conTransaccion(persistirRevert);
   } catch (err) {
     throw _traducirErrorDuplicado(err, run.banco, run.year, run.month);
   }

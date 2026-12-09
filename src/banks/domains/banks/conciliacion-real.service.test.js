@@ -134,12 +134,34 @@ function mockCandidatos(lista) {
   BankMovement.find.mockReturnValue({ lean: jest.fn().mockResolvedValue(lista) });
 }
 
+// corridaCreada guarda en memoria la corrida insertada por create() para que el
+// mock de findOneAndUpdate (paso "promover a aplicada" de persistir()) pueda
+// devolver el documento completo (resumen/lineas/sobraIds), igual que lo haría
+// Mongo real con `{new:true}`.
+let corridaCreada = null;
+
 beforeEach(() => {
   jest.clearAllMocks();
+  corridaCreada = null;
   conTransaccion.mockImplementation((fn) => fn(null)); // standalone por default (sin replica set)
   BankMovement.bulkWrite.mockResolvedValue({ modifiedCount: 0 });
-  ConciliacionRealRun.findOneAndUpdate.mockResolvedValue(null);
-  ConciliacionRealRun.create.mockImplementation(async (docs) => [{ ...docs[0], toObject() { return { ...this }; } }]);
+  // Sin corrida 'aplicada' vigente por default (caso "primera corrida del mes").
+  ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+  ConciliacionRealRun.updateOne.mockResolvedValue({ acknowledged: true });
+  ConciliacionRealRun.create.mockImplementation(async (docs) => {
+    corridaCreada = { ...docs[0] };
+    return [{ ...corridaCreada, toObject() { return { ...this }; } }];
+  });
+  // Por default: el flip de la corrida anterior no encuentra nada que voltear
+  // (no hay corridaVigenteId), y el paso de "promover" (filter.estado==='procesando')
+  // siempre tiene éxito devolviendo la corrida creada con estado 'aplicada'.
+  ConciliacionRealRun.findOneAndUpdate.mockImplementation(async (filter) => {
+    if (filter.estado === 'procesando') {
+      corridaCreada = { ...corridaCreada, estado: 'aplicada' };
+      return { ...corridaCreada, toObject() { return { ...this }; } };
+    }
+    return null;
+  });
 });
 
 describe('correrConciliacion — validación de entrada', () => {
@@ -327,27 +349,108 @@ describe('correrConciliacion — Capa A + Capa B (matching y clasificación)', (
 });
 
 describe('correrConciliacion — persistencia (re-subida y locking)', () => {
-  test('voltea la corrida "aplicada" previa a "reemplazada" ANTES de insertar la nueva', async () => {
-    mockCandidatos([]);
-    await correrConciliacion('BBVA', 2026, 11, [], USER);
+  test('inserta la corrida nueva en "procesando", aplica bulkWrite y SOLO al final la promueve a "aplicada"', async () => {
+    const cand = fakeMov({
+      _id: 'mov-1', numeroAutorizacion: '123456', deposito: 1000, status: 'identificado', saldoErp: 1000, erpLinks: [{ erpId: 'E1' }],
+    });
+    mockCandidatos([cand]);
+    const linea = fakeLinea({ idx: 0, numeroAutorizacion: '123456', deposito: 1000 });
 
-    expect(ConciliacionRealRun.findOneAndUpdate).toHaveBeenCalledWith(
-      { banco: 'BBVA', year: 2026, month: 11, estado: 'aplicada' },
-      { $set: { estado: 'reemplazada' } },
+    const resultado = await correrConciliacion('BBVA', 2026, 11, [linea], USER);
+
+    expect(ConciliacionRealRun.create).toHaveBeenCalledWith(
+      [expect.objectContaining({ estado: 'procesando' })],
       { session: null },
     );
-    const ordenFlip = ConciliacionRealRun.findOneAndUpdate.mock.invocationCallOrder[0];
     const ordenCreate = ConciliacionRealRun.create.mock.invocationCallOrder[0];
-    expect(ordenFlip).toBeLessThan(ordenCreate);
+    const ordenBulkWrite = BankMovement.bulkWrite.mock.invocationCallOrder[0];
+    const ordenPromover = ConciliacionRealRun.findOneAndUpdate.mock.calls
+      .map((args, i) => (args[0].estado === 'procesando' ? ConciliacionRealRun.findOneAndUpdate.mock.invocationCallOrder[i] : -1))
+      .find((v) => v >= 0);
+    expect(ordenCreate).toBeLessThan(ordenBulkWrite);
+    expect(ordenBulkWrite).toBeLessThan(ordenPromover);
+    expect(resultado.estado).toBe('aplicada');
   });
 
-  test('conflicto de corrida concurrente (E11000 del índice único parcial): ConflictError 409', async () => {
+  test('con corrida previa "aplicada": la voltea a "reemplazada" condicionada a su runId (optimistic lock) ANTES de promover la nueva', async () => {
+    mockCandidatos([]);
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ runId: 'run-anterior' }) });
+    ConciliacionRealRun.findOneAndUpdate.mockImplementation(async (filter) => {
+      if (filter.estado === 'procesando') {
+        corridaCreada = { ...corridaCreada, estado: 'aplicada' };
+        return { ...corridaCreada, toObject() { return { ...this }; } };
+      }
+      if (filter.runId === 'run-anterior') return { runId: 'run-anterior', estado: 'reemplazada' };
+      return null;
+    });
+
+    await correrConciliacion('BBVA', 2026, 11, [], USER);
+
+    const flipCallIdx = ConciliacionRealRun.findOneAndUpdate.mock.calls.findIndex(([f]) => f.runId === 'run-anterior');
+    const promoteCallIdx = ConciliacionRealRun.findOneAndUpdate.mock.calls.findIndex(([f]) => f.estado === 'procesando');
+    expect(flipCallIdx).toBeGreaterThanOrEqual(0);
+    expect(ConciliacionRealRun.findOneAndUpdate.mock.calls[flipCallIdx]).toEqual([
+      { banco: 'BBVA', year: 2026, month: 11, estado: 'aplicada', runId: 'run-anterior' },
+      { $set: { estado: 'reemplazada' } },
+      { session: null },
+    ]);
+    const ordenFlip = ConciliacionRealRun.findOneAndUpdate.mock.invocationCallOrder[flipCallIdx];
+    const ordenPromover = ConciliacionRealRun.findOneAndUpdate.mock.invocationCallOrder[promoteCallIdx];
+    expect(ordenFlip).toBeLessThan(ordenPromover);
+  });
+
+  test('CRITICAL corregido — carrera real: la corrida previa esperada ya no está "aplicada" cuando se intenta voltear -> ConflictError 409, nunca promueve', async () => {
+    mockCandidatos([]);
+    // Capturamos 'run-viejo' como vigente al empezar, pero para cuando intentamos
+    // voltearla (optimistic lock) otra corrida concurrente ya la reemplazó — el
+    // findOneAndUpdate condicionado por runId no encuentra nada.
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ runId: 'run-viejo' }) });
+    ConciliacionRealRun.findOneAndUpdate.mockImplementation(async (filter) => {
+      if (filter.runId === 'run-viejo') return null;
+      return null;
+    });
+
+    await expect(correrConciliacion('BBVA', 2026, 11, [], USER)).rejects.toThrow(/reemplazó la conciliación vigente/);
+
+    const promoteLlamado = ConciliacionRealRun.findOneAndUpdate.mock.calls.some(([f]) => f.estado === 'procesando');
+    expect(promoteLlamado).toBe(false);
+    expect(ConciliacionRealRun.updateOne).toHaveBeenCalledWith(
+      { runId: expect.any(String), estado: 'procesando' },
+      { $set: { estado: 'fallida' } },
+      { session: null },
+    );
+  });
+
+  test('conflicto de corrida concurrente nueva (E11000 del índice único parcial al promover): ConflictError 409', async () => {
     mockCandidatos([]);
     const dupErr = new Error('E11000 duplicate key error collection: conciliacion_real_runs');
     dupErr.code = 11000;
-    ConciliacionRealRun.create.mockRejectedValue(dupErr);
+    ConciliacionRealRun.findOneAndUpdate.mockImplementation(async (filter) => {
+      if (filter.estado === 'procesando') throw dupErr;
+      return null;
+    });
 
     await expect(correrConciliacion('BBVA', 2026, 11, [], USER)).rejects.toThrow(/Ya hay una corrida/);
+  });
+
+  test('CRITICAL corregido — si bulkWrite falla a medio camino, la corrida queda "fallida" y NUNCA se promueve a "aplicada" (sin huérfana bloqueada)', async () => {
+    const cand = fakeMov({
+      _id: 'mov-x', numeroAutorizacion: 'A1', deposito: 10, status: 'identificado', saldoErp: 10, erpLinks: [{ erpId: 'E1' }],
+    });
+    mockCandidatos([cand]);
+    const linea = fakeLinea({ idx: 0, numeroAutorizacion: 'A1', deposito: 10 });
+    const bwErr = new Error('bulkWrite boom');
+    BankMovement.bulkWrite.mockRejectedValue(bwErr);
+
+    await expect(correrConciliacion('BBVA', 2026, 11, [linea], USER)).rejects.toThrow('bulkWrite boom');
+
+    expect(ConciliacionRealRun.updateOne).toHaveBeenCalledWith(
+      { runId: expect.any(String), estado: 'procesando' },
+      { $set: { estado: 'fallida' } },
+      { session: null },
+    );
+    const promoteLlamado = ConciliacionRealRun.findOneAndUpdate.mock.calls.some(([f]) => f.estado === 'procesando');
+    expect(promoteLlamado).toBe(false);
   });
 });
 
@@ -411,7 +514,7 @@ describe('revertirCorrida — LIFO', () => {
   test('corrida "aplicada" (la más reciente): revierte BankMovement por runId y marca la corrida "revertida"', async () => {
     const run = fakeRun({ estado: 'aplicada' });
     ConciliacionRealRun.findOne.mockResolvedValue(run);
-    BankMovement.updateMany.mockResolvedValue({ modifiedCount: 3 });
+    BankMovement.updateMany.mockResolvedValue({ matchedCount: 3, modifiedCount: 3 });
 
     const resultado = await revertirCorrida('r-1', USER);
 
@@ -426,5 +529,27 @@ describe('revertirCorrida — LIFO', () => {
     expect(run.revertidaEn).toBeInstanceOf(Date);
     expect(run.save).toHaveBeenCalledTimes(1);
     expect(resultado.estado).toBe('revertida');
+  });
+
+  test('corrida sin ningún BankMovement asociado (solo líneas "falta"/"fuera_mes"): matchedCount=0 es válido, sí revierte', async () => {
+    const run = fakeRun({ estado: 'aplicada' });
+    ConciliacionRealRun.findOne.mockResolvedValue(run);
+    BankMovement.updateMany.mockResolvedValue({ matchedCount: 0, modifiedCount: 0 });
+
+    const resultado = await revertirCorrida('r-1', USER);
+
+    expect(run.estado).toBe('revertida');
+    expect(resultado.estado).toBe('revertida');
+  });
+
+  test('CRITICAL corregido — updateMany encuentra movimientos pero no revierte ninguno (changelog inconsistente): lanza error y NO marca la corrida como revertida', async () => {
+    const run = fakeRun({ estado: 'aplicada' });
+    ConciliacionRealRun.findOne.mockResolvedValue(run);
+    BankMovement.updateMany.mockResolvedValue({ matchedCount: 2, modifiedCount: 0 });
+
+    await expect(revertirCorrida('r-1', USER)).rejects.toThrow(/changelog inconsistente/);
+
+    expect(run.estado).toBe('aplicada');
+    expect(run.save).not.toHaveBeenCalled();
   });
 });

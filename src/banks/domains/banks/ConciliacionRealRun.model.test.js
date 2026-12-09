@@ -47,10 +47,10 @@ describe('ConciliacionRealRun schema', () => {
     expect(doc.usuario.nombre).toBeNull();
   });
 
-  test('estado: enum aplicada/reemplazada/revertida, default aplicada', () => {
+  test('estado: enum procesando/aplicada/reemplazada/revertida/fallida, default procesando', () => {
     const path = ConciliacionRealRun.schema.path('estado');
-    expect(path.enumValues.sort()).toEqual(['aplicada', 'reemplazada', 'revertida']);
-    expect(path.defaultValue).toBe('aplicada');
+    expect(path.enumValues.sort()).toEqual(['aplicada', 'fallida', 'procesando', 'reemplazada', 'revertida']);
+    expect(path.defaultValue).toBe('procesando');
   });
 
   test('resumen: 6 contadores en 0 por default', () => {

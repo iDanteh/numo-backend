@@ -41,13 +41,21 @@ const conciliacionRealRunSchema = new mongoose.Schema({
     nombre: { type: String, default: null },
   },
 
+  // 'procesando' — corrida recién insertada, todavía escribiendo BankMovement; NO
+  //                compite con el índice único parcial de abajo (que solo mira
+  //                estado:'aplicada'), así que nunca puede bloquearlo ni quedar
+  //                "huérfana y bloqueada" si falla a medio camino (ver fix de los
+  //                2 CRITICAL de la review de PR4 en conciliacion-real.service.js).
   // 'aplicada'   — corrida vigente, su resultado es el que se ve reflejado en BankMovement.conciliacionReal
   // 'reemplazada' — una re-subida posterior del mismo banco+mes la reemplazó
   // 'revertida'  — un usuario con banks:admin la revirtió (ver revertidaPor/revertidaEn)
+  // 'fallida'    — quedó 'procesando' y el bulkWrite sobre BankMovement falló a
+  //                medio camino (standalone, sin transacción real); no bloquea
+  //                nada, una re-subida posterior del mismo banco+mes la reemplaza.
   estado: {
     type:     String,
-    enum:     ['aplicada', 'reemplazada', 'revertida'],
-    default:  'aplicada',
+    enum:     ['procesando', 'aplicada', 'reemplazada', 'revertida', 'fallida'],
+    default:  'procesando',
     index:    true,
   },
 

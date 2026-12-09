@@ -9,7 +9,36 @@
 // arma movimientos estructurados con la forma EXACTA que ya consume
 // conciliacion-real.service.js (Fase 4, NO MODIFICAR esa forma):
 // `{idx,fecha,concepto,deposito,retiro,saldo,numeroAutorizacion,
-// referenciaNumerica}`.
+// referenciaNumerica}`, MÁS el campo nuevo y opcional `saldoOperacion`
+// (ver bloque "Dos saldos por día" más abajo).
+//
+// Dos saldos por día (verificación empírica contra PDF real de BBVA,
+// 2026-12-09, confirmado por el usuario): el encabezado de columnas imprime
+// DOS saldos en este orden, inmediatamente después del monto cargo/abono de
+// la línea de cierre del día: `SALDO OPERACIÓN` y luego `SALDO LIQUIDACIÓN`.
+// Cuando la fecha OPER != fecha LIQ (algo frecuente: ~17/29 días en una
+// muestra real) ambos valores DIFIEREN, a veces por montos grandes. Decisión
+// de diseño confirmada con el usuario:
+//   - `saldo` (el campo YA consumido por conciliacion-real.service.js, Fase 4
+//     cerrada) pasa a representar el SALDO LIQUIDACIÓN — es el saldo
+//     relevante para conciliación bancaria real (dinero ya aplicado), no el
+//     de operación (puede incluir movimientos del mismo día aún no
+//     liquidados). Esto NO rompe Fase 4: se confirmó por lectura/grep que
+//     conciliacion-real.service.js solo pasa `linea.saldo` tal cual, sin
+//     asumir en ningún lado que significaba "operación".
+//   - `saldoOperacion` es un campo NUEVO y OPCIONAL, puramente aditivo, que
+//     expone el SALDO OPERACIÓN por separado (el usuario pidió explícitamente
+//     guardar AMBOS valores, no elegir uno solo). Solo existe en BBVA por
+//     ahora; Banamex (PR3d, tasks.md 3.8-3.9) no tiene por qué reproducir este
+//     mismo layout de 2 saldos sin verificarlo primero contra su propio PDF
+//     real.
+//   - Si la línea de cierre del día solo trae UN token numérico de saldo (en
+//     vez de 2), se asume que ese día OPER y LIQ coincidieron y el banco
+//     colapsó visualmente ambos saldos en un solo valor: `saldoOperacion`
+//     queda IGUAL a `saldo` (nunca `null` cuando sí hubo saldo impreso ese
+//     día) — no se asume "dato faltante", porque BBVA siempre imprime saldo
+//     en el último movimiento del día (design.md D.1) y la ausencia de un
+//     segundo token es la única explicación consistente con esa garantía.
 //
 // Estados: PREAMBULO (antes del encabezado de columnas: lee el período y
 // deriva las bandas de columna CARGOS/ABONOS) -> DETALLE (movimientos reales,
@@ -131,7 +160,16 @@ function _cerrarMovimiento(acumulado, idx, periodoHasta) {
   const deposito = columna === 'abonos' ? monto : null;
   const retiro = columna === 'cargos' ? monto : null;
 
-  const saldo = acumulado.saldoToken ? _parseMonto(acumulado.saldoToken.str) : null;
+  // saldoOperacion/saldo (=LIQUIDACIÓN): ver bloque "Dos saldos por día" en
+  // la cabecera del archivo. Si solo se imprimió un token de saldo, se asume
+  // colapso OPER=LIQ y saldoOperacion queda igual a saldo (nunca null cuando
+  // sí hubo saldo impreso).
+  const saldoOperacion = acumulado.saldoOperacionToken
+    ? _parseMonto(acumulado.saldoOperacionToken.str)
+    : null;
+  const saldo = acumulado.saldoLiquidacionToken
+    ? _parseMonto(acumulado.saldoLiquidacionToken.str)
+    : saldoOperacion;
 
   // numeroAutorizacion: reusa VERBATIM las guardas de bank-ids.js sobre el
   // concepto ya armado. Se descarta deliberadamente el `referenciaNumerica`
@@ -162,6 +200,7 @@ function _cerrarMovimiento(acumulado, idx, periodoHasta) {
     deposito,
     retiro,
     saldo,
+    saldoOperacion,
     numeroAutorizacion,
     referenciaNumerica,
   };
@@ -174,9 +213,15 @@ function _cerrarMovimiento(acumulado, idx, periodoHasta) {
  * Recorre de atrás hacia adelante: el saldo "vigente" se resetea en cuanto
  * cambia el día (vía `fecha.getTime()` como clave), para no filtrar el saldo
  * de un día a los movimientos sin saldo de OTRO día.
+ *
+ * Propaga TAMBIÉN `saldoOperacion` con la misma lógica (mismo movimiento de
+ * cierre de día que trae `saldo` es el que trae `saldoOperacion`, así que
+ * comparten el mismo "vigente" y la misma clave de día — ver bloque "Dos
+ * saldos por día" en la cabecera del archivo).
  */
 function _propagarSaldoDiario(movimientos) {
   let saldoVigente = null;
+  let saldoOperacionVigente = null;
   let claveDiaVigente = null;
 
   for (let i = movimientos.length - 1; i >= 0; i--) {
@@ -184,9 +229,11 @@ function _propagarSaldoDiario(movimientos) {
     const claveDia = mov.fecha.getTime();
     if (mov.saldo !== null) {
       saldoVigente = mov.saldo;
+      saldoOperacionVigente = mov.saldoOperacion;
       claveDiaVigente = claveDia;
     } else if (claveDia === claveDiaVigente) {
       mov.saldo = saldoVigente;
+      mov.saldoOperacion = saldoOperacionVigente;
     }
   }
 }
@@ -310,8 +357,16 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
         }
         const descripcionBase = resto.slice(0, montoIdx).map((t) => t.str).join(' ');
         const importeToken = resto[montoIdx];
-        const saldoToken = resto[montoIdx + 1] && RE_MONTO.test(resto[montoIdx + 1].str)
+        // BBVA imprime (cuando imprime saldo ese día) DOS tokens numéricos
+        // seguidos tras el monto, en este orden: SALDO OPERACIÓN, luego
+        // SALDO LIQUIDACIÓN (ver bloque "Dos saldos por día" en la cabecera
+        // del archivo). Si solo hay un token, `saldoLiquidacionToken` queda
+        // `null` acá y `_cerrarMovimiento` decide el colapso OPER=LIQ.
+        const saldoOperacionToken = resto[montoIdx + 1] && RE_MONTO.test(resto[montoIdx + 1].str)
           ? resto[montoIdx + 1]
+          : null;
+        const saldoLiquidacionToken = resto[montoIdx + 2] && RE_MONTO.test(resto[montoIdx + 2].str)
+          ? resto[montoIdx + 2]
           : null;
 
         movimientoAbierto = {
@@ -320,7 +375,8 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
           descripcionBase,
           cuerpo: [],
           importeToken,
-          saldoToken,
+          saldoOperacionToken,
+          saldoLiquidacionToken,
           bandasColumna,
         };
         continue;

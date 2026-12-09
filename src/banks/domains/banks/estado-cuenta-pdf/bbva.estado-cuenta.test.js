@@ -89,11 +89,17 @@ function continuacion(page, y, texto) {
 
 /**
  * Línea de INICIO de movimiento: `DD/MMM DD/MMM COD DESCRIPCION <importe>
- * [saldo]` (design.md D.1). `montoXEnd` decide la columna (cargo/abono) vía
- * la banda más cercana.
+ * [saldoOperacion] [saldoLiquidacion]` (design.md D.1 + verificación empírica
+ * de 2 saldos por día, ver cabecera de bbva.estado-cuenta.js). `montoXEnd`
+ * decide la columna (cargo/abono) vía la banda más cercana.
+ *
+ * `saldoStr` (legado, mantenido por los fixtures existentes) imprime un
+ * ÚNICO token de saldo (caso OPER=LIQ colapsado). Para el caso real con 2
+ * saldos distintos, usar `saldoOperacionStr`+`saldoLiquidacionStr`.
  */
 function inicioMovimiento({
-  page = 1, y, fecha, cod = 'N06', descripcion, montoStr, montoXEnd, saldoStr = null,
+  page = 1, y, fecha, cod = 'N06', descripcion, montoStr, montoXEnd,
+  saldoStr = null, saldoOperacionStr = null, saldoLiquidacionStr = null,
 }) {
   const tokens = [tok(fecha, 50), tok(fecha, 100), tok(cod, 150)];
   let x = 200;
@@ -102,7 +108,12 @@ function inicioMovimiento({
     x += palabra.length * 7 + 10;
   }
   tokens.push(tok(montoStr, x, montoXEnd));
-  if (saldoStr) {
+  if (saldoOperacionStr && saldoLiquidacionStr) {
+    let xSaldo = montoXEnd + 60;
+    tokens.push(tok(saldoOperacionStr, xSaldo, xSaldo + saldoOperacionStr.length * 6));
+    xSaldo += saldoOperacionStr.length * 6 + 20;
+    tokens.push(tok(saldoLiquidacionStr, xSaldo, xSaldo + saldoLiquidacionStr.length * 6));
+  } else if (saldoStr) {
     const xSaldo = montoXEnd + 60;
     tokens.push(tok(saldoStr, xSaldo, xSaldo + saldoStr.length * 6));
   }
@@ -142,6 +153,7 @@ describe('parseEstadoCuentaBBVA', () => {
     expect(mov.retiro).toBe(1234.56);
     expect(mov.deposito).toBeNull();
     expect(mov.saldo).toBeNull();
+    expect(mov.saldoOperacion).toBeNull();
   });
 
   test('mantiene un movimiento abierto cuando sus líneas de continuación cruzan un salto de página', () => {
@@ -194,6 +206,58 @@ describe('parseEstadoCuentaBBVA', () => {
     expect(dos.saldo).toBe(9400.00);
     expect(tres.saldo).toBe(9400.00);
     expect(cuatro.saldo).toBe(9450.00);
+    // Un único token de saldo impreso -> colapso OPER=LIQ (ver cabecera del
+    // archivo fuente): saldoOperacion queda igual a saldo, nunca null.
+    expect(uno.saldoOperacion).toBe(9400.00);
+    expect(dos.saldoOperacion).toBe(9400.00);
+    expect(tres.saldoOperacion).toBe(9400.00);
+    expect(cuatro.saldoOperacion).toBe(9450.00);
+  });
+
+  test('BBVA imprime 2 saldos por día (OPERACIÓN y LIQUIDACIÓN); saldo=LIQUIDACIÓN y saldoOperacion se propagan por separado', () => {
+    const lineas = [
+      ...preambulo(),
+      // Día 1: fecha OPER != fecha LIQ -> ambos saldos difieren. Solo el
+      // último movimiento del día trae los 2 saldos impresos.
+      inicioMovimiento({
+        y: 740, fecha: '05/DIC', descripcion: 'CARGO UNO', montoStr: '100.00', montoXEnd: X_CARGOS_END,
+      }),
+      inicioMovimiento({
+        y: 730,
+        fecha: '05/DIC',
+        descripcion: 'CARGO DOS',
+        montoStr: '200.00',
+        montoXEnd: X_CARGOS_END,
+        saldoOperacionStr: '8,500.00',
+        saldoLiquidacionStr: '9,200.00',
+      }),
+      // Día 2: también con los 2 saldos, para confirmar que no se cruzan.
+      inicioMovimiento({
+        y: 720,
+        fecha: '06/DIC',
+        descripcion: 'ABONO TRES',
+        montoStr: '50.00',
+        montoXEnd: X_ABONOS_END,
+        saldoOperacionStr: '8,600.00',
+        saldoLiquidacionStr: '9,250.00',
+      }),
+      lineaFin(2, '300.00', 1, '50.00'),
+    ];
+
+    const { lineas: movimientos } = parseEstadoCuentaBBVA(lineas);
+
+    expect(movimientos).toHaveLength(3);
+    const [uno, dos, tres] = movimientos;
+
+    // Día 1: ambos movimientos heredan los 2 saldos del cierre del día 1.
+    expect(uno.saldo).toBe(9200.00);
+    expect(uno.saldoOperacion).toBe(8500.00);
+    expect(dos.saldo).toBe(9200.00);
+    expect(dos.saldoOperacion).toBe(8500.00);
+
+    // Día 2: no hereda nada del día 1.
+    expect(tres.saldo).toBe(9250.00);
+    expect(tres.saldoOperacion).toBe(8600.00);
   });
 
   test('descarta el aviso interleaved de la página 1 (fuera de la banda de descripción), incluso entre 2 movimientos', () => {

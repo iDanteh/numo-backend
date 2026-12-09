@@ -398,26 +398,58 @@ describe('parseEstadoCuentaBBVA', () => {
     expect(movimientos[1].fecha).toEqual(new Date(Date.UTC(2027, 0, 5, 12)));
   });
 
-  test('extrae totalesDeclarados tal como se imprimen, sin validarlos (el self-check es responsabilidad de la tarea 3.10)', () => {
+  test('totalesDeclarados que no cuadran con los movimientos reales -> 422 ESTADO_CUENTA_INCONSISTENTE (self-check, tarea 3.10)', () => {
     const lineas = [
       ...preambulo(),
       inicioMovimiento({
         y: 740, fecha: '05/DIC', descripcion: 'UNICO MOVIMIENTO', montoStr: '100.00', montoXEnd: X_CARGOS_END,
       }),
       // Totales deliberadamente INCONSISTENTES con el único movimiento real
-      // de arriba — este módulo NO debe lanzar ESTADO_CUENTA_INCONSISTENTE
-      // (eso lo valida el self-check compartido de la tarea 3.10, todavía no
-      // wireado), solo reportar fielmente lo impreso.
+      // de arriba — el self-check compartido (self-check.js, wireado en esta
+      // unidad) debe fallar ruidosamente en vez de devolver `lineas` parcial.
       lineaFin(99, '99,999.99', 50, '50,000.00'),
     ];
 
-    const resultado = parseEstadoCuentaBBVA(lineas);
+    expect(() => parseEstadoCuentaBBVA(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'ESTADO_CUENTA_INCONSISTENTE',
+    }));
+  });
 
-    expect(resultado.lineas).toHaveLength(1);
-    expect(resultado.totalesDeclarados).toEqual({
-      cargos: { cantidad: 99, monto: 99999.99 },
-      abonos: { cantidad: 50, monto: 50000.00 },
-    });
+  test('totalesDeclarados que SÍ cuadran con los movimientos reales no lanza (self-check, tarea 3.10)', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({
+        y: 740, fecha: '05/DIC', descripcion: 'UNICO MOVIMIENTO', montoStr: '100.00', montoXEnd: X_CARGOS_END,
+      }),
+      lineaFin(1, '100.00', 0, '0.00'),
+    ];
+
+    expect(() => parseEstadoCuentaBBVA(lineas)).not.toThrow();
+  });
+
+  test('saldo corrido que no cuadra con el saldo impreso del día siguiente -> 422 ESTADO_CUENTA_INCONSISTENTE (self-check, tarea 3.10), aunque los totales declarados sí cuadren', () => {
+    const lineas = [
+      ...preambulo(),
+      // Día 1: cierra con saldo impreso 9,000.00 — primer saldo impreso del
+      // documento, se usa como ancla (BBVA no declara un saldo de apertura
+      // separado, ver self-check.js). Nada que comparar todavía.
+      inicioMovimiento({
+        y: 740, fecha: '05/DIC', descripcion: 'CARGO UNO', montoStr: '100.00', montoXEnd: X_CARGOS_END, saldoStr: '9,000.00',
+      }),
+      // Día 2: el saldo corrido real sería 9,000.00 + 50.00 = 9,050.00, pero
+      // el PDF (ficticio) imprime 50,000.00 — una divergencia real que el
+      // self-check debe detectar.
+      inicioMovimiento({
+        y: 730, fecha: '06/DIC', descripcion: 'ABONO DOS', montoStr: '50.00', montoXEnd: X_ABONOS_END, saldoStr: '50,000.00',
+      }),
+      lineaFin(1, '100.00', 1, '50.00'), // totales declarados SÍ cuadran con los movimientos reales
+    ];
+
+    expect(() => parseEstadoCuentaBBVA(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'ESTADO_CUENTA_INCONSISTENTE',
+    }));
   });
 
   test('sin encabezado de columnas reconocible (FECHA/CARGOS/ABONOS) -> 422 LAYOUT_NO_RECONOCIDO', () => {

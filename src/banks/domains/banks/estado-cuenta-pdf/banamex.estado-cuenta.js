@@ -109,15 +109,19 @@
 //    (422 LAYOUT_NO_RECONOCIDO) en vez de descartar en silencio o devolver
 //    un movimiento sin importe.
 //
-// El self-check obligatorio de totales/saldo (design.md D.2 punto 6) sigue
-// siendo un helper COMPARTIDO con bbva.estado-cuenta.js (tasks.md 3.10,
-// todavía no existe, corrida futura). Este módulo YA extrae fielmente
-// `totalesDeclarados`/`saldoAnterior` tal como se imprimen (sin validarlos
-// contra la suma real de `lineas`), mismo criterio que PR3c.
+// El self-check obligatorio de totales/saldo (design.md D.2 punto 6, tasks.md
+// 3.10, PR3e) sigue siendo un helper COMPARTIDO con bbva.estado-cuenta.js
+// (self-check.js). A diferencia de BBVA, acá `totalesDeclarados` YA usa los
+// mismos nombres de campo que espera self-check.js (`depositos`/`retiros`),
+// así que se pasa directo sin normalizar. `saldoAnterior` (campo propio de
+// este banco, ver decisión de diseño #5) se pasa como `saldoInicial` — a
+// diferencia de BBVA, que no declara un saldo de apertura separado y por eso
+// ancla al primer saldo impreso.
 
 const { UnprocessableError } = require('../../../shared/errors/AppError');
 const { derivarBandasColumna, asignarColumnaPorX } = require('./pdf-lines');
 const { derivarIdsBanamex } = require('../bank-ids');
+const { validarEstadoCuenta } = require('./self-check');
 
 const MESES_ABREV = {
   ENE: 1, FEB: 2, MAR: 3, ABR: 4, MAY: 5, JUN: 6,
@@ -455,6 +459,16 @@ function parseEstadoCuentaBanamex(lineasVisuales) {
       'El estado de cuenta Banamex terminó con un movimiento abierto que nunca recibió su línea HORA de cierre.',
     );
   }
+
+  // Self-check obligatorio (design.md D.2 punto 6, tasks.md 3.10): se corre
+  // SIEMPRE, ANTES de propagar el saldo (ver contrato de llamada en
+  // self-check.js), para poder distinguir un saldo REALMENTE impreso de uno
+  // rellenado por `_propagarSaldoDiario`.
+  validarEstadoCuenta({
+    lineas: movimientos,
+    totalesDeclarados,
+    saldoInicial: saldoAnterior,
+  });
 
   _propagarSaldoDiario(movimientos);
 

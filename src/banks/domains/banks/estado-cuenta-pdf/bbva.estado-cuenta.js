@@ -65,19 +65,21 @@
 // "FOLIO:0097" dentro del concepto NUNCA alimenta referenciaNumerica acá
 // (a diferencia del Excel viejo) — es una decisión deliberada, no un olvido.
 //
-// El self-check obligatorio de totales/saldo (design.md D.2 punto 6) es un
-// helper COMPARTIDO con banamex.estado-cuenta.js (tasks.md 3.10, todavía no
-// existe, corrida futura). Este módulo YA extrae fielmente `totalesDeclarados`
-// tal como se imprimen en "Total de Movimientos" (sin validarlos contra la
-// suma real de `lineas`), para que 3.10 pueda wirear la validación después sin
-// tocar esta lógica de parseo. Por eso un fixture de "totales que no cuadran"
-// en bbva.estado-cuenta.test.js NO lanza `ESTADO_CUENTA_INCONSISTENTE` — solo
-// prueba que la extracción es fiel incluso cuando el estado de cuenta
-// (ficticio) está mal armado.
+// El self-check obligatorio de totales/saldo (design.md D.2 punto 6, tasks.md
+// 3.10, PR3e) es un helper COMPARTIDO con banamex.estado-cuenta.js
+// (self-check.js). Se invoca ACÁ mismo, al final de parseEstadoCuentaBBVA,
+// usando `movimientos` SIN PROPAGAR (antes de `_propagarSaldoDiario`, ver
+// contrato de llamada documentado en self-check.js) y pasándole
+// `totalesDeclarados` ya NORMALIZADO de `{cargos,abonos}` a
+// `{retiros,depositos}` (self-check.js no sabe de bancos). BBVA no declara un
+// saldo de apertura separado (a diferencia de Banamex, que sí imprime "Saldo
+// Anterior"), así que se le pasa `saldoInicial: null` — self-check.js ancla
+// entonces al primer saldo impreso del documento.
 
 const { UnprocessableError } = require('../../../shared/errors/AppError');
 const { derivarBandasColumna, asignarColumnaPorX } = require('./pdf-lines');
 const { derivarIdsBBVA, normalizeAuthNum } = require('../bank-ids');
+const { validarEstadoCuenta } = require('./self-check');
 
 const MESES = {
   ENE: 1, FEB: 2, MAR: 3, ABR: 4, MAY: 5, JUN: 6,
@@ -400,6 +402,21 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
   }
 
   cerrarSiHayAbierto(); // documento sin marcador de fin explícito (defensivo)
+
+  // Self-check obligatorio (design.md D.2 punto 6, tasks.md 3.10): se corre
+  // SIEMPRE, ANTES de propagar el saldo (ver contrato de llamada en
+  // self-check.js), para poder distinguir un saldo REALMENTE impreso de uno
+  // rellenado por `_propagarSaldoDiario`. `totalesDeclarados` se normaliza
+  // acá de los nombres de campo de BBVA (cargos/abonos) a los nombres
+  // bank-agnósticos que espera self-check.js (retiros/depositos) — cargos
+  // son retiros, abonos son depósitos (ver design.md D.1/D.2).
+  validarEstadoCuenta({
+    lineas: movimientos,
+    totalesDeclarados: totalesDeclarados
+      ? { depositos: totalesDeclarados.abonos, retiros: totalesDeclarados.cargos }
+      : null,
+    saldoInicial: null, // BBVA no declara un saldo de apertura separado (ver cabecera del archivo)
+  });
 
   _propagarSaldoDiario(movimientos);
 

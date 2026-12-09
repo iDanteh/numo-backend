@@ -64,11 +64,23 @@ function lineaSaldoAnteriorResumen(monto = '128,091.01') {
   return linea(1, 710, [tok('Saldo', 50), tok('Anterior', 90), tok(`$${monto}`, 150)]);
 }
 
-function preambulo() {
+// `totales`/`saldoAnterior` son override explícitos para que cada test pueda
+// declarar cifras que CUADREN con sus propios movimientos ficticios — desde
+// que el self-check compartido (self-check.js, PR3e, tasks.md 3.10) quedó
+// wireado acá, los defaults de `lineaTotales()`/`lineaSaldoAnteriorResumen()`
+// (cifras reales de muestra, deliberadamente grandes) ya NO sirven como
+// relleno inerte para tests que no verifican el self-check: wirear sin
+// ajustar cada caso haría que CUALQUIER test con movimientos ficticios
+// pequeños fallara por `ESTADO_CUENTA_INCONSISTENTE` sin que ese fuera su
+// propósito. Los tests que SÍ throwean antes de llegar al self-check (guardas
+// de LAYOUT_NO_RECONOCIDO) no necesitan pasar overrides.
+function preambulo({
+  depositosCant = 1737, depositosMonto = '24,035,880.17', retirosCant = 25, retirosMonto = '23,718,233.10', saldoAnteriorMonto = '128,091.01',
+} = {}) {
   return [
     lineaCorte(),
-    lineaSaldoAnteriorResumen(),
-    ...lineaTotales(),
+    lineaSaldoAnteriorResumen(saldoAnteriorMonto),
+    ...lineaTotales(depositosCant, depositosMonto, retirosCant, retirosMonto),
     lineaEncabezadoColumnas(),
   ];
 }
@@ -155,7 +167,7 @@ function encabezadoPaginaRepetido(page, y = 820) {
 describe('parseEstadoCuentaBanamex', () => {
   test('cierra el movimiento en la línea HORA, concepto armado con las líneas de continuación', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '13,547.92', retirosCant: 0, retirosMonto: '0.00' }),
       inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'PAGO RECIBIDO DE BANORTE POR' }),
       continuacion(1, 730, 'ORDEN DE ANA ISABEL CRUZ PEREZ'),
       continuacion(1, 720, 'CTA.ORDENANTE'),
@@ -182,7 +194,7 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('un movimiento que cruza un salto de página descarta el bloque de encabezado repetido (incluye texto libre de cliente)', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '2,738.93', retirosCant: 0, retirosMonto: '0.00' }),
       inicioMovimiento({ y: 100, fecha: '01 OCT', descripcion: 'PAGO RECIBIDO DE BANCOPPEL POR' }),
       continuacion(1, 90, 'ORDEN DE URIEL MENDOZA'),
       ...encabezadoPaginaRepetido(2),
@@ -210,7 +222,7 @@ describe('parseEstadoCuentaBanamex', () => {
     // encabezado y LUEGO, inmediatamente, la línea HORA que cierra el
     // movimiento abierto desde la página anterior (sin más continuaciones).
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '48,758.16', retirosCant: 0, retirosMonto: '0.00' }),
       inicioMovimiento({ y: 100, fecha: '01 OCT', descripcion: 'DEPOSITO EFECTIVO SUC OAXACA' }),
       ...encabezadoPaginaRepetido(2),
       lineaHora({ page: 2, y: 700, montoStr: '48,758.16', montoXEnd: X_DEPOSITOS_END }),
@@ -226,7 +238,7 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('extrae AUT y REF. numéricos normalizados desde las líneas CAJA/AUT y REF.', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '3,099.72', retirosCant: 0, retirosMonto: '0.00' }),
       inicioMovimiento({ y: 740, fecha: '13 OCT', descripcion: 'PAGO RECIBIDO DE SANTANDER POR' }),
       continuacion(1, 730, 'ORDEN DE RESPALDO Y ESTRATEGIA'),
       continuacion(1, 720, 'REF.6769814'),
@@ -243,7 +255,7 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('todo-ceros en AUT y en REF. normaliza a null (caso más frecuente en la muestra real)', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 0, depositosMonto: '0.00', retirosCant: 1, retirosMonto: '1,135.60' }),
       inicioMovimiento({ y: 740, fecha: '13 OCT', descripcion: 'IVA POR COMISION COBRADA' }),
       continuacion(1, 730, 'CAJA 0095 AUT 00000000'),
       lineaHora({ y: 720, montoStr: '1,135.60', montoXEnd: X_RETIROS_END }),
@@ -258,7 +270,7 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('"SALDO ANTERIOR" sin signo $ justo después del encabezado de columnas se descarta como ruido (sin movimiento abierto)', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '500.00', retirosCant: 0, retirosMonto: '0.00' }),
       lineaSaldoAnteriorDetalle(),
       inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'PRIMER MOVIMIENTO' }),
       lineaHora({ y: 730, montoStr: '500.00', montoXEnd: X_DEPOSITOS_END }),
@@ -273,7 +285,7 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('descarta el código de control de pie de página sin cortar el movimiento abierto', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '4,358.41', retirosCant: 0, retirosMonto: '0.00' }),
       inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'PAGO RECIBIDO DE INBURSA' }),
       continuacion(1, 730, 'REF.2026100'),
       pieControl(1, 720),
@@ -290,7 +302,7 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('distingue depósito de retiro únicamente por la posición X del importe bajo RETIROS/DEPOSITOS, mismo monto en ambas columnas', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '7,097.50', retirosCant: 1, retirosMonto: '7,097.50' }),
       inicioMovimiento({ y: 740, fecha: '13 OCT', descripcion: 'COMISION COBRADA' }),
       lineaHora({ y: 730, montoStr: '7,097.50', montoXEnd: X_RETIROS_END }),
       inicioMovimiento({ y: 720, fecha: '13 OCT', descripcion: 'PAGO RECIBIDO' }),
@@ -309,7 +321,12 @@ describe('parseEstadoCuentaBanamex', () => {
 
   test('saldo solo se captura cuando la línea HORA trae un segundo token numérico (día sin ningún saldo impreso deja null, sin heredar de OTRO día)', () => {
     const lineas = [
-      ...preambulo(),
+      // saldoAnteriorMonto=9,450.00 cuadra con el saldo corrido real (self-check,
+      // tarea 3.10): día 1 retiro 100.00 (sin saldo impreso) -> 9450-100=9350;
+      // día 2 depósito 50.00 con saldo impreso 9,400.00 -> 9350+50=9400, cuadra.
+      ...preambulo({
+        depositosCant: 1, depositosMonto: '50.00', retirosCant: 1, retirosMonto: '100.00', saldoAnteriorMonto: '9,450.00',
+      }),
       // Día 1 (01 OCT): ningún movimiento trae saldo impreso -> debe quedar null.
       inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'SIN SALDO IMPRESO' }),
       lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_RETIROS_END }),
@@ -329,7 +346,7 @@ describe('parseEstadoCuentaBanamex', () => {
     const lineas = [
       lineaCorte('25', 'ENERO', '2027'),
       lineaSaldoAnteriorResumen(),
-      ...lineaTotales(),
+      ...lineaTotales(1, '200.00', 1, '100.00'),
       lineaEncabezadoColumnas(),
       inicioMovimiento({ y: 740, fecha: '30 DIC', descripcion: 'CARGO FIN DE AÑO' }),
       lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_RETIROS_END }),
@@ -344,12 +361,13 @@ describe('parseEstadoCuentaBanamex', () => {
     expect(movimientos[1].fecha).toEqual(new Date(Date.UTC(2027, 0, 5, 12)));
   });
 
-  test('extrae totalesDeclarados (depositos/retiros) tal como se imprimen en el resumen, sin validarlos (self-check es tarea 3.10)', () => {
+  test('totalesDeclarados que no cuadran con los movimientos reales -> 422 ESTADO_CUENTA_INCONSISTENTE (self-check, tarea 3.10)', () => {
     const lineas = [
       lineaCorte(),
       lineaSaldoAnteriorResumen(),
       // Totales deliberadamente inconsistentes con el único movimiento real
-      // de abajo — este módulo NO debe lanzar ESTADO_CUENTA_INCONSISTENTE.
+      // de abajo — el self-check compartido (self-check.js, wireado en esta
+      // unidad) debe fallar ruidosamente en vez de devolver `lineas` parcial.
       ...lineaTotales(99, '99,999.99', 50, '50,000.00'),
       lineaEncabezadoColumnas(),
       inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'UNICO MOVIMIENTO' }),
@@ -357,18 +375,50 @@ describe('parseEstadoCuentaBanamex', () => {
       lineaFin(),
     ];
 
-    const resultado = parseEstadoCuentaBanamex(lineas);
+    expect(() => parseEstadoCuentaBanamex(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'ESTADO_CUENTA_INCONSISTENTE',
+    }));
+  });
 
-    expect(resultado.lineas).toHaveLength(1);
-    expect(resultado.totalesDeclarados).toEqual({
-      depositos: { cantidad: 99, monto: 99999.99 },
-      retiros: { cantidad: 50, monto: 50000.00 },
-    });
+  test('totalesDeclarados que SÍ cuadran con el único movimiento real no lanza (self-check, tarea 3.10)', () => {
+    const lineas = [
+      lineaCorte(),
+      lineaSaldoAnteriorResumen(),
+      ...lineaTotales(1, '100.00', 0, '0.00'),
+      lineaEncabezadoColumnas(),
+      inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'UNICO MOVIMIENTO' }),
+      lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_DEPOSITOS_END }),
+      lineaFin(),
+    ];
+
+    expect(() => parseEstadoCuentaBanamex(lineas)).not.toThrow();
+  });
+
+  test('saldo corrido que no cuadra contra "Saldo Anterior" + movimientos reales -> 422 ESTADO_CUENTA_INCONSISTENTE (self-check, tarea 3.10), aunque los totales declarados sí cuadren', () => {
+    const lineas = [
+      lineaCorte(),
+      lineaSaldoAnteriorResumen('1,000.00'), // saldoInicial declarado = 1000.00
+      ...lineaTotales(1, '100.00', 0, '0.00'), // totales SÍ cuadran con el único movimiento real
+      lineaEncabezadoColumnas(),
+      inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'UNICO DEPOSITO' }),
+      // El saldo corrido real sería 1,000.00 + 100.00 = 1,100.00, pero el PDF
+      // (ficticio) imprime 9,999.00 — una divergencia real que el self-check
+      // debe detectar usando saldoAnterior como ancla (a diferencia de BBVA,
+      // que no tiene un saldo de apertura declarado).
+      lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_DEPOSITOS_END, saldoStr: '9,999.00' }),
+      lineaFin(),
+    ];
+
+    expect(() => parseEstadoCuentaBanamex(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'ESTADO_CUENTA_INCONSISTENTE',
+    }));
   });
 
   test('texto narrativo envuelto que imita un patrón de fecha ("72 SIN INFORM") NO se confunde con un inicio de movimiento (hallazgo empírico real, se distingue por posición X)', () => {
     const lineas = [
-      ...preambulo(),
+      ...preambulo({ depositosCant: 1, depositosMonto: '6,372.25', retirosCant: 0, retirosMonto: '0.00' }),
       inicioMovimiento({ y: 740, fecha: '19 OCT', descripcion: 'PAGO RECIBIDO DE BBVA MEXICO' }),
       continuacion(1, 730, 'POR ORDEN DE CTA.ORDENANTE'),
       continuacion(1, 720, '000000000000000000 REF.1905689'),

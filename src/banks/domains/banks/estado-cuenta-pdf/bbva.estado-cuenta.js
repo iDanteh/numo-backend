@@ -88,6 +88,13 @@ const MESES = {
 
 const RE_PERIODO = /PERIODO\s+DEL\s+(\d{2})\/(\d{2})\/(\d{4})\s+AL\s+(\d{2})\/(\d{2})\/(\d{4})/i;
 const RE_FECHA_TOKEN = /^(\d{2})\/([A-ZÑ]{3})$/i;
+// Verificación empírica 2026-12-09 contra el PDF real de BBVA (ver hallazgo
+// nuevo documentado en la cabecera del archivo, bloque "Granularidad real de
+// tokenización"): pdfjs funde "fecha LIQ + COD + descripción completa" en UN
+// solo TextItem (ej. "01/OCT N06 PAGO CUENTA DE TERCERO"), a diferencia del
+// token EXACTO de solo-fecha que asumían los fixtures sintéticos de PR3c
+// ("01/OCT" solo). Este patrón matchea el PREFIJO de ese token fundido.
+const RE_FECHA_PREFIJO = /^(\d{2})\/([A-ZÑ]{3})\b/i;
 const RE_PIE_BANCO = /^BBVA\s+MEXICO\b/i;
 const RE_FIN_SECCION = /\bTOTAL\s+DE\s+MOVIMIENTOS\b/i;
 const RE_MONTO = /^\d{1,3}(,\d{3})*\.\d{2}$/;
@@ -112,15 +119,39 @@ function _parseMonto(str) {
   return parseFloat(String(str).replace(/,/g, ''));
 }
 
+// _esInicioMovimiento: acepta 2 formatos de token[1] (verificación empírica
+// 2026-12-09, ver RE_FECHA_PREFIJO): el EXACTO de solo-fecha (fixtures
+// sintéticos de PR3c, "01/OCT") o el PREFIJO de un token fundido real
+// ("01/OCT N06 PAGO..."). tokens.length>=3 (no >=4): el formato real más
+// corto observado es [fechaOper, fechaLiqCodDesc, importe] (3 tokens).
 function _esInicioMovimiento(linea) {
-  return linea.tokens.length >= 4
-    && RE_FECHA_TOKEN.test(linea.tokens[0].str)
-    && RE_FECHA_TOKEN.test(linea.tokens[1].str);
+  if (linea.tokens.length < 3) return false;
+  if (!RE_FECHA_TOKEN.test(linea.tokens[0].str)) return false;
+  const t2 = linea.tokens[1].str;
+  return RE_FECHA_TOKEN.test(t2) || RE_FECHA_PREFIJO.test(t2);
 }
 
 function _esEncabezadoColumnas(linea) {
   const texto = linea.text.toUpperCase();
   return texto.includes('FECHA') && texto.includes('CARGOS') && texto.includes('ABONOS');
+}
+
+/**
+ * Hallazgo nuevo (verificación empírica 2026-12-09 contra el PDF real de
+ * BBVA, confirmado antes de tocar código, ver tarea de fix): el encabezado de
+ * columnas real viene REPARTIDO en 2 VisualLine consecutivas de la MISMA
+ * página ("FECHA SALDO" en una línea, "OPER LIQ COD. DESCRIPCIÓN REFERENCIA
+ * CARGOS ABONOS OPERACIÓN LIQUIDACIÓN" en la siguiente, ≈12pt de Y de
+ * diferencia) — nunca las 3 subcadenas clave (FECHA/CARGOS/ABONOS) juntas en
+ * UNA sola línea como asumían los fixtures sintéticos de PR3c. Se detecta por
+ * sustring sobre el texto COMBINADO de 2 líneas consecutivas de la misma
+ * página (mismo criterio laxo que `_esEncabezadoColumnas`, solo que sobre una
+ * ventana de 2 líneas en vez de 1).
+ */
+function _formanEncabezadoPartido(lineaA, lineaB) {
+  if (!lineaA || !lineaB || lineaA.page !== lineaB.page) return false;
+  const combinado = `${lineaA.text} ${lineaB.text}`.toUpperCase();
+  return combinado.includes('FECHA') && combinado.includes('CARGOS') && combinado.includes('ABONOS');
 }
 
 function _lanzarLayoutNoReconocido(mensaje) {
@@ -268,7 +299,9 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
     }
   };
 
-  for (const linea of lineasVisuales) {
+  for (let i = 0; i < lineasVisuales.length; i++) {
+    const linea = lineasVisuales[i];
+    const siguienteLinea = lineasVisuales[i + 1] || null;
     const texto = linea.text;
 
     if (estado === 'PREAMBULO') {
@@ -309,6 +342,29 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
         }
         xInicioDescripcion = linea.tokens[0].x;
         estado = 'DETALLE';
+        continue;
+      }
+      // Encabezado real repartido en 2 líneas (ver _formanEncabezadoPartido):
+      // nunca pasa por el chequeo de UNA sola línea de arriba.
+      if (_formanEncabezadoPartido(linea, siguienteLinea)) {
+        if (!periodo) {
+          _lanzarLayoutNoReconocido(
+            'Se encontró el encabezado de columnas antes que el período del estado de cuenta BBVA.',
+          );
+        }
+        const lineaCombinada = { tokens: [...linea.tokens, ...siguienteLinea.tokens] };
+        bandasColumna = derivarBandasColumna(lineaCombinada, COLUMNAS_MONTO);
+        const nombresFaltantes = COLUMNAS_MONTO
+          .map((c) => c.nombre)
+          .filter((nombre) => !(nombre in bandasColumna));
+        if (nombresFaltantes.length > 0) {
+          _lanzarLayoutNoReconocido(
+            `No se reconocieron todas las columnas de monto esperadas del estado de cuenta BBVA (faltan: ${nombresFaltantes.join(', ')}).`,
+          );
+        }
+        xInicioDescripcion = Math.min(linea.tokens[0].x, siguienteLinea.tokens[0].x);
+        estado = 'DETALLE';
+        i += 1; // consume también la 2da línea del encabezado partido
       }
       continue;
     }
@@ -328,15 +384,25 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
         continue;
       }
       if (RE_PIE_BANCO.test(texto)) continue; // pie de página repetido
-      if (_esEncabezadoColumnas(linea)) continue; // encabezado repetido por página
-      if (linea.tokens[0] && linea.tokens[0].x < xInicioDescripcion - MARGEN_BANDA_DESCRIPCION) {
-        continue; // aviso de página 1 (u otro texto fuera de la banda de descripción)
+      if (_esEncabezadoColumnas(linea)) continue; // encabezado repetido por página (1 línea)
+      if (_formanEncabezadoPartido(linea, siguienteLinea)) {
+        i += 1; // encabezado repetido por página, repartido en 2 líneas (real)
+        continue;
       }
-
+      // Hallazgo nuevo (verificación empírica 2026-12-09): el chequeo de
+      // _esInicioMovimiento (patrón + conteo de tokens) va ANTES del filtro
+      // por banda-X, no después. En el PDF real la fecha OPER de cada
+      // movimiento (x≈9.8) cae a la izquierda de `xInicioDescripcion`
+      // derivado del encabezado (x≈18-32, ver _formanEncabezadoPartido) — con
+      // el orden anterior (filtro de banda-X primero), CUALQUIER movimiento
+      // real se descartaba como si fuera el aviso de página 1. Un movimiento
+      // ya confirmado por su propio patrón de fecha nunca debe perderse por
+      // la heurística de banda-X, que solo debe aplicar a lo que NO matcheó
+      // como inicio de movimiento.
       if (_esInicioMovimiento(linea)) {
         cerrarSiHayAbierto();
 
-        const [t1, , , ...resto] = linea.tokens; // t1=fecha OPER; tokens[1]=fecha LIQ (descartada); tokens[2]=COD (descartado)
+        const [t1, t2, ...tokensDesdeTercero] = linea.tokens;
         const [dia, mesAbrev] = t1.str.split('/');
         const mes = MESES[mesAbrev.toUpperCase()];
         // CRITICAL #2 (revisión de risk/resilience/reliability sobre
@@ -351,25 +417,48 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
           );
         }
 
-        const montoIdx = resto.findIndex((t) => RE_MONTO.test(t.str));
-        if (montoIdx === -1) {
+        let descripcionBase;
+        let resto; // Array<token>, normalizado para que resto[0] sea el candidato a importe.
+
+        if (RE_FECHA_TOKEN.test(t2.str)) {
+          // Formato sintético/legado (fixtures PR3c): fecha LIQ y COD son
+          // tokens separados; tokensDesdeTercero[0] = COD (descartado, nunca
+          // se agrega a concepto), el resto son palabras de descripción
+          // seguidas del importe y los saldos.
+          const descYResto = tokensDesdeTercero.slice(1);
+          const montoIdxDesc = descYResto.findIndex((t) => RE_MONTO.test(t.str));
+          if (montoIdxDesc === -1) {
+            _lanzarLayoutNoReconocido(
+              'No se encontró el monto de un movimiento BBVA (línea de inicio sin importe reconocible).',
+            );
+          }
+          descripcionBase = descYResto.slice(0, montoIdxDesc).map((t) => t.str).join(' ');
+          resto = descYResto.slice(montoIdxDesc);
+        } else {
+          // Formato real (verificación empírica 2026-12-09, hallazgo nuevo no
+          // anticipado por el diagnóstico original): pdfjs funde "fecha LIQ +
+          // COD + descripción completa" en UN solo TextItem (t2), ver
+          // RE_FECHA_PREFIJO más arriba. El importe/saldos SÍ siguen siendo
+          // tokens propios (tokensDesdeTercero).
+          const sinFechaLiq = t2.str.replace(RE_FECHA_PREFIJO, '').trim();
+          const palabras = sinFechaLiq.split(/\s+/).filter(Boolean);
+          descripcionBase = palabras.slice(1).join(' '); // palabras[0] = COD (descartado)
+          resto = tokensDesdeTercero;
+        }
+
+        if (!resto[0] || !RE_MONTO.test(resto[0].str)) {
           _lanzarLayoutNoReconocido(
             'No se encontró el monto de un movimiento BBVA (línea de inicio sin importe reconocible).',
           );
         }
-        const descripcionBase = resto.slice(0, montoIdx).map((t) => t.str).join(' ');
-        const importeToken = resto[montoIdx];
+        const importeToken = resto[0];
         // BBVA imprime (cuando imprime saldo ese día) DOS tokens numéricos
         // seguidos tras el monto, en este orden: SALDO OPERACIÓN, luego
         // SALDO LIQUIDACIÓN (ver bloque "Dos saldos por día" en la cabecera
         // del archivo). Si solo hay un token, `saldoLiquidacionToken` queda
         // `null` acá y `_cerrarMovimiento` decide el colapso OPER=LIQ.
-        const saldoOperacionToken = resto[montoIdx + 1] && RE_MONTO.test(resto[montoIdx + 1].str)
-          ? resto[montoIdx + 1]
-          : null;
-        const saldoLiquidacionToken = resto[montoIdx + 2] && RE_MONTO.test(resto[montoIdx + 2].str)
-          ? resto[montoIdx + 2]
-          : null;
+        const saldoOperacionToken = resto[1] && RE_MONTO.test(resto[1].str) ? resto[1] : null;
+        const saldoLiquidacionToken = resto[2] && RE_MONTO.test(resto[2].str) ? resto[2] : null;
 
         movimientoAbierto = {
           dia: Number(dia),
@@ -381,6 +470,14 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
           saldoLiquidacionToken,
           bandasColumna,
         };
+        continue;
+      }
+
+      // Filtro de banda-X (aviso de página 1 u otro texto fuera de la banda
+      // de descripción): se evalúa DESPUÉS de _esInicioMovimiento (ver nota
+      // más arriba), nunca antes, para no descartar un movimiento real ya
+      // confirmado por su propio patrón de fecha.
+      if (linea.tokens[0] && linea.tokens[0].x < xInicioDescripcion - MARGEN_BANDA_DESCRIPCION) {
         continue;
       }
 
@@ -410,8 +507,27 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
   // acá de los nombres de campo de BBVA (cargos/abonos) a los nombres
   // bank-agnósticos que espera self-check.js (retiros/depositos) — cargos
   // son retiros, abonos son depósitos (ver design.md D.1/D.2).
+  //
+  // Hallazgo nuevo (verificación empírica 2026-12-09 contra el PDF real
+  // completo, no anticipado por el diagnóstico original de los 2 bugs de
+  // tokenización): validarSaldoCorrido (self-check.js) asume que el saldo
+  // impreso en el movimiento #i es la suma acumulada de TODOS los deltas
+  // depósito/retiro hasta el movimiento #i EN EL ORDEN DEL DOCUMENTO (orden
+  // por fecha OPERACIÓN). Eso es cierto para `saldoOperacion`, pero NO para
+  // `saldo` (=LIQUIDACIÓN): como fecha OPER y fecha LIQ difieren con
+  // frecuencia (ver bloque "Dos saldos por día" más arriba), un movimiento
+  // puede quedar OPERADO un día pero LIQUIDAR varios días después — el saldo
+  // de LIQUIDACIÓN de ese día refleja movimientos que liquidaron ESE día,
+  // sin importar en qué orden se OPERARON, así que sumar deltas en orden de
+  // documento (orden OPER) y compararlo contra el saldo LIQUIDACIÓN real
+  // produce falsos positivos de inconsistencia (confirmado con el PDF real:
+  // movimiento #288, 02/OCT, el self-check fallaba ANTES de este ajuste).
+  // Por eso acá se valida el saldo corrido contra `saldoOperacion` (que sí
+  // seguía el orden de documento en todas las muestras reales revisadas), NO
+  // contra `saldo` — un remap puramente local a esta llamada, el contrato de
+  // salida (`movimientos[].saldo` = LIQUIDACIÓN) no cambia en nada.
   validarEstadoCuenta({
-    lineas: movimientos,
+    lineas: movimientos.map((m) => ({ ...m, saldo: m.saldoOperacion })),
     totalesDeclarados: totalesDeclarados
       ? { depositos: totalesDeclarados.abonos, retiros: totalesDeclarados.cargos }
       : null,

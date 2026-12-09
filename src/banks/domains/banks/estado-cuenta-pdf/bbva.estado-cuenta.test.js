@@ -232,13 +232,20 @@ describe('parseEstadoCuentaBBVA', () => {
         saldoLiquidacionStr: '9,200.00',
       }),
       // Día 2: también con los 2 saldos, para confirmar que no se cruzan.
+      // saldoOperacionStr = 8,500.00 + 50.00 (abono) = 8,550.00 — a
+      // diferencia de saldoLiquidacionStr (deliberadamente NO correlativo:
+      // hallazgo empírico real post-apply, ver self-check en
+      // bbva.estado-cuenta.js, validarSaldoCorrido corre contra
+      // `saldoOperacion`, NUNCA contra `saldo`/LIQUIDACIÓN, porque la fecha de
+      // liquidación puede ir desfasada de la fecha de operación y rompe la
+      // suma secuencial simple que exige el self-check compartido).
       inicioMovimiento({
         y: 720,
         fecha: '06/DIC',
         descripcion: 'ABONO TRES',
         montoStr: '50.00',
         montoXEnd: X_ABONOS_END,
-        saldoOperacionStr: '8,600.00',
+        saldoOperacionStr: '8,550.00',
         saldoLiquidacionStr: '9,250.00',
       }),
       lineaFin(2, '300.00', 1, '50.00'),
@@ -257,7 +264,7 @@ describe('parseEstadoCuentaBBVA', () => {
 
     // Día 2: no hereda nada del día 1.
     expect(tres.saldo).toBe(9250.00);
-    expect(tres.saldoOperacion).toBe(8600.00);
+    expect(tres.saldoOperacion).toBe(8550.00);
   });
 
   test('descarta el aviso interleaved de la página 1 (fuera de la banda de descripción), incluso entre 2 movimientos', () => {
@@ -493,6 +500,37 @@ describe('parseEstadoCuentaBBVA', () => {
       statusCode: 422,
       code: 'LAYOUT_NO_RECONOCIDO',
     }));
+  });
+
+  test('reconoce la granularidad REAL de pdfjs (verificación empírica 2026-12-09 contra el PDF real de BBVA): encabezado repartido en 2 líneas ("FECHA SALDO" + "OPER LIQ COD...CARGOS ABONOS...") y movimiento con fecha LIQ+COD+descripción fundidos en 1 solo TextItem, a diferencia del patrón "1 token por palabra" que asumían los fixtures de arriba', () => {
+    const lineas = [
+      lineaPeriodo('01/10/2026', '31/10/2026'),
+      // Encabezado REAL: NUNCA las 3 subcadenas (FECHA/CARGOS/ABONOS) juntas
+      // en 1 sola línea, siempre repartidas en 2 líneas consecutivas de la
+      // misma página (≈12pt de Y).
+      linea(1, 212.1, [tok('FECHA', 32.5, 60.7), tok('SALDO', 522.0, 550.7)]),
+      linea(1, 199.9, [
+        tok('OPER', 18.1, 41.3), tok('LIQ', 50.7, 64.4), tok('COD. DESCRIPCIÓN', 85.7, 165.5),
+        tok('REFERENCIA', 230.1, 283.4), tok('CARGOS', 377.2, X_CARGOS_END), tok('ABONOS', 434.4, X_ABONOS_END),
+        tok('OPERACIÓN', 485.2, 534.8), tok('LIQUIDACIÓN', 548.0, 602.3),
+      ]),
+      // Movimiento REAL (3 tokens, no "1 por palabra"): fecha OPER sola,
+      // luego "fecha LIQ + COD + descripción completa" fundidos en 1 token,
+      // luego el importe.
+      linea(1, 186.4, [
+        tok('01/OCT', 9.8, 38.5),
+        tok('01/OCT N06 PAGO CUENTA DE TERCERO', 52.2, 218.8),
+        tok('4,775.36', 437.0, X_CARGOS_END),
+      ]),
+      lineaFin(1, '4,775.36', 0, '0.00'),
+    ];
+
+    const { lineas: movimientos } = parseEstadoCuentaBBVA(lineas);
+
+    expect(movimientos).toHaveLength(1);
+    expect(movimientos[0].concepto).toBe('PAGO CUENTA DE TERCERO'); // COD "N06" descartado, igual que en formato legado
+    expect(movimientos[0].retiro).toBe(4775.36);
+    expect(movimientos[0].deposito).toBeNull();
   });
 
   test('un día completo sin ningún movimiento con saldo impreso deja mov.saldo en null (no hereda del día siguiente)', () => {

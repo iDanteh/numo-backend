@@ -148,9 +148,15 @@ conciliacionRealRunSchema.index({ banco: 1, year: 1, month: 1, createdAt: -1 });
 // banco+year+month. La Fase 4 (servicio orquestador) debe voltear la corrida 'aplicada'
 // anterior a 'reemplazada' ANTES de insertar la nueva corrida como 'aplicada', en la misma
 // operación/transacción — de lo contrario este índice rechaza el insert.
+// Nombre explícito (ronda 4 del fix): sin esto, Mongoose autogenera el nombre del
+// índice a partir de las *keys* ({banco,year,month}) e ignora partialFilterExpression,
+// así que este índice y el de 'procesando' de abajo colisionaban en el mismo nombre
+// autogenerado `banco_1_year_1_month_1` y MongoDB descartaba el segundo en silencio —
+// confirmado empíricamente contra Mongo real: dos creates concurrentes con
+// estado:'procesando' para el mismo banco+mes tenían éxito ambos, sin ningún E11000.
 conciliacionRealRunSchema.index(
   { banco: 1, year: 1, month: 1 },
-  { unique: true, partialFilterExpression: { estado: 'aplicada' } },
+  { unique: true, partialFilterExpression: { estado: 'aplicada' }, name: 'banco_year_month_aplicada' },
 );
 
 // Mutex universal por banco+mes (ronda 3 del fix del CRITICAL residual de la review
@@ -166,9 +172,12 @@ conciliacionRealRunSchema.index(
 // antes de cualquier bulkWrite. Como una corrida sale de 'procesando' (a 'aplicada' o
 // 'fallida') antes de terminar, el slot se libera para la siguiente re-subida de ese
 // banco+mes.
+// Nombre explícito (ronda 4 del fix) — ver comentario arriba del índice de 'aplicada':
+// sin `name` propio, este índice colisionaba con el de 'aplicada' (mismo nombre
+// autogenerado por keys) y MongoDB lo descartaba, dejando el mutex sin efecto real.
 conciliacionRealRunSchema.index(
   { banco: 1, year: 1, month: 1 },
-  { unique: true, partialFilterExpression: { estado: 'procesando' } },
+  { unique: true, partialFilterExpression: { estado: 'procesando' }, name: 'banco_year_month_procesando' },
 );
 
 module.exports = mongoose.model('ConciliacionRealRun', conciliacionRealRunSchema);

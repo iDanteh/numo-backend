@@ -328,6 +328,39 @@ function parseEstadoCuentaBanamex(lineasVisuales) {
     }
 
     if (estado === 'DETALLE') {
+      // Decisión de diseño #3 (ver cabecera): al cambiar de página, descartar
+      // todo hasta volver a ver el encabezado de columnas repetido — esto
+      // cubre el nombre/dirección del cliente (texto libre, no matcheable).
+      // Este chequeo (y el modo "saltando" que dispara) se evalúa ANTES que
+      // cualquier otro chequeo de esta sección — incluido RE_FIN_SECCION —
+      // porque si el fin de la sección aparece mientras el encabezado
+      // todavía no se volvió a reconocer en la página nueva, la asunción de
+      // la decisión #3 ya falló igual que si hubiera aparecido contenido
+      // real de movimientos (ver guard de abajo). Evaluar RE_FIN_SECCION
+      // antes de este chequeo dejaría pasar ese caso sin ninguna señal.
+      if (linea.page !== paginaActual) {
+        paginaActual = linea.page;
+        saltandoEncabezadoPagina = true;
+      }
+      if (saltandoEncabezadoPagina) {
+        if (_esEncabezadoColumnas(linea)) {
+          saltandoEncabezadoPagina = false;
+        } else if (RE_FIN_SECCION.test(texto) || RE_HORA.test(texto) || _esInicioMovimiento(linea, xInicioFecha)) {
+          // Guard: si en modo "saltando encabezado" aparece el fin de la
+          // sección, una línea HORA de cierre o un inicio de movimiento
+          // real, el encabezado de columnas esperado NUNCA se volvió a
+          // encontrar en esta página nueva (la asunción de la decisión de
+          // diseño #3 falló) y seguir descartando líneas perdería contenido
+          // real en silencio (o, en el caso del fin de sección, cerraría la
+          // sección como si todo estuviera en orden). Fallar ruidosamente en
+          // vez de devolver `movimientos[]` truncado sin ninguna señal.
+          _lanzarLayoutNoReconocido(
+            'Se cambió de página dentro de la sección DETALLE del estado de cuenta Banamex y nunca se volvió a encontrar el encabezado de columnas antes de contenido real de movimientos (layout no reconocido).',
+          );
+        }
+        continue;
+      }
+
       if (RE_FIN_SECCION.test(texto)) {
         if (movimientoAbierto) {
           _lanzarLayoutNoReconocido(
@@ -339,30 +372,6 @@ function parseEstadoCuentaBanamex(lineasVisuales) {
       }
 
       if (RE_PIE_CONTROL.test(texto)) continue; // código de control de pie de página
-
-      // Decisión de diseño #3 (ver cabecera): al cambiar de página, descartar
-      // todo hasta volver a ver el encabezado de columnas repetido — esto
-      // cubre el nombre/dirección del cliente (texto libre, no matcheable).
-      if (linea.page !== paginaActual) {
-        paginaActual = linea.page;
-        saltandoEncabezadoPagina = true;
-      }
-      if (saltandoEncabezadoPagina) {
-        if (_esEncabezadoColumnas(linea)) {
-          saltandoEncabezadoPagina = false;
-        } else if (RE_HORA.test(texto) || _esInicioMovimiento(linea, xInicioFecha)) {
-          // Guard: si en modo "saltando encabezado" aparece una línea HORA de
-          // cierre o un inicio de movimiento real, el encabezado de columnas
-          // esperado NUNCA se volvió a encontrar en esta página nueva (la
-          // asunción de la decisión de diseño #3 falló) y seguir descartando
-          // líneas perdería contenido real en silencio. Fallar ruidosamente
-          // en vez de devolver `movimientos[]` truncado sin ninguna señal.
-          _lanzarLayoutNoReconocido(
-            'Se cambió de página dentro de la sección DETALLE del estado de cuenta Banamex y nunca se volvió a encontrar el encabezado de columnas antes de contenido real de movimientos (layout no reconocido).',
-          );
-        }
-        continue;
-      }
 
       if (RE_SALDO_ANTERIOR_DETALLE.test(texto)) continue; // redundante con PREAMBULO (decisión #5)
 
@@ -426,6 +435,18 @@ function parseEstadoCuentaBanamex(lineasVisuales) {
   if (!bandasColumna) {
     _lanzarLayoutNoReconocido(
       'No se encontró el encabezado de columnas (FECHA/CONCEPTO/RETIROS/DEPOSITOS/SALDO) del estado de cuenta Banamex.',
+    );
+  }
+
+  // Guard POST-LOOP (mismo nivel que los de !bandasColumna y
+  // movimientoAbierto): si el documento se terminó (EOF) mientras el modo
+  // "saltando encabezado" seguía activo (la asunción de la decisión de
+  // diseño #3 falló y el documento nunca llegó siquiera a RE_FIN_SECCION ni
+  // a una línea HORA/inicio de movimiento reconocible), fallar ruidosamente
+  // en vez de devolver `movimientos[]` truncado en silencio.
+  if (saltandoEncabezadoPagina) {
+    _lanzarLayoutNoReconocido(
+      'El estado de cuenta Banamex terminó (EOF) dentro de la sección DETALLE sin que el encabezado de columnas volviera a aparecer tras un cambio de página (layout no reconocido).',
     );
   }
 

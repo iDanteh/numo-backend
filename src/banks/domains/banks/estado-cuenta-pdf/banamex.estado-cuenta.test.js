@@ -455,6 +455,40 @@ describe('parseEstadoCuentaBanamex', () => {
     }));
   });
 
+  test('ruido no reconocido en una página nueva seguido directo del fin de sección, sin que el encabezado reaparezca -> 422 LAYOUT_NO_RECONOCIDO (nunca retorna exitosamente)', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'MOVIMIENTO ANTES DEL SALTO' }),
+      lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_DEPOSITOS_END }),
+      // Página 2: una línea de ruido que no matchea ni encabezado, ni HORA,
+      // ni inicio de movimiento, seguida DIRECTO del fin de sección — el
+      // encabezado de columnas nunca se volvió a reconocer en esta página.
+      continuacion(2, 700, 'texto de ruido no reconocido'),
+      lineaFin(2, 50),
+    ];
+
+    expect(() => parseEstadoCuentaBanamex(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'LAYOUT_NO_RECONOCIDO',
+    }));
+  });
+
+  test('el documento termina (EOF puro) en modo "saltando encabezado" sin llegar siquiera al fin de sección -> 422 LAYOUT_NO_RECONOCIDO', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'MOVIMIENTO ANTES DEL SALTO' }),
+      lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_DEPOSITOS_END }),
+      // Página 2 arranca y el documento simplemente TERMINA ahí: nunca
+      // reaparece el encabezado de columnas y nunca se llega a RE_FIN_SECCION.
+      continuacion(2, 700, 'texto de ruido no reconocido'),
+    ];
+
+    expect(() => parseEstadoCuentaBanamex(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'LAYOUT_NO_RECONOCIDO',
+    }));
+  });
+
   test('sin encabezado de columnas reconocible (FECHA/CONCEPTO/RETIROS/DEPOSITOS/SALDO) -> 422 LAYOUT_NO_RECONOCIDO', () => {
     const lineas = [
       lineaCorte(),

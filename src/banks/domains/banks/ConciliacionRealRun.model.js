@@ -41,11 +41,14 @@ const conciliacionRealRunSchema = new mongoose.Schema({
     nombre: { type: String, default: null },
   },
 
-  // 'procesando' — corrida recién insertada, todavía escribiendo BankMovement; NO
-  //                compite con el índice único parcial de abajo (que solo mira
-  //                estado:'aplicada'), así que nunca puede bloquearlo ni quedar
-  //                "huérfana y bloqueada" si falla a medio camino (ver fix de los
-  //                2 CRITICAL de la review de PR4 en conciliacion-real.service.js).
+  // 'procesando' — corrida recién insertada, todavía escribiendo BankMovement. NO
+  //                compite con el índice único parcial de 'aplicada' de abajo, pero
+  //                SÍ compite con el índice único parcial de 'procesando' (ronda 3
+  //                del fix, ver ese índice más abajo): es el mutex universal por
+  //                banco+mes, y una corrida sale de este estado (a 'aplicada' o
+  //                'fallida') antes de terminar, así que nunca queda "huérfana y
+  //                bloqueada" (ver fix de los CRITICAL de la review de PR4 en
+  //                conciliacion-real.service.js).
   // 'aplicada'   — corrida vigente, su resultado es el que se ve reflejado en BankMovement.conciliacionReal
   // 'reemplazada' — una re-subida posterior del mismo banco+mes la reemplazó
   // 'revertida'  — un usuario con banks:admin la revirtió (ver revertidaPor/revertidaEn)
@@ -148,6 +151,24 @@ conciliacionRealRunSchema.index({ banco: 1, year: 1, month: 1, createdAt: -1 });
 conciliacionRealRunSchema.index(
   { banco: 1, year: 1, month: 1 },
   { unique: true, partialFilterExpression: { estado: 'aplicada' } },
+);
+
+// Mutex universal por banco+mes (ronda 3 del fix del CRITICAL residual de la review
+// de PR4, conciliacion-real.service.js#persistir): a lo sumo UNA corrida puede estar
+// `estado:'procesando'` para un banco+mes dado en cualquier instante — sin importar
+// si ya existe o no una corrida 'aplicada' previa. El índice de arriba (partial sobre
+// 'aplicada') por sí solo NO alcanzaba para la PRIMERA conciliación de un banco+mes
+// (sin corrida 'aplicada' previa que voltear): dos corridas concurrentes de "primera
+// vez" podían ejecutar ambas su bulkWrite sobre BankMovement antes de competir recién
+// al final por ese índice. Este índice nuevo cierra ese hueco: el insert inicial de
+// la corrida como 'procesando' (persistir(), paso 1) es ahora el gate universal —
+// cubre tanto "primera vez" como "ya había corrida previa" con el mismo mecanismo,
+// antes de cualquier bulkWrite. Como una corrida sale de 'procesando' (a 'aplicada' o
+// 'fallida') antes de terminar, el slot se libera para la siguiente re-subida de ese
+// banco+mes.
+conciliacionRealRunSchema.index(
+  { banco: 1, year: 1, month: 1 },
+  { unique: true, partialFilterExpression: { estado: 'procesando' } },
 );
 
 module.exports = mongoose.model('ConciliacionRealRun', conciliacionRealRunSchema);

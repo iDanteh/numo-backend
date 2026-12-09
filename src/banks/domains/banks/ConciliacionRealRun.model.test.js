@@ -121,6 +121,20 @@ describe('ConciliacionRealRun schema', () => {
     expect(found[1].partialFilterExpression).toEqual({ estado: 'aplicada' });
   });
 
+  test('índice único parcial {banco:1,year:1,month:1} con estado="procesando" — mutex universal (cierra el hueco de "primera vez", ronda 3)', () => {
+    const indexes = ConciliacionRealRun.schema.indexes();
+    const encontrados = indexes.filter(([fields, opts]) =>
+      fields.banco === 1 && fields.year === 1 && fields.month === 1 &&
+      !('createdAt' in fields) && opts && opts.unique === true);
+    // Dos índices únicos parciales distintos sobre el mismo {banco,year,month}: uno
+    // para 'aplicada' (invariante de corrida vigente) y uno nuevo para 'procesando'
+    // (mutex universal) — no deben colapsar en el mismo objeto de índice.
+    expect(encontrados).toHaveLength(2);
+    const found = encontrados.find(([, opts]) => opts.partialFilterExpression?.estado === 'procesando');
+    expect(found).toBeDefined();
+    expect(found[1].partialFilterExpression).toEqual({ estado: 'procesando' });
+  });
+
   test('collection name: conciliacion_real_runs', () => {
     expect(ConciliacionRealRun.collection.name).toBe('conciliacion_real_runs');
   });

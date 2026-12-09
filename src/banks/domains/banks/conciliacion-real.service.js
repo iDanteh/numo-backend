@@ -25,23 +25,33 @@
 //      clasificación específica): retiro -> conciliado solo por Capa A; no-retiro ->
 //      conciliado = identificado && erpDiferencia(mov)===0.
 //   5. Persistir (ver persistir() más abajo para el detalle completo, corregido en
-//      2 rondas tras la review de PR4 — 2 CRITICAL, el #2 en 2 pasadas): la corrida
-//      nueva se inserta como 'procesando' (no compite con el índice único parcial),
-//      LUEGO se gana el claim exclusivo (optimistic lock por runId: voltear la
-//      'aplicada' anterior, si la había, condicionado a que siga siendo la misma que
-//      se vio al leer) y SOLO si ese claim tiene éxito se aplica el bulkWrite sobre
-//      BankMovement y se promueve la corrida nueva a 'aplicada'. Todo dentro de
-//      conTransaccion() (banks/shared/utils/mongo-tx.js) — transacción real cuando
-//      hay soporte (replica set), fallback a escritura secuencial en Mongo
-//      standalone (la topología real del stress-test del repo: `mongo:7` sin
-//      `--replSet`) donde NO hay atomicidad real entre las escrituras — de ahí el
-//      orden "procesando -> claim/flip condicionado -> bulkWrite -> promover" (y NO
-//      "procesando -> bulkWrite -> flip -> promover": con el flip DESPUÉS del
-//      bulkWrite, ronda 1 de este fix, dos corridas concurrentes del mismo
-//      banco+mes podían escribir BankMovement ambas antes de que se resolviera cuál
-//      ganaba el lock — la perdedora ya había pisado datos aunque terminara
-//      'fallida'. Con el claim ANTES del bulkWrite, la perdedora nunca llega a
-//      tocar BankMovement) en vez de crear la corrida directo como 'aplicada'.
+//      3 rondas tras la review de PR4 — 2 CRITICAL originales, el #2 en 2 pasadas,
+//      más 1 CRITICAL residual en la ronda 3): la corrida nueva se inserta PRIMERO
+//      como 'procesando' — este insert es ahora el MUTEX UNIVERSAL por banco+mes
+//      (índice único parcial {banco,year,month,estado:'procesando'},
+//      ConciliacionRealRun.model.js, ronda 3), así que compite y puede rechazarse
+//      con E11000 sin importar si ya existía o no una corrida 'aplicada' previa.
+//      LUEGO, ya con ese mutex ganado, se gana el claim de metadata (optimistic
+//      lock por runId: voltear la 'aplicada' anterior, si la había, condicionado a
+//      que siga siendo la misma que se vio al leer) y SOLO entonces se aplica el
+//      bulkWrite sobre BankMovement y se promueve la corrida nueva a 'aplicada'.
+//      Todo dentro de conTransaccion() (banks/shared/utils/mongo-tx.js) —
+//      transacción real cuando hay soporte (replica set), fallback a escritura
+//      secuencial en Mongo standalone (la topología real del stress-test del repo:
+//      `mongo:7` sin `--replSet`) donde NO hay atomicidad real entre las escrituras
+//      — de ahí el orden "insert procesando (mutex) -> leer vigente -> claim/flip
+//      condicionado -> bulkWrite -> promover" (y NO "procesando -> bulkWrite ->
+//      flip -> promover": con el flip DESPUÉS del bulkWrite, ronda 1 de este fix,
+//      dos corridas concurrentes del mismo banco+mes podían escribir BankMovement
+//      ambas antes de que se resolviera cuál ganaba el lock — la perdedora ya había
+//      pisado datos aunque terminara 'fallida'. Con el claim ANTES del bulkWrite,
+//      la perdedora nunca llega a tocar BankMovement). La ronda 2 dejó el claim
+//      condicionado dentro de `if (corridaVigenteId)`, lo que saltaba el gate por
+//      completo cuando NO había corrida 'aplicada' previa ("primera vez" de un
+//      banco+mes): dos corridas concurrentes de "primera vez" podían ejecutar
+//      ambas su bulkWrite sin competir por nada hasta el final. La ronda 3 cierra
+//      ese hueco moviendo el insert de 'procesando' a primer paso, protegido por el
+//      índice único nuevo, en vez de crear la corrida directo como 'aplicada'.
 
 const { randomUUID } = require('crypto');
 
@@ -293,12 +303,33 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
   }
 
   async function persistir(session) {
-    // Captura la corrida 'aplicada' vigente de este banco+mes (si hay) justo antes
-    // de escribir nada — es la base del optimistic locking de más abajo. Sin esto,
-    // dos corridas concurrentes del mismo banco+mes podían pisarse en silencio sin
-    // ningún 409 (CRITICAL #2 de la review de PR4): conTransaccion() NO da
-    // atomicidad real en Mongo standalone (ver encabezado del archivo), así que la
-    // única forma de detectar la carrera es comparar contra este snapshot.
+    // 1) Insertar la corrida nueva en 'procesando' — PRIMER paso, antes de leer
+    //    nada más (ronda 3 del fix del CRITICAL residual de la review de PR4).
+    //    Este insert es ahora el MUTEX UNIVERSAL por banco+mes: el índice único
+    //    parcial {banco,year,month,estado:'procesando'} (ConciliacionRealRun.model.js)
+    //    garantiza que, en cualquier instante, como máximo UNA corrida puede estar
+    //    'procesando' para un banco+mes dado — sin importar si ya existe o no una
+    //    corrida 'aplicada' previa. Antes de este fix, el claim/flip de más abajo
+    //    vivía ENTERO dentro de `if (corridaVigenteId)`, así que la PRIMERA
+    //    conciliación de un banco+mes (sin corrida 'aplicada' previa que voltear,
+    //    corridaVigenteId===null) se saltaba el gate por completo: dos corridas
+    //    concurrentes de "primera vez" (p.ej. dos usuarios subiendo el mismo
+    //    archivo de un banco nuevo a la vez) podían ejecutar AMBAS su bulkWrite
+    //    sobre los mismos BankMovement, pisándose en silencio, antes de competir
+    //    recién al final por el índice único de 'aplicada' — para entonces el dato
+    //    real ya estaba corrupto, sin rollback. Con este insert como primer paso,
+    //    la corrida perdedora (de "primera vez" o de re-subida, da igual) recibe
+    //    E11000 acá mismo — traducido a ConflictError por _traducirErrorDuplicado
+    //    en el catch de correrConciliacion, el mismo helper que ya traduce el
+    //    E11000 del índice de 'aplicada' más abajo — y nunca llega a leer
+    //    corridaVigente ni a tocar BankMovement. Como una corrida sale de
+    //    'procesando' (a 'aplicada' o 'fallida') antes de terminar, el slot se
+    //    libera para la siguiente re-subida de ese banco+mes.
+    const [runDoc] = await ConciliacionRealRun.create([nuevaCorrida], { session });
+
+    // 2) Captura la corrida 'aplicada' vigente de este banco+mes (si hay), YA con
+    //    el mutex de 'procesando' del paso 1 ganado — es la base del optimistic
+    //    lock del paso 3 (el flip de metadata de cuál era la corrida anterior).
     const corridaVigente = await ConciliacionRealRun.findOne(
       { banco, year: y, month: m, estado: 'aplicada' },
       null,
@@ -306,26 +337,17 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
     ).lean();
     const corridaVigenteId = corridaVigente?.runId ?? null;
 
-    // 1) Insertar la corrida nueva en 'procesando'. Este estado NO compite con el
-    //    índice único parcial {banco,year,month,estado:'aplicada'} (PR2) — insertar
-    //    acá todavía no puede bloquear ni competir con ninguna otra corrida.
-    const [runDoc] = await ConciliacionRealRun.create([nuevaCorrida], { session });
-
-    // 2) CLAIM atómico — ANTES de tocar BankMovement (ronda 2 del fix del CRITICAL
-    //    #2 de la review de PR4): voltear la corrida 'aplicada' anterior (si la
-    //    había) condicionado a que siga siendo la MISMA que vimos en el paso 1
-    //    (optimistic lock por runId). Si ya no lo es, otra corrida de este
-    //    banco+mes ganó el derecho a escribir mientras esta leía: se rechaza con
+    // 3) CLAIM de metadata — ANTES de tocar BankMovement (ronda 2 del fix del
+    //    CRITICAL #2 de la review de PR4): voltear la corrida 'aplicada' anterior
+    //    (si la había) condicionado a que siga siendo la MISMA que vimos en el
+    //    paso 2 (optimistic lock por runId). Con el mutex universal del paso 1 ya
+    //    serializando TODOS los intentos concurrentes de este banco+mes (haya o no
+    //    corrida previa), este flip ya no es el único mecanismo de protección
+    //    contra la carrera — sigue existiendo para dejar la metadata de la corrida
+    //    anterior correcta ('reemplazada') y como red de seguridad adicional. Si
+    //    ya no encuentra la corrida vigente esperada (caso que en la práctica el
+    //    mutex del paso 1 vuelve inalcanzable salvo bug futuro), se rechaza con
     //    409 ANTES de ejecutar el bulkWrite, no después.
-    //
-    //    Mover este chequeo ANTES del bulkWrite (y no después, como en la ronda 1
-    //    de este fix) es lo que cierra el hueco real: con el flip corriendo
-    //    DESPUÉS del bulkWrite, dos corridas concurrentes del mismo banco+mes
-    //    podían ejecutar AMBAS su bulkWrite sobre los mismos BankMovement (ninguna
-    //    competía todavía por nada) y solo DESPUÉS se resolvía cuál ganaba el
-    //    lock sobre ConciliacionRealRun — la perdedora ya había pisado datos reales
-    //    aunque terminara marcada 'fallida'. Con el claim movido acá, la corrida
-    //    perdedora nunca llega a tocar BankMovement: el 409 se lanza antes.
     if (corridaVigenteId) {
       const flip = await ConciliacionRealRun.findOneAndUpdate(
         { banco, year: y, month: m, estado: 'aplicada', runId: corridaVigenteId },
@@ -341,11 +363,11 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
       }
     }
 
-    // 3) Solo con el claim ya ganado: aplicar los cambios a BankMovement antes de
+    // 4) Solo con el claim ya ganado: aplicar los cambios a BankMovement antes de
     //    prometer nada a 'aplicada' (CRITICAL #1 original de la review de PR4): si
     //    esto revienta a medio camino en Mongo standalone (sin transacción real),
     //    la corrida nueva queda 'procesando' -> 'fallida' y la corrida anterior
-    //    (ya 'reemplazada' por el paso 2, si existía) no vuelve a quedar huérfana
+    //    (ya 'reemplazada' por el paso 3, si existía) no vuelve a quedar huérfana
     //    bloqueando el índice único.
     if (movUpdates.size > 0) {
       const ops = [];
@@ -378,8 +400,8 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
       }
     }
 
-    // 4) Promover la corrida nueva a 'aplicada'. Si no había corrida vigente en el
-    //    paso 1 pero alguien insertó una entre tanto, este $set choca con el
+    // 5) Promover la corrida nueva a 'aplicada'. Si no había corrida vigente en el
+    //    paso 2 pero alguien insertó una entre tanto, este $set choca con el
     //    índice único parcial (E11000 — mismo contrato de error que antes, ver
     //    catch de correrConciliacion abajo).
     const promovida = await ConciliacionRealRun.findOneAndUpdate(

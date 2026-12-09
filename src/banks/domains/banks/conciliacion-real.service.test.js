@@ -489,6 +489,58 @@ describe('correrConciliacion — persistencia (re-subida y locking)', () => {
     expect(BankMovement.bulkWrite).toHaveBeenCalledTimes(1);
   });
 
+  test('concurrencia real — dos corridas simultáneas de "primera vez" (sin ninguna corrida aplicada previa, banco+mes nuevo): la perdedora nunca invoca bulkWrite (CRITICAL residual de la ronda 3, cerrado)', async () => {
+    // Caso distinto del test anterior: acá NINGUNA de las dos corridas tiene una
+    // corrida 'aplicada' previa que voltear (ConciliacionRealRun.findOne sigue
+    // devolviendo null para ambas, como ya hace el beforeEach por default — ver
+    // "Sin corrida 'aplicada' vigente por default" arriba). Antes de la ronda 3,
+    // el claim/flip completo vivía dentro de `if (corridaVigenteId)`, así que con
+    // corridaVigenteId===null ese bloque se saltaba entero y AMBAS corridas
+    // llegaban sin ningún gate hasta su propio bulkWrite. El mutex universal
+    // nuevo (índice único parcial sobre estado:'procesando', ganado en el insert
+    // que es ahora el primer paso de persistir()) debe rechazar a la perdedora
+    // con E11000 en el insert mismo, antes de que lea corridaVigente o toque
+    // BankMovement.
+    const cand = fakeMov({
+      _id: 'mov-race2', numeroAutorizacion: 'R2', deposito: 75, status: 'identificado', saldoErp: 75, erpLinks: [{ erpId: 'E1' }],
+    });
+    mockCandidatos([cand]);
+    const linea = fakeLinea({ idx: 0, numeroAutorizacion: 'R2', deposito: 75 });
+
+    // Modela la atomicidad POR DOCUMENTO que el índice único parcial nuevo
+    // garantiza en Mongo real: el primer create() que llega "gana" el slot de
+    // 'procesando' para este banco+mes; el segundo choca con E11000 (mismo
+    // contrato de error que el índice de 'aplicada', ver _traducirErrorDuplicado).
+    let slotProcesandoOcupado = false;
+    ConciliacionRealRun.create.mockImplementation(async (docs) => {
+      if (slotProcesandoOcupado) {
+        const dupErr = new Error('E11000 duplicate key error collection: conciliacion_real_runs index: banco_1_year_1_month_1_procesando');
+        dupErr.code = 11000;
+        throw dupErr;
+      }
+      slotProcesandoOcupado = true;
+      corridaCreada = { ...docs[0] };
+      return [{ ...corridaCreada, toObject() { return { ...this }; } }];
+    });
+
+    const resultados = await Promise.allSettled([
+      correrConciliacion('BBVA', 2026, 11, [linea], USER),
+      correrConciliacion('BBVA', 2026, 11, [linea], USER),
+    ]);
+
+    const ganadoras = resultados.filter((r) => r.status === 'fulfilled');
+    const perdedoras = resultados.filter((r) => r.status === 'rejected');
+    expect(ganadoras).toHaveLength(1);
+    expect(perdedoras).toHaveLength(1);
+    expect(perdedoras[0].reason.message).toMatch(/Ya hay una corrida/);
+
+    // La prueba real de que el hueco de "primera vez" está cerrado: solo UN
+    // bulkWrite se ejecutó en total — la corrida perdedora nunca llegó a leer
+    // corridaVigente ni a tocar BankMovement, porque el mutex de 'procesando'
+    // la rechazó en el insert (paso 1), antes que cualquier otra cosa.
+    expect(BankMovement.bulkWrite).toHaveBeenCalledTimes(1);
+  });
+
   test('conflicto de corrida concurrente nueva (E11000 del índice único parcial al promover): ConflictError 409', async () => {
     mockCandidatos([]);
     const dupErr = new Error('E11000 duplicate key error collection: conciliacion_real_runs');

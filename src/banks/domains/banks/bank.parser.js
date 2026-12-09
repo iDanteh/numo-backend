@@ -1149,6 +1149,135 @@ function parseAzteca(sheet) {
   return movements;
 }
 
+// ── parseEstadoCuentaReal (Fase 3, Conciliación Bancaria contra Estado de Cuenta
+//    Real — ver spec.md/design.md/tasks.md, topic
+//    sdd/conciliacion-bancaria-estado-cuenta-real) ─────────────────────────────
+//
+// A diferencia de parseBankFile() (plantilla oficial del sistema, exige la hoja
+// de firma `_numo_sig_`), este parser consume el estado de cuenta REAL tal cual
+// lo entrega el banco: sin hoja de firma, con encabezado propio del banco (no
+// necesariamente en modo posicional fijo) y potencialmente con hojas adicionales
+// (carátula, resumen) que no son la hoja de movimientos.
+//
+// Alcance de esta fase (decisión cerrada y no negociable): SOLO BBVA y Banamex.
+// Azteca y Santander quedan explícitamente diferidos a una ampliación futura.
+//
+// BLOQUEADO (ver apply-progress para el detalle completo): los archivos reales
+// de muestra que el usuario proveyó para afinar `ajustesLayout`/umbrales de
+// `detectarHojaMovimientos` (tareas 3.4/3.5) resultaron ser PDFs de texto nativo
+// con formato narrativo de estado de cuenta, NO workbooks .xlsx — contradice la
+// asunción de diseño de que el banco entrega Excel. 3.4/3.5 no se implementan
+// hasta que el usuario confirme el formato real de producción. Lo que sigue
+// (sheet-detection, delegación a parseBBVA/parseBanamex, 422 de layout) es
+// exactamente el alcance READY de 3.2/3.3 y no depende de esa resolución.
+
+const ESTADO_CUENTA_REAL_ALIASES = {
+  BBVA:    BBVA_ALIASES,
+  Banamex: BANAMEX_ALIASES,
+};
+
+// Hook de pre-ajuste por banco: recorta encabezados/pies de página fusionados u
+// otras peculiaridades del layout real ANTES de delegar a parseBBVA/parseBanamex.
+// Placeholder identidad por ahora — la tarea 3.4 (BLOQUEADA, ver nota arriba) lo
+// completará cuando se conozca el layout exacto de cada portal bancario.
+const ajustesLayout = {
+  BBVA:    (sheet) => sheet,
+  Banamex: (sheet) => sheet,
+};
+
+/**
+ * Elige, entre todas las hojas del workbook, la que más coincidencias tiene con
+ * los aliases de columna del banco indicado (scoring por fila 1 = encabezado).
+ * Ignora la hoja de firma de la plantilla si estuviera presente por error.
+ * Retorna null si ninguna hoja tiene siquiera una coincidencia — eso dispara el
+ * 422 LAYOUT_NO_RECONOCIDO en parseEstadoCuentaReal.
+ *
+ * @param {ExcelJS.Workbook} workbook
+ * @param {string} banco
+ * @returns {ExcelJS.Worksheet|null}
+ */
+function detectarHojaMovimientos(workbook, banco) {
+  const aliases = ESTADO_CUENTA_REAL_ALIASES[banco];
+  if (!aliases) return null;
+
+  let bestSheet = null;
+  let bestScore = 0;
+
+  workbook.eachSheet((sheet) => {
+    if (sheet.name === TEMPLATE_SIGNATURE_SHEET) return;
+    const headerRow = sheet.getRow(1);
+    if (!headerRow) return;
+
+    let score = 0;
+    headerRow.eachCell((cell) => {
+      const text = cellText(cell.value).toLowerCase().trim();
+      if (!text) return;
+      for (const names of Object.values(aliases)) {
+        if (names.some((name) => text.includes(name))) { score++; break; }
+      }
+    });
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestSheet = sheet;
+    }
+  });
+
+  return bestSheet;
+}
+
+/**
+ * Parsea un estado de cuenta REAL (descargado directamente del portal del
+ * banco, sin la hoja de firma de la plantilla oficial) de BBVA o Banamex.
+ *
+ * @param {Buffer} buffer - Contenido del archivo Excel del banco
+ * @param {string} banco  - 'BBVA' o 'Banamex' (único alcance soportado por ahora)
+ * @returns {Promise<{movements:Array, sinFecha:Array, sinImporte:Array, summary:Object}>}
+ */
+async function parseEstadoCuentaReal(buffer, banco) {
+  const BANCOS_SOPORTADOS = ['BBVA', 'Banamex'];
+  if (!BANCOS_SOPORTADOS.includes(banco)) {
+    const err = new Error(
+      `Banco no soportado para estado de cuenta real: ${banco}. ` +
+      `Soportados en esta fase: ${BANCOS_SOPORTADOS.join(', ')}.`,
+    );
+    err.statusCode = 400;
+    err.code = 'BANCO_NO_SOPORTADO';
+    throw err;
+  }
+
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+
+  const sheet = detectarHojaMovimientos(workbook, banco);
+  if (!sheet) {
+    const err = new Error(
+      `No se reconoció el formato del estado de cuenta de ${banco}. ` +
+      'Verifica que el archivo corresponda al portal del banco seleccionado.',
+    );
+    err.statusCode = 422;
+    err.code = 'LAYOUT_NO_RECONOCIDO';
+    throw err;
+  }
+
+  const parser = banco === 'BBVA' ? parseBBVA : parseBanamex;
+  const ajustar = ajustesLayout[banco] || ((s) => s);
+  const movements = parser(ajustar(sheet));
+
+  // Mismo filtro de validez que parseBankFile(): fecha ausente u ambos importes
+  // nulos quedan fuera de `movements`, reportados por separado.
+  const sinFecha   = movements.filter((m) => !m.fecha);
+  const sinImporte = movements.filter((m) => !!m.fecha && !m.deposito && !m.retiro);
+  const validMovs  = movements.filter((m) => !!m.fecha && (m.deposito || m.retiro));
+
+  const summary = {};
+  for (const m of validMovs) summary[m.banco] = (summary[m.banco] || 0) + 1;
+
+  return {
+    movements: validMovs, sinFecha, sinImporte, summary,
+  };
+}
+
 // ── Función principal ─────────────────────────────────────────────────────────
 
 /**
@@ -1308,4 +1437,14 @@ async function parseBankFile(buffer, banco) {
   return { movements: validMovs, sinFecha: sinFechaMovs, sinImporte: sinImporteMovs, summary: summaryConFecha, errors };
 }
 
-module.exports = { parseBankFile, CATEGORIAS, clasificar, makeHash, TEMPLATE_SIGNATURE_SHEET, TEMPLATE_SIGNATURE_VALUE };
+module.exports = {
+  parseBankFile,
+  parseEstadoCuentaReal,
+  CATEGORIAS,
+  clasificar,
+  makeHash,
+  TEMPLATE_SIGNATURE_SHEET,
+  TEMPLATE_SIGNATURE_VALUE,
+  // Exportado para tests dirigidos de detección de hoja (Fase 3.2).
+  detectarHojaMovimientos,
+};

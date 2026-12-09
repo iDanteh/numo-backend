@@ -151,7 +151,60 @@ function derivarIdsBBVA(concepto) {
   return { numeroAutorizacion, referenciaNumerica };
 }
 
+// ── Banamex (Fase 3, PR3d) ───────────────────────────────────────────────────
+// A diferencia de BBVA (sin campo "Ref." propio, identificadores inferidos de
+// patrones heterogéneos en el concepto), el estado de cuenta real de Banamex
+// SIEMPRE imprime los 2 campos de forma explícita y directa por movimiento
+// (verificación empírica contra PDF real, 2026-12-09, confirmado por el
+// usuario antes de implementar banamex.estado-cuenta.js):
+//   - `CAJA nnnn AUT nnnnnnnn` -> numeroAutorizacion (AUT, 8 dígitos, SIEMPRE
+//     numérico en la muestra real: 1762/1762 líneas coinciden con este patrón
+//     exacto; "00000000" es el valor MÁS FRECUENTE, 1599/1762 — todo-ceros).
+//   - `REF.nnnnnnn` -> referenciaNumerica (7, 10 o 12 dígitos en la muestra
+//     real, SIEMPRE numérico — a diferencia del "Ref. COMP SPEI" no numérico
+//     que sí existe en BBVA, Banamex no presentó ningún caso no numérico en
+//     1595 ocurrencias reales; se mantiene el chequeo defensivo de todos
+//     modos, por si un estado de cuenta futuro rompe este patrón).
+// design.md D.2 punto 4 ("Banamex: AUT -> numeroAutorizacion, REF. ->
+// referenciaNumerica. All-zeros normalizes to null, as in buildBanamex") —
+// por eso, igual que el `referenciaNumerica` de BBVA más abajo en este mismo
+// archivo, ambos campos aplican el chequeo extra `=== '0' ? null : valor`
+// tras `normalizeAuthNum` (normalizeAuthNum por sí sola reduce "00000000" a
+// "0", NUNCA a null directamente — ver sus tests).
+const RE_AUT_BANAMEX = /\bCAJA\s+\d{4}\s+AUT\s+(\d+)\b/i;
+const RE_REF_BANAMEX = /\bREF\.\s*(\S+)/i;
+
+/**
+ * Deriva numeroAutorizacion y referenciaNumerica de un concepto Banamex
+ * (ya armado por banamex.estado-cuenta.js uniendo las líneas de continuación
+ * con ' | '). Extracción directa, sin las guardas heurísticas de BBVA: el PDF
+ * de Banamex imprime ambos campos de forma estructurada y sin ambigüedad.
+ *
+ * @param {string} concepto
+ * @returns {{ numeroAutorizacion: string|null, referenciaNumerica: string|null }}
+ */
+function derivarIdsBanamex(concepto) {
+  let numeroAutorizacion = null;
+  const autMatch = concepto.match(RE_AUT_BANAMEX);
+  if (autMatch) {
+    const normalizada = normalizeAuthNum(autMatch[1]);
+    numeroAutorizacion = normalizada === '0' ? null : normalizada;
+  }
+
+  let referenciaNumerica = null;
+  const refMatch = concepto.match(RE_REF_BANAMEX);
+  if (refMatch && /^\d+$/.test(refMatch[1])) {
+    const normalizada = normalizeAuthNum(refMatch[1]);
+    referenciaNumerica = normalizada === '0' ? null : normalizada;
+  }
+  // No numérico (nunca observado en la muestra real, pero defensivo igual que
+  // BBVA) -> queda null.
+
+  return { numeroAutorizacion, referenciaNumerica };
+}
+
 module.exports = {
   derivarIdsBBVA,
+  derivarIdsBanamex,
   normalizeAuthNum,
 };

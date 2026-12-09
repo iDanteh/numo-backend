@@ -9,7 +9,7 @@
 // duplicar lógica. Cero cambio de comportamiento — ver bank.parser.test.js
 // para la paridad end-to-end vía parseBankFile.
 
-const { derivarIdsBBVA, normalizeAuthNum } = require('./bank-ids');
+const { derivarIdsBBVA, derivarIdsBanamex, normalizeAuthNum } = require('./bank-ids');
 
 describe('derivarIdsBBVA', () => {
   test('extrae numeroAutorizacion del primer token numérico tras el "/"', () => {
@@ -104,5 +104,48 @@ describe('normalizeAuthNum', () => {
 
   test('valor alfanumérico sin ceros iniciales queda igual', () => {
     expect(normalizeAuthNum('FBB921214')).toBe('FBB921214');
+  });
+});
+
+describe('derivarIdsBanamex', () => {
+  test('extrae numeroAutorizacion de "CAJA nnnn AUT nnnnnnnn"', () => {
+    const { numeroAutorizacion } = derivarIdsBanamex(
+      '01 OCT PAGO RECIBIDO DE AZTECA POR ORDEN DE RAMIREZ CRUZ RENATA | CTA.ORDENANTE 127630013083574233 REF.7469717 | CAJA 0078 AUT 04940474',
+    );
+    expect(numeroAutorizacion).toBe('4940474');
+  });
+
+  test('AUT todo-ceros normaliza a null (caso más frecuente en la muestra real: 1599/1762)', () => {
+    const { numeroAutorizacion } = derivarIdsBanamex(
+      'PAGO RECIBIDO DE BANORTE | CAJA 0078 AUT 00000000',
+    );
+    expect(numeroAutorizacion).toBeNull();
+  });
+
+  test('extrae referenciaNumerica de "REF.nnnnnnn" (numérico)', () => {
+    const { referenciaNumerica } = derivarIdsBanamex(
+      'PAGO RECIBIDO DE BANORTE | CTA.ORDENANTE 072610005607841166 REF.0260930 | CAJA 0078 AUT 00000000',
+    );
+    expect(referenciaNumerica).toBe('260930');
+  });
+
+  test('REF. todo-ceros normaliza a null', () => {
+    const { referenciaNumerica } = derivarIdsBanamex(
+      'PAGO RECIBIDO | REF.0000000000 EMPRESA | CAJA 0078 AUT 00000000',
+    );
+    expect(referenciaNumerica).toBeNull();
+  });
+
+  test('REF. no numérico (nunca observado en la muestra real, pero defensivo) -> null', () => {
+    const { referenciaNumerica } = derivarIdsBanamex(
+      'ALGUN CONCEPTO | REF.COMP SPEI | CAJA 0078 AUT 00000000',
+    );
+    expect(referenciaNumerica).toBeNull();
+  });
+
+  test('sin "CAJA/AUT" ni "REF." en el concepto: ambos salen null', () => {
+    const { numeroAutorizacion, referenciaNumerica } = derivarIdsBanamex('INTERESES GANADOS');
+    expect(numeroAutorizacion).toBeNull();
+    expect(referenciaNumerica).toBeNull();
   });
 });

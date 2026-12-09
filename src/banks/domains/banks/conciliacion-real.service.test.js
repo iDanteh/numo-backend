@@ -421,6 +421,74 @@ describe('correrConciliacion — persistencia (re-subida y locking)', () => {
     );
   });
 
+  test('ronda 2 del fix CRITICAL #2 — el claim corre ANTES del bulkWrite: si se pierde la carrera, bulkWrite NUNCA se ejecuta (antes sí, aunque la corrida terminara "fallida")', async () => {
+    // A diferencia del test anterior, acá SÍ hay una línea que matchea un
+    // candidato real (movUpdates no vacío) — si el claim siguiera corriendo
+    // DESPUÉS del bulkWrite (bug de la ronda 1), este bulkWrite se habría
+    // ejecutado igual antes de descubrir que se perdió la carrera.
+    const cand = fakeMov({
+      _id: 'mov-race', numeroAutorizacion: 'R1', deposito: 50, status: 'identificado', saldoErp: 50, erpLinks: [{ erpId: 'E1' }],
+    });
+    mockCandidatos([cand]);
+    const linea = fakeLinea({ idx: 0, numeroAutorizacion: 'R1', deposito: 50 });
+
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ runId: 'run-viejo' }) });
+    ConciliacionRealRun.findOneAndUpdate.mockImplementation(async (filter) => {
+      if (filter.runId === 'run-viejo') return null; // otra corrida ya se adelantó
+      return null;
+    });
+
+    await expect(correrConciliacion('BBVA', 2026, 11, [linea], USER)).rejects.toThrow(/reemplazó la conciliación vigente/);
+
+    expect(BankMovement.bulkWrite).not.toHaveBeenCalled();
+  });
+
+  test('concurrencia real — dos corridas simultáneas del mismo banco+mes: la perdedora nunca invoca bulkWrite (TOCTOU cerrado, ronda 2)', async () => {
+    // Ambas corridas (A y B) leen la MISMA corrida 'aplicada' vigente casi a la
+    // vez — exactamente el escenario del hallazgo del validador. El mock de
+    // findOneAndUpdate modela la atomicidad POR DOCUMENTO que Mongo garantiza
+    // incluso en standalone: solo el primer findOneAndUpdate condicionado por
+    // runId==='run-anterior' tiene éxito; el segundo ya no encuentra nada que
+    // voltear (null), igual que pasaría con un filtro {estado:'aplicada',
+    // runId:'run-anterior'} contra el documento ya volteado por el otro.
+    const cand = fakeMov({
+      _id: 'mov-race', numeroAutorizacion: 'R1', deposito: 50, status: 'identificado', saldoErp: 50, erpLinks: [{ erpId: 'E1' }],
+    });
+    mockCandidatos([cand]);
+    const linea = fakeLinea({ idx: 0, numeroAutorizacion: 'R1', deposito: 50 });
+
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ runId: 'run-anterior' }) });
+
+    let vigenteConsumida = false;
+    ConciliacionRealRun.findOneAndUpdate.mockImplementation(async (filter) => {
+      if (filter.estado === 'procesando') {
+        return { runId: filter.runId, estado: 'aplicada', toObject() { return { ...this }; } };
+      }
+      if (filter.runId === 'run-anterior') {
+        if (vigenteConsumida) return null; // la otra corrida ya la volteó primero
+        vigenteConsumida = true;
+        return { runId: 'run-anterior', estado: 'reemplazada' };
+      }
+      return null;
+    });
+
+    const resultados = await Promise.allSettled([
+      correrConciliacion('BBVA', 2026, 11, [linea], USER),
+      correrConciliacion('BBVA', 2026, 11, [linea], USER),
+    ]);
+
+    const ganadoras = resultados.filter((r) => r.status === 'fulfilled');
+    const perdedoras = resultados.filter((r) => r.status === 'rejected');
+    expect(ganadoras).toHaveLength(1);
+    expect(perdedoras).toHaveLength(1);
+    expect(perdedoras[0].reason.message).toMatch(/reemplazó la conciliación vigente/);
+
+    // La prueba real de que el TOCTOU está cerrado: solo UN bulkWrite se
+    // ejecutó en total — el de la corrida perdedora nunca corrió porque el
+    // claim (paso 2) la rechazó antes de llegar al paso 3.
+    expect(BankMovement.bulkWrite).toHaveBeenCalledTimes(1);
+  });
+
   test('conflicto de corrida concurrente nueva (E11000 del índice único parcial al promover): ConflictError 409', async () => {
     mockCandidatos([]);
     const dupErr = new Error('E11000 duplicate key error collection: conciliacion_real_runs');

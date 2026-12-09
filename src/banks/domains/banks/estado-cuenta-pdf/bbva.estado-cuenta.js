@@ -239,6 +239,25 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
           );
         }
         bandasColumna = derivarBandasColumna(linea, COLUMNAS_MONTO);
+        // Guard de confianza (CRITICAL #1, revisión de risk/resilience/
+        // reliability sobre c8facfc0): el encabezado puede dar `true` en
+        // _esEncabezadoColumnas (match por subcadena sobre el texto
+        // concatenado) incluso si BBVA tokeniza CARGOS/ABONOS distinto y
+        // derivarBandasColumna solo matchea UNA de las 2 columnas. Sin este
+        // guard, asignarColumnaPorX siempre devuelve la banda más cercana
+        // (nunca null con al menos 1 banda) y TODOS los movimientos del
+        // documento terminarían clasificados bajo esa única columna. Se
+        // valida acá, apenas reconocido el encabezado, para fallar de
+        // inmediato en vez de esperar a que cada _cerrarMovimiento falle en
+        // silencio.
+        const nombresFaltantes = COLUMNAS_MONTO
+          .map((c) => c.nombre)
+          .filter((nombre) => !(nombre in bandasColumna));
+        if (nombresFaltantes.length > 0) {
+          _lanzarLayoutNoReconocido(
+            `No se reconocieron todas las columnas de monto esperadas del estado de cuenta BBVA (faltan: ${nombresFaltantes.join(', ')}).`,
+          );
+        }
         xInicioDescripcion = linea.tokens[0].x;
         estado = 'DETALLE';
       }
@@ -271,6 +290,17 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
         const [t1, , , ...resto] = linea.tokens; // t1=fecha OPER; tokens[1]=fecha LIQ (descartada); tokens[2]=COD (descartado)
         const [dia, mesAbrev] = t1.str.split('/');
         const mes = MESES[mesAbrev.toUpperCase()];
+        // CRITICAL #2 (revisión de risk/resilience/reliability sobre
+        // c8facfc0): RE_FECHA_TOKEN acepta cualquier 2 dígitos + 3 letras, no
+        // valida que sea una abreviatura de mes real. Sin este guard, un `mes`
+        // undefined se propagaba sin validación hasta Date.UTC(anio, NaN,
+        // dia, 12) -> Invalid Date silencioso, a diferencia de todos los
+        // demás casos de layout mal formado de este archivo.
+        if (!Number.isInteger(mes) || mes < 1 || mes > 12) {
+          _lanzarLayoutNoReconocido(
+            `Abreviatura de mes no reconocida ("${mesAbrev}") en una fecha de movimiento BBVA.`,
+          );
+        }
 
         const montoIdx = resto.findIndex((t) => RE_MONTO.test(t.str));
         if (montoIdx === -1) {

@@ -43,6 +43,19 @@ function lineaEncabezadoColumnas(page = 1, y = 790) {
   ]);
 }
 
+// Simula el "drift" de tokenización (CRITICAL #1, revisión de risk/
+// resilience/reliability): el texto concatenado SÍ contiene las 3 subcadenas
+// (FECHA/CARGOS/ABONOS), así que `_esEncabezadoColumnas` da `true`, pero el
+// token de ABONOS viene pegado a otro símbolo ("ABONOS:") y por eso nunca
+// matchea el patrón exacto `^ABONOS$` de `derivarBandasColumna` -> solo se
+// deriva la banda de CARGOS.
+function lineaEncabezadoColumnasDrift(page = 1, y = 790) {
+  return linea(page, y, [
+    tok('FECHA', X_FECHA), tok('COD.', 150), tok('DESCRIPCIÓN', 200),
+    tok('REFERENCIA', 280), tok('CARGOS', 300, X_CARGOS_END), tok('ABONOS:', 420, X_ABONOS_END),
+  ]);
+}
+
 function preambulo(desde = '01/12/2026', hasta = '31/12/2026') {
   return [lineaPeriodo(desde, hasta), lineaEncabezadoColumnas()];
 }
@@ -128,6 +141,7 @@ describe('parseEstadoCuentaBBVA', () => {
     );
     expect(mov.retiro).toBe(1234.56);
     expect(mov.deposito).toBeNull();
+    expect(mov.saldo).toBeNull();
   });
 
   test('mantiene un movimiento abierto cuando sus líneas de continuación cruzan un salto de página', () => {
@@ -352,5 +366,59 @@ describe('parseEstadoCuentaBBVA', () => {
       statusCode: 422,
       code: 'LAYOUT_NO_RECONOCIDO',
     }));
+  });
+
+  test('encabezado con drift de tokenización que solo deriva UNA banda de columna -> 422 LAYOUT_NO_RECONOCIDO (CRITICAL #1)', () => {
+    const lineas = [
+      lineaPeriodo('01/12/2026', '31/12/2026'),
+      lineaEncabezadoColumnasDrift(),
+      inicioMovimiento({
+        y: 740, fecha: '05/DIC', descripcion: 'CARGO UNO', montoStr: '100.00', montoXEnd: X_CARGOS_END,
+      }),
+      lineaFin(1, '100.00', 0, '0.00'),
+    ];
+
+    expect(() => parseEstadoCuentaBBVA(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'LAYOUT_NO_RECONOCIDO',
+    }));
+  });
+
+  test('abreviatura de mes no reconocida -> 422 LAYOUT_NO_RECONOCIDO, nunca Invalid Date silencioso (CRITICAL #2)', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({
+        y: 740, fecha: '05/XXX', descripcion: 'CARGO MES INVENTADO', montoStr: '100.00', montoXEnd: X_CARGOS_END,
+      }),
+      lineaFin(1, '100.00', 0, '0.00'),
+    ];
+
+    expect(() => parseEstadoCuentaBBVA(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'LAYOUT_NO_RECONOCIDO',
+    }));
+  });
+
+  test('un día completo sin ningún movimiento con saldo impreso deja mov.saldo en null (no hereda del día siguiente)', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({
+        y: 740, fecha: '05/DIC', descripcion: 'CARGO SIN SALDO UNO', montoStr: '10.00', montoXEnd: X_CARGOS_END,
+      }),
+      inicioMovimiento({
+        y: 730, fecha: '05/DIC', descripcion: 'CARGO SIN SALDO DOS', montoStr: '20.00', montoXEnd: X_CARGOS_END,
+      }),
+      inicioMovimiento({
+        y: 720, fecha: '06/DIC', descripcion: 'ABONO CON SALDO', montoStr: '50.00', montoXEnd: X_ABONOS_END, saldoStr: '9,450.00',
+      }),
+      lineaFin(2, '30.00', 1, '50.00'),
+    ];
+
+    const { lineas: movimientos } = parseEstadoCuentaBBVA(lineas);
+
+    expect(movimientos).toHaveLength(3);
+    expect(movimientos[0].saldo).toBeNull();
+    expect(movimientos[1].saldo).toBeNull();
+    expect(movimientos[2].saldo).toBe(9450.00);
   });
 });

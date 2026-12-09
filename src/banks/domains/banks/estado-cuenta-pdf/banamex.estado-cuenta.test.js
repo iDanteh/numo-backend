@@ -389,6 +389,27 @@ describe('parseEstadoCuentaBanamex', () => {
     expect(movimientos[0].concepto).toContain('72 SIN INFORM RASTREO:');
   });
 
+  test('salto de página SIN que el encabezado de columnas se repita (contenido real de movimientos directo) -> 422 LAYOUT_NO_RECONOCIDO, nunca un resultado truncado en silencio', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({ y: 740, fecha: '01 OCT', descripcion: 'MOVIMIENTO ANTES DEL SALTO' }),
+      lineaHora({ y: 730, montoStr: '100.00', montoXEnd: X_DEPOSITOS_END }),
+      // Página 2 arranca DIRECTO con contenido real de movimientos (inicio +
+      // HORA de cierre), SIN que el bloque de encabezado repetido (y por lo
+      // tanto el encabezado de columnas) vuelva a aparecer — el caso que
+      // design.md asume que nunca pasa (verificado empíricamente contra 237
+      // páginas reales) pero que el parser debe detectar si pasara.
+      inicioMovimiento({ page: 2, y: 740, fecha: '02 OCT', descripcion: 'MOVIMIENTO SIN ENCABEZADO NUEVO' }),
+      lineaHora({ page: 2, y: 730, montoStr: '200.00', montoXEnd: X_DEPOSITOS_END }),
+      lineaFin(2, 50),
+    ];
+
+    expect(() => parseEstadoCuentaBanamex(lineas)).toThrow(expect.objectContaining({
+      statusCode: 422,
+      code: 'LAYOUT_NO_RECONOCIDO',
+    }));
+  });
+
   test('una línea de inicio nueva mientras hay un movimiento abierto (sin HORA de cierre previa) -> 422 LAYOUT_NO_RECONOCIDO', () => {
     const lineas = [
       ...preambulo(),

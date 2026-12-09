@@ -73,7 +73,14 @@
 //    ver el encabezado de columnas (que sí es reconocible), momento en el
 //    que se reanuda el procesamiento normal. Esto asume que el encabezado de
 //    columnas se repite en CADA página del documento (verificado
-//    empíricamente: así ocurre en las 237 páginas de la muestra real).
+//    empíricamente: así ocurre en las 237 páginas de la muestra real). Esa
+//    asunción NO tenía guard de límite por sí sola: si alguna página futura
+//    no repitiera el encabezado, el modo "saltando" quedaba en `true` para
+//    siempre y descartaba en silencio el resto del documento. Por eso el
+//    modo "saltando" también vigila si aparece una línea HORA de cierre o un
+//    inicio de movimiento real (contenido real de la sección DETALLE) antes
+//    de volver a ver el encabezado: en ese caso la asunción falló y se falla
+//    ruidosamente (422 LAYOUT_NO_RECONOCIDO) en vez de seguir descartando.
 //
 // 4. Los totales declarados (`( + ) N Depósitos $X` / `( - ) N Retiros $Y`)
 //    aparecen en Banamex ANTES del encabezado de columnas (en el resumen de
@@ -343,6 +350,16 @@ function parseEstadoCuentaBanamex(lineasVisuales) {
       if (saltandoEncabezadoPagina) {
         if (_esEncabezadoColumnas(linea)) {
           saltandoEncabezadoPagina = false;
+        } else if (RE_HORA.test(texto) || _esInicioMovimiento(linea, xInicioFecha)) {
+          // Guard: si en modo "saltando encabezado" aparece una línea HORA de
+          // cierre o un inicio de movimiento real, el encabezado de columnas
+          // esperado NUNCA se volvió a encontrar en esta página nueva (la
+          // asunción de la decisión de diseño #3 falló) y seguir descartando
+          // líneas perdería contenido real en silencio. Fallar ruidosamente
+          // en vez de devolver `movimientos[]` truncado sin ninguna señal.
+          _lanzarLayoutNoReconocido(
+            'Se cambió de página dentro de la sección DETALLE del estado de cuenta Banamex y nunca se volvió a encontrar el encabezado de columnas antes de contenido real de movimientos (layout no reconocido).',
+          );
         }
         continue;
       }

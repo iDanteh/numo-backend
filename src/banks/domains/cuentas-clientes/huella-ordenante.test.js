@@ -72,3 +72,23 @@ describe('venta sugerida: qué cuenta por cobrar cuadra con el depósito', () =>
     expect(_mejorCoincidencia([cta('A', 3349.74, 3349.74), cta('B', 15167.16, 15167.16)], 3513.76).tipo).toBeNull();
   });
 });
+
+describe('aproximadas: sin coincidencia exacta, las que se acercan (≤ 10 %, máx. $2,000)', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const cta = (id, saldo) => ({ id, total: saldo, saldo });
+
+  test('ordena por cercanía y da la diferencia', () => {
+    const r = _mejorCoincidencia([cta('A', 3349.74), cta('B', 15167.16), cta('C', 3600)], 3513.76);
+    expect(r.tipo).toBeNull();
+    expect(r.aproximadas.map(a => [a.cuenta.id, a.dif])).toEqual([['C', -86.24], ['A', 164.02]]);
+  });
+
+  test('tope de $2,000 aunque el 10 % sea mayor', () => {
+    const r = _mejorCoincidencia([cta('A', 47500), cta('B', 48500)], 50000);
+    expect(r.aproximadas.map(a => a.cuenta.id)).toEqual(['B']);
+  });
+
+  test('con coincidencia exacta no hay aproximadas', () => {
+    expect(_mejorCoincidencia([cta('A', 100)], 100).aproximadas).toBeUndefined();
+  });
+});

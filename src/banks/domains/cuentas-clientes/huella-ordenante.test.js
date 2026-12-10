@@ -45,3 +45,30 @@ test('participación: el habitual es el que tiene 80 % o más de los pagos de la
   expect(parejo.every(c => !c.principal)).toBe(true);
   expect(_marcarParticipacion([{ rfc: 'A', depositos: 1 }])[0].principal).toBe(true);
 });
+
+describe('venta sugerida: qué cuenta por cobrar cuadra con el depósito', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const cta = (id, total, saldo) => ({ id, total, saldo });
+
+  test('primero el saldo exacto (±5 centavos)', () => {
+    const r = _mejorCoincidencia([cta('A', 5000, 1200.03), cta('B', 1200, 1200)], 1200);
+    expect(r.tipo).toBe('saldo');
+    expect(r.cuentas.map(c => c.id)).toEqual(['A']);
+    expect(r.alternativas).toBe(1);
+  });
+
+  test('si no, el total exacto', () => {
+    const r = _mejorCoincidencia([cta('A', 900, 300), cta('B', 5000, 5000)], 900);
+    expect([r.tipo, r.cuentas[0].id]).toEqual(['total', 'A']);
+  });
+
+  test('si no, la suma de 2 a 4 saldos (la de menos facturas)', () => {
+    const r = _mejorCoincidencia([cta('A', 100, 100), cta('B', 250.5, 250.5), cta('C', 400, 400), cta('D', 999, 999)], 750.5);
+    expect(r.tipo).toBe('suma');
+    expect(r.cuentas.map(c => c.id).sort()).toEqual(['A', 'B', 'C']);
+  });
+
+  test('ninguna cuadra', () => {
+    expect(_mejorCoincidencia([cta('A', 3349.74, 3349.74), cta('B', 15167.16, 15167.16)], 3513.76).tipo).toBeNull();
+  });
+});

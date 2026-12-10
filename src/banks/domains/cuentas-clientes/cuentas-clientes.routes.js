@@ -41,8 +41,8 @@ router.get('/excel', authenticate, permit(PERM), asyncHandler(async (req, res) =
 // POST /api/cuentas-clientes/reconstruir — vuelve a armar el rastro ahora (también corre cada noche)
 router.post('/reconstruir', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
   const r = await service.reconstruir();
-  // La venta sugerida tarda (consulta Kore por cliente): sigue en segundo plano.
-  service.calcularVentasSugeridas().catch(err => console.error(`[CuentasClientes] ventas sugeridas: ${err.message}`));
+  // La venta sugerida consulta Kore por cliente: solo los depósitos nuevos, en segundo plano.
+  service.calcularVentasSugeridas({ soloNuevos: true }).catch(err => console.error(`[CuentasClientes] ventas sugeridas: ${err.message}`));
   res.json(r);
 }));
 

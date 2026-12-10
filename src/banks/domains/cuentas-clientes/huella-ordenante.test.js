@@ -96,6 +96,20 @@ describe('aproximadas: sin coincidencia exacta, las que se acercan (≤ 10 %, m�
 test('depósito ya ligado en parte: lo aplicado y lo que resta', () => {
   const { _yaLigado } = require('./cuentas-clientes.service');
   expect(_yaLigado({ deposito: 19989.58, erpLinks: [{ serie: 'B0', folioExterno: '261101949', saldoPagado: 19982.62 }] }))
-    .toEqual({ facturas: ['B0-261101949'], aplicado: 19982.62, resta: 6.96 });
+    .toEqual({ facturas: ['B0-261101949'], detalle: [{ remision: 'B0-261101949', total: null, liquidaCon: 19982.62 }],
+      aplicado: 19982.62, resta: 6.96, variacion: true });
+  // Sobrante grande: no es variación, es algo por aplicar.
+  expect(_yaLigado({ deposito: 195671.48, erpLinks: [{ serie: 'B0', folioExterno: '1', saldoPagado: 194162.97, total: 194162.97 }] }).variacion).toBe(false);
   expect(_yaLigado({ deposito: 100, erpLinks: [] })).toBeNull();
+});
+
+test('banco de origen aunque no haya cuenta', () => {
+  const { bancoOrigen } = require('./huella-ordenante');
+  expect(bancoOrigen('BBVA', 'SPEI RECIBIDOBANCOPPEL / 0119253737 137 0912260Transf. a tubos')).toBe('BANCOPPEL');
+  expect(bancoOrigen('BBVA', 'SPEI RECIBIDOMercado Pago / 0125759573 722 8552332MERCADO*PAGO')).toBe('MERCADO PAGO');
+  expect(bancoOrigen('Banamex', 'Abono | Nombre del Emisor: JUAN | Institución Emisora: BANCOPPEL')).toBe('BANCOPPEL');
+  expect(bancoOrigen('Santander', 'ABONO TRANSFERENCIA SPEI | x   137180000000000001')).toBe('BANCOPPEL');
+  expect(bancoOrigen('Azteca', 'MERCADO*PAGO')).toBe('MERCADO PAGO');
+  expect(bancoOrigen('Azteca', 'Pago Alan')).toBeNull();
+  expect(bancoOrigen('Banamex', 'x | Institución Emisora: Mercado Pago W')).toBe('MERCADO PAGO');
 });

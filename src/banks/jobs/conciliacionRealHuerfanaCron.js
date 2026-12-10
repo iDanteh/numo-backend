@@ -27,6 +27,23 @@
 // conciliacion-matching-worker-pool.js) más el bulkWrite real de un mes
 // completo tardan segundos, no minutos; 15 min da margen de sobra para no
 // confundir una corrida legítima lenta con una huérfana real.
+//
+// Defecto real encontrado por un validador de fix-delta detached sobre este
+// mismo fix, y su mitigación ("Ronda 4", ver conciliacion-real.service.js): el
+// parseo/matching corren en pools de worker threads de tamaño fijo (POOL_SIZE,
+// cola FIFO) ANTES de que correrConciliacion() inserte la corrida como
+// 'procesando' en este modelo — así que, hoy, su cola NO puede inflar la
+// ventana 'procesando' que este sweep mira. Como defensa en profundidad contra
+// cualquier otra causa de contención real dentro de esa ventana (Mongo lento,
+// carga del proceso, o un reordenamiento futuro del pipeline),
+// conciliacion-real.service.js#persistir mantiene un heartbeat que refresca
+// `updatedAt` mientras la corrida sigue 'procesando' EN ESE proceso — este
+// sweep no necesita saber nada de eso: simplemente nunca ve como vencida una
+// corrida cuyo heartbeat sigue latiendo. Y si, pese al heartbeat, este sweep
+// gana la carrera justo entre el bulkWrite (paso 4, ya comiteado en standalone)
+// y la promoción final (paso 5), persistir() lo detecta y recupera la corrida a
+// 'aplicada' en vez de dejarla 'fallida' con BankMovement huérfanos — ver
+// `recuperacionCarreraCron` en ConciliacionRealRun.model.js.
 const cron = require('node-cron');
 const ConciliacionRealRun = require('../domains/banks/ConciliacionRealRun.model');
 const { logger } = require('../../shared/utils/logger');

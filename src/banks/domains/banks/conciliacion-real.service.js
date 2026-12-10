@@ -52,6 +52,41 @@
 //      ambas su bulkWrite sin competir por nada hasta el final. La ronda 3 cierra
 //      ese hueco moviendo el insert de 'procesando' a primer paso, protegido por el
 //      índice único nuevo, en vez de crear la corrida directo como 'aplicada'.
+//
+//      Ronda 4 (defecto nuevo real, encontrado por un validador de fix-delta
+//      detached sobre el fix que agregó conciliacionRealHuerfanaCron.js +
+//      estado-cuenta-pdf/pdf-worker-pool.js/conciliacion-matching-worker-pool.js en
+//      el mismo cierre): el cron de corridas huérfanas marca 'fallida' cualquier
+//      'procesando' cuyo `updatedAt` venció CONCILIACION_REAL_HUERFANA_UMBRAL_MS
+//      (15 min por defecto) asumiendo que una corrida real tarda segundos. Eso deja
+//      de ser cierto bajo contención real (varios bancos/meses subiéndose a la vez,
+//      Mongo lento, el proceso con carga) — y como el paso 4 (bulkWrite) YA comitió
+//      sin transacción real en standalone antes de llegar al paso 5, una
+//      reclasificación del cron justo entre el paso 4 y el paso 5 dejaría
+//      BankMovement modificados "huérfanos" de una corrida que el sistema reporta
+//      'fallida'. Dos piezas cierran esto, sin tocar los worker pools (ya
+//      validados, ver sus propios headers) ni la lógica del cron:
+//        (a) _iniciarHeartbeat/_detenerHeartbeat (abajo): desde que el paso 1 inserta
+//            'procesando' hasta que persistir() resuelve (éxito o error), un
+//            `setInterval` best-effort refresca `updatedAt` cada
+//            CONCILIACION_REAL_HEARTBEAT_MS (2 min por defecto) — sin importar POR
+//            QUÉ tarda (contención de Mongo, cola de un worker pool si algún día el
+//            orden cambiara, lo que sea), el cron nunca ve esta corrida como vencida
+//            mientras el proceso que la corre sigue vivo. Tras un crash real del
+//            proceso el heartbeat simplemente deja de latir (el `setInterval` muere
+//            con el proceso) y el `updatedAt` vuelve a congelarse — el cron sigue
+//            reclasificando correctamente las huérfanas REALES, igual que antes.
+//        (b) Paso 5 (promover a 'aplicada', más abajo): si pese al heartbeat el cron
+//            ganó la carrera igual (p.ej. el propio heartbeat no alcanzó a correr a
+//            tiempo), el `findOneAndUpdate({runId, estado:'procesando'})` no
+//            encuentra nada — en vez de lanzar un 500 genérico fingiendo que la
+//            corrida falló, se intenta una recuperación explícita
+//            `findOneAndUpdate({runId, estado:'fallida'})` -> 'aplicada': los
+//            BankMovement YA reflejan el resultado correcto de esta corrida (el
+//            bulkWrite ya comitió), así que no hay nada que revertir — lo correcto
+//            es reconocer que el trabajo real se completó, dejando una nota de
+//            auditoría (`recuperacionCarreraCron`, ConciliacionRealRun.model.js)
+//            para que quede visible que hubo una carrera con el cron.
 
 const { randomUUID } = require('crypto');
 
@@ -72,6 +107,14 @@ const {
 // del límite de 16MB de un doc de Mongo. 20,000 es el techo acordado.
 const MAX_LINEAS = 20000;
 
+// Intervalo del heartbeat de 'procesando' (ver "Ronda 4" en el comentario de cabecera
+// de este archivo) — deliberadamente mucho más chico que
+// CONCILIACION_REAL_HUERFANA_UMBRAL_MS (15 min por defecto,
+// jobs/conciliacionRealHuerfanaCron.js) para que, aunque un solo tick llegue tarde
+// (GC pause, Mongo lento), el próximo tick refresque `updatedAt` mucho antes de que
+// el cron la vea vencida.
+const HEARTBEAT_MS = parseInt(process.env.CONCILIACION_REAL_HEARTBEAT_MS, 10) || 2 * 60 * 1000;
+
 // ── Helpers puros ────────────────────────────────────────────────────────────
 
 function _usuarioSnapshot(usuario) {
@@ -79,6 +122,33 @@ function _usuarioSnapshot(usuario) {
     userId: usuario?._id ?? usuario?.userId ?? null,
     nombre: usuario?.nombre ?? usuario?.email ?? null,
   };
+}
+
+// _iniciarHeartbeat/_detenerHeartbeat — ver "Ronda 4 (a)" en el comentario de
+// cabecera: mantiene `updatedAt` fresco mientras una corrida sigue 'procesando' EN
+// ESTE proceso, para que conciliacionRealHuerfanaCron.js nunca la reclasifique
+// 'fallida' mientras sigue genuinamente viva. Deliberadamente SIN `session`: es un
+// refresco best-effort fuera de la transacción de persistir() (no forma parte de
+// ningún invariante que la transacción deba proteger) — si la transacción termina
+// abortando, el único efecto perdido es que 'updatedAt' quedó más fresco de lo que
+// "debería", lo cual nunca causa daño (como mucho, retrasa una reclasificación que
+// de todos modos ya no aplica porque la corrida terminó). `unref()` para no mantener
+// vivo el proceso (mismo criterio que los worker pools) ni colgar Jest.
+function _iniciarHeartbeat(runId) {
+  const timer = setInterval(() => {
+    ConciliacionRealRun.updateOne(
+      { runId, estado: 'procesando' },
+      { $set: { updatedAt: new Date() } },
+    ).catch((err) => {
+      logger.warn(`[conciliacion-real] heartbeat de la corrida ${runId} falló (no fatal): ${err.message}`);
+    });
+  }, HEARTBEAT_MS);
+  timer.unref?.();
+  return timer;
+}
+
+function _detenerHeartbeat(timer) {
+  clearInterval(timer);
 }
 
 // `_clasificarCandidato` (clasificador puro de Capa B) y `_snapshotLinea` ahora
@@ -202,93 +272,130 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
     //    libera para la siguiente re-subida de ese banco+mes.
     const [runDoc] = await ConciliacionRealRun.create([nuevaCorrida], { session });
 
-    // 2) Captura la corrida 'aplicada' vigente de este banco+mes (si hay), YA con
-    //    el mutex de 'procesando' del paso 1 ganado — es la base del optimistic
-    //    lock del paso 3 (el flip de metadata de cuál era la corrida anterior).
-    const corridaVigente = await ConciliacionRealRun.findOne(
-      { banco, year: y, month: m, estado: 'aplicada' },
-      null,
-      { session },
-    ).lean();
-    const corridaVigenteId = corridaVigente?.runId ?? null;
-
-    // 3) CLAIM de metadata — ANTES de tocar BankMovement (ronda 2 del fix del
-    //    CRITICAL #2 de la review de PR4): voltear la corrida 'aplicada' anterior
-    //    (si la había) condicionado a que siga siendo la MISMA que vimos en el
-    //    paso 2 (optimistic lock por runId). Con el mutex universal del paso 1 ya
-    //    serializando TODOS los intentos concurrentes de este banco+mes (haya o no
-    //    corrida previa), este flip ya no es el único mecanismo de protección
-    //    contra la carrera — sigue existiendo para dejar la metadata de la corrida
-    //    anterior correcta ('reemplazada') y como red de seguridad adicional. Si
-    //    ya no encuentra la corrida vigente esperada (caso que en la práctica el
-    //    mutex del paso 1 vuelve inalcanzable salvo bug futuro), se rechaza con
-    //    409 ANTES de ejecutar el bulkWrite, no después.
-    if (corridaVigenteId) {
-      const flip = await ConciliacionRealRun.findOneAndUpdate(
-        { banco, year: y, month: m, estado: 'aplicada', runId: corridaVigenteId },
-        { $set: { estado: 'reemplazada' } },
+    // Desde acá ("Ronda 4", ver comentario de cabecera) hasta que persistir()
+    // resuelve (éxito o error) refrescamos `updatedAt` best-effort para que
+    // conciliacionRealHuerfanaCron.js nunca confunda esta corrida, genuinamente
+    // viva, con una huérfana real — el `finally` la detiene sin importar por dónde
+    // salga (promoción exitosa, ConflictError del paso 3, error del bulkWrite).
+    const heartbeat = _iniciarHeartbeat(runId);
+    try {
+      // 2) Captura la corrida 'aplicada' vigente de este banco+mes (si hay), YA con
+      //    el mutex de 'procesando' del paso 1 ganado — es la base del optimistic
+      //    lock del paso 3 (el flip de metadata de cuál era la corrida anterior).
+      const corridaVigente = await ConciliacionRealRun.findOne(
+        { banco, year: y, month: m, estado: 'aplicada' },
+        null,
         { session },
-      );
-      if (!flip) {
-        await marcarFallida(session);
-        logger.warn(`[conciliacion-real] corrida ${runId} abortada: otra corrida ya reemplazó la vigente de ${banco} ${y}-${m} antes de escribir BankMovement.`);
-        throw new ConflictError(
-          `Otra corrida reemplazó la conciliación vigente de ${banco} ${y}-${m} mientras esta se procesaba. Vuelve a intentar.`,
-        );
-      }
-    }
+      ).lean();
+      const corridaVigenteId = corridaVigente?.runId ?? null;
 
-    // 4) Solo con el claim ya ganado: aplicar los cambios a BankMovement antes de
-    //    prometer nada a 'aplicada' (CRITICAL #1 original de la review de PR4): si
-    //    esto revienta a medio camino en Mongo standalone (sin transacción real),
-    //    la corrida nueva queda 'procesando' -> 'fallida' y la corrida anterior
-    //    (ya 'reemplazada' por el paso 3, si existía) no vuelve a quedar huérfana
-    //    bloqueando el índice único.
-    if (movUpdates.size > 0) {
-      const ops = [];
-      for (const [id, conciliacionReal] of movUpdates) {
-        const candActual = candidatosPorId.get(id);
-        ops.push({
-          updateOne: {
-            filter: { _id: id },
-            update: {
-              $set: { conciliacionReal },
-              $push: {
-                _changelog: {
-                  at: now,
-                  via: 'conciliacion-real',
-                  campo: 'conciliacionReal',
-                  de: candActual?.conciliacionReal ?? null,
-                  a: conciliacionReal,
-                  runId,
+      // 3) CLAIM de metadata — ANTES de tocar BankMovement (ronda 2 del fix del
+      //    CRITICAL #2 de la review de PR4): voltear la corrida 'aplicada' anterior
+      //    (si la había) condicionado a que siga siendo la MISMA que vimos en el
+      //    paso 2 (optimistic lock por runId). Con el mutex universal del paso 1 ya
+      //    serializando TODOS los intentos concurrentes de este banco+mes (haya o no
+      //    corrida previa), este flip ya no es el único mecanismo de protección
+      //    contra la carrera — sigue existiendo para dejar la metadata de la corrida
+      //    anterior correcta ('reemplazada') y como red de seguridad adicional. Si
+      //    ya no encuentra la corrida vigente esperada (caso que en la práctica el
+      //    mutex del paso 1 vuelve inalcanzable salvo bug futuro), se rechaza con
+      //    409 ANTES de ejecutar el bulkWrite, no después.
+      if (corridaVigenteId) {
+        const flip = await ConciliacionRealRun.findOneAndUpdate(
+          { banco, year: y, month: m, estado: 'aplicada', runId: corridaVigenteId },
+          { $set: { estado: 'reemplazada' } },
+          { session },
+        );
+        if (!flip) {
+          await marcarFallida(session);
+          logger.warn(`[conciliacion-real] corrida ${runId} abortada: otra corrida ya reemplazó la vigente de ${banco} ${y}-${m} antes de escribir BankMovement.`);
+          throw new ConflictError(
+            `Otra corrida reemplazó la conciliación vigente de ${banco} ${y}-${m} mientras esta se procesaba. Vuelve a intentar.`,
+          );
+        }
+      }
+
+      // 4) Solo con el claim ya ganado: aplicar los cambios a BankMovement antes de
+      //    prometer nada a 'aplicada' (CRITICAL #1 original de la review de PR4): si
+      //    esto revienta a medio camino en Mongo standalone (sin transacción real),
+      //    la corrida nueva queda 'procesando' -> 'fallida' y la corrida anterior
+      //    (ya 'reemplazada' por el paso 3, si existía) no vuelve a quedar huérfana
+      //    bloqueando el índice único.
+      if (movUpdates.size > 0) {
+        const ops = [];
+        for (const [id, conciliacionReal] of movUpdates) {
+          const candActual = candidatosPorId.get(id);
+          ops.push({
+            updateOne: {
+              filter: { _id: id },
+              update: {
+                $set: { conciliacionReal },
+                $push: {
+                  _changelog: {
+                    at: now,
+                    via: 'conciliacion-real',
+                    campo: 'conciliacionReal',
+                    de: candActual?.conciliacionReal ?? null,
+                    a: conciliacionReal,
+                    runId,
+                  },
                 },
               },
             },
+          });
+        }
+        try {
+          await BankMovement.bulkWrite(ops, { ordered: false, session });
+        } catch (err) {
+          await marcarFallida(session);
+          throw err;
+        }
+      }
+
+      // 5) Promover la corrida nueva a 'aplicada'. Si no había corrida vigente en el
+      //    paso 2 pero alguien insertó una entre tanto, este $set choca con el
+      //    índice único parcial (E11000 — mismo contrato de error que antes, ver
+      //    catch de correrConciliacion abajo).
+      let promovida = await ConciliacionRealRun.findOneAndUpdate(
+        { runId, estado: 'procesando' },
+        { $set: { estado: 'aplicada' } },
+        { session, new: true },
+      );
+      if (!promovida) {
+        // Ronda 4 (ver comentario de cabecera, "(b)"): no encontrar la corrida en
+        // 'procesando' acá YA NO implica necesariamente un estado inesperado — el
+        // heartbeat de arriba reduce la ventana pero no la elimina del todo (p.ej.
+        // si el propio heartbeat no alcanzó a correr a tiempo bajo contención
+        // extrema). El paso 4 (bulkWrite) de más arriba YA comitió sin transacción
+        // real en standalone: si conciliacionRealHuerfanaCron.js ganó la carrera y
+        // marcó esta corrida 'fallida' justo en este instante, los BankMovement YA
+        // reflejan el resultado correcto de esta corrida — no hay nada que
+        // revertir. Se intenta una recuperación explícita y auditable en vez de
+        // lanzar el 500 genérico de abajo fingiendo que la corrida falló.
+        const recuperada = await ConciliacionRealRun.findOneAndUpdate(
+          { runId, estado: 'fallida' },
+          {
+            $set: {
+              estado: 'aplicada',
+              recuperacionCarreraCron: {
+                at: now,
+                nota: 'conciliacionRealHuerfanaCron.js marcó esta corrida \'fallida\' entre el bulkWrite sobre BankMovement (ya comiteado) y la promoción final a \'aplicada\'; los datos reales ya reflejaban el resultado de esta corrida, así que se recuperó a \'aplicada\' en vez de dejarla \'fallida\' con cambios huérfanos.',
+              },
+            },
           },
-        });
+          { session, new: true },
+        );
+        if (!recuperada) {
+          throw new Error(`conciliacion-real: no se pudo promover la corrida ${runId} a 'aplicada' (estado inesperado).`);
+        }
+        logger.warn(`[conciliacion-real] corrida ${runId} recuperada 'aplicada' tras una carrera con conciliacionRealHuerfanaCron.js (BankMovement ya reflejaba el resultado correcto).`);
+        promovida = recuperada;
       }
-      try {
-        await BankMovement.bulkWrite(ops, { ordered: false, session });
-      } catch (err) {
-        await marcarFallida(session);
-        throw err;
-      }
-    }
 
-    // 5) Promover la corrida nueva a 'aplicada'. Si no había corrida vigente en el
-    //    paso 2 pero alguien insertó una entre tanto, este $set choca con el
-    //    índice único parcial (E11000 — mismo contrato de error que antes, ver
-    //    catch de correrConciliacion abajo).
-    const promovida = await ConciliacionRealRun.findOneAndUpdate(
-      { runId, estado: 'procesando' },
-      { $set: { estado: 'aplicada' } },
-      { session, new: true },
-    );
-    if (!promovida) {
-      throw new Error(`conciliacion-real: no se pudo promover la corrida ${runId} a 'aplicada' (estado inesperado).`);
+      return promovida;
+    } finally {
+      _detenerHeartbeat(heartbeat);
     }
-
-    return promovida;
   }
 
   let runDoc;

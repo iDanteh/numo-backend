@@ -72,6 +72,20 @@ const conciliacionRealRunSchema = new mongoose.Schema({
   // campo).
   error: { type: String, default: null },
 
+  // Nota de auditoría (ronda 4 del fix, defecto encontrado por un validador de
+  // fix-delta detached sobre el fix que agregó conciliacionRealHuerfanaCron.js):
+  // se llena únicamente cuando conciliacion-real.service.js#persistir detecta, en
+  // el paso 5, que el cron de corridas huérfanas ganó la carrera y marcó esta
+  // corrida 'fallida' justo DESPUÉS de que su bulkWrite sobre BankMovement ya
+  // había comiteado (standalone, sin transacción real) — en ese caso los datos
+  // reales ya reflejaban el resultado correcto de esta corrida, así que se
+  // recupera a 'aplicada' en vez de dejarla 'fallida' con cambios huérfanos.
+  // `null` en el resto de los casos (la inmensa mayoría).
+  recuperacionCarreraCron: {
+    at:   { type: Date,   default: null },
+    nota: { type: String, default: null },
+  },
+
   // Conteos para el history endpoint (GET /conciliacion-real/corridas) sin tener que recorrer
   // `lineas[]` cada vez. Mismas 6 categorías que la respuesta de correrConciliacion (ver
   // design.md "Data Flow" — run summary).

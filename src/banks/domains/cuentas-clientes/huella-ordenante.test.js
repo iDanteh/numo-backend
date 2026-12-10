@@ -36,3 +36,12 @@ test('palabraBusqueda: la palabra más distintiva (la más larga)', () => {
   expect(palabraBusqueda('CONSTRUCTORA EJEMPLO SA DE CV')).toBe('CONSTRUCTORA');
   expect(palabraBusqueda('EDIFICACIONES XY')).toBe('EDIFICACIONES');
 });
+
+test('participación: el habitual es el que tiene 80 % o más de los pagos de la cuenta', () => {
+  const { _marcarParticipacion } = require('./cuentas-clientes.service');
+  const cl = _marcarParticipacion([{ rfc: 'B', depositos: 1 }, { rfc: 'A', depositos: 9 }]);
+  expect(cl.map(c => [c.rfc, c.participacion, c.principal])).toEqual([['A', 90, true], ['B', 10, false]]);
+  const parejo = _marcarParticipacion([{ rfc: 'A', depositos: 2 }, { rfc: 'B', depositos: 2 }]);
+  expect(parejo.every(c => !c.principal)).toBe(true);
+  expect(_marcarParticipacion([{ rfc: 'A', depositos: 1 }])[0].principal).toBe(true);
+});

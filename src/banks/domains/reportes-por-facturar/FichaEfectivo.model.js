@@ -123,6 +123,12 @@ const fichaEfectivoSchema = new mongoose.Schema({
   estado:         { type: String, enum: ['vigente', 'cancelada'], default: 'vigente' },
   creadoPor:      { id: String, nombre: String },
   canceladaPor:   { id: String, nombre: String },
+  // Actualizar (2026-12-10, pedido del usuario): se recalcula con los datos actuales; queda quién y cuándo.
+  actualizadaEn:  { type: Date, default: null },
+  actualizadaPor: { id: String, nombre: String },
+  actualizaciones: [new mongoose.Schema({
+    en: Date, por: { id: String, nombre: String }, totalAntes: Number, totalDespues: Number,
+  }, { _id: false })],
   canceladaEn:    { type: Date, default: null },
   motivoCancelacion: { type: String, default: null },
 }, { timestamps: true, collection: 'fichas_efectivo' });

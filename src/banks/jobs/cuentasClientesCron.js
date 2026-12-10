@@ -29,7 +29,8 @@ async function _ventas(origen, soloNuevos = false) {
     console.error(`[CronCuentasClientes] Error en ventas sugeridas: ${err.message}`);
   }
 }
-cron.schedule('15 8-20/2 * * 1-6', () => _ventas('nuevos cada 2 h', true), { timezone: 'America/Mexico_City' });
+// De día también se rearma el rastro (solo base de NUMO, ~20 s) para que lo ligado en Bancos cuente pronto.
+cron.schedule('15 8-20/2 * * 1-6', async () => { await _correr('cada 2 h'); await _ventas('nuevos cada 2 h', true); }, { timezone: 'America/Mexico_City' });
 
 setTimeout(async () => {
   try {

@@ -141,16 +141,22 @@ function _marcarParticipacion(clientes) {
   return clientes;
 }
 
-/** Depósitos no identificados cuya cuenta / CLABE / emisor ya pagó a algún cliente. */
-async function sugerencias({ banco } = {}) {
+/**
+ * Depósitos no identificados cuya cuenta / CLABE / emisor ya pagó a algún cliente.
+ * Con `todos` también regresa los demás no identificados con su motivo:
+ * 'sin_dato' (el concepto no trae quién pagó) o 'sin_historial' (la cuenta nunca
+ * se ha ligado a una factura).
+ */
+async function sugerencias({ banco, todos = false } = {}) {
   const BankMovement = require('../banks/BankMovement.model');
   const filtro = { status: 'no_identificado', deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
   const movs = await BankMovement.find(filtro).select('banco fecha deposito concepto folio numeroAutorizacion').sort({ fecha: -1 }).lean();
   const conHuella = [];
+  const sinDato = [];
   for (const m of movs) {
     const h = extraerHuella(m.banco, m.concepto);
-    if (h) conHuella.push({ m, h });
+    if (h) conHuella.push({ m, h }); else sinDato.push(m);
   }
   const claves = [...new Set(conHuella.map(x => x.h.clave))];
   const rel = claves.length ? await OrdenanteCliente.find({ clave: { $in: claves } }).lean() : [];
@@ -162,9 +168,15 @@ async function sugerencias({ banco } = {}) {
   const VentaSugerida = require('./VentaSugerida.model');
   const ventas = new Map((await VentaSugerida.find({ movId: { $in: conHuella.map(x => String(x.m._id)) } }).lean()).map(v => [v.movId, v]));
   const lista = [];
+  const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
+    folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null });
+  const otros = [];
   for (const { m, h } of conHuella) {
     const candidatos = porClave.get(h.clave);
-    if (!candidatos?.length) continue;
+    if (!candidatos?.length) {
+      if (todos) otros.push({ ..._base(m), huella: { tipo: h.tipo, valor: h.valor }, candidatos: [], ventaSugerida: null, motivo: 'sin_historial' });
+      continue;
+    }
     _marcarParticipacion(candidatos);
     lista.push({
       id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
@@ -182,7 +194,10 @@ async function sugerencias({ banco } = {}) {
       conVenta: lista.filter(x => x.ventaSugerida?.tipo).length,
       ventasCalculadasEn: lista.map(x => x.ventaSugerida?.calculadoEn).filter(Boolean).sort().pop() ?? null,
     },
-    depositos: lista,
+    depositos: todos
+      ? [...lista, ...otros, ...sinDato.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))]
+        .sort((a, b) => new Date(b.fecha) - new Date(a.fecha))
+      : lista,
   };
 }
 

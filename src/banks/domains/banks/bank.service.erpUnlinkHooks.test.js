@@ -17,20 +17,11 @@ jest.mock('./BankMovement.model');
 jest.mock('../../../shared/services/rbac-store');
 jest.mock('../../shared/socket');
 jest.mock('../../shared/utils/mongo-tx');
-// updateErpIds()/setErpIds() pasan por _resolverStatusGraciaNuevo() desde 2026-12-08 (ver
-// bank.service.graciaNuevo.test.js) — sin estos 2 mocks, getValue() real explota buscando
-// CONFIG_MASTER_KEY/la fila de Mongo. fakeMov() de este archivo no trae `createdAt` (queda
-// undefined), así que SIEMPRE cae a la rama "gracia vencida"; con bank-rule.repository
-// devolviendo [] (sin reglas), el resultado es 'no_identificado', igual que antes del fix.
-jest.mock('../../../shared/services/global-config.service', () => ({ getValue: jest.fn() }));
-jest.mock('./repositories/bank-rule.repository');
 
 const { conTransaccion } = require('../../shared/utils/mongo-tx');
 const BankMovement  = require('./BankMovement.model');
 const rbacStore      = require('../../../shared/services/rbac-store');
 const { emitToBanco } = require('../../shared/socket');
-const globalConfigService = require('../../../shared/services/global-config.service');
-const bankRuleRepo = require('./repositories/bank-rule.repository');
 const bankService    = require('./bank.service');
 
 const SESION_FALSA = { id: 'sesion-transaccion' };
@@ -53,8 +44,6 @@ beforeEach(() => {
   jest.clearAllMocks();
   bankService._clearErpUnlinkHooksParaTests();
   rbacStore.hasPermission = jest.fn().mockResolvedValue(true);
-  globalConfigService.getValue.mockResolvedValue('2');
-  bankRuleRepo.listByBanco = jest.fn().mockResolvedValue([]);
   // Por default se comporta como si SÍ hubiera replica set: le pasa una sesión real a fn.
   conTransaccion.mockImplementation((fn) => fn(SESION_FALSA));
 });

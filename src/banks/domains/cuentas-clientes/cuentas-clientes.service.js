@@ -142,6 +142,23 @@ function _marcarParticipacion(clientes) {
 }
 
 /**
+ * Lo que el depósito ya tiene ligado en Bancos aunque siga "no identificado"
+ * (p. ej. 057614: $19,989.58 ligado a una factura de $19,982.62, sobran $6.96).
+ */
+function _yaLigado(m) {
+  const ls = (m.erpLinks ?? []).filter(l => l.serie || l.folioExterno);
+  if (!ls.length) return null;
+  const aplicado = _r2(ls.reduce((s, l) => s + (Number(l.saldoPagado ?? l.total) || 0), 0));
+  return { facturas: ls.map(l => `${l.serie ?? ''}-${l.folioExterno ?? ''}`), aplicado, resta: _r2(Math.max(0, (m.deposito || 0) - aplicado)) };
+}
+
+/** Importe que falta aplicar del depósito (todo, si no tiene ligas). */
+function _montoPorAplicar(m) {
+  const y = m.yaLigado !== undefined ? m.yaLigado : _yaLigado(m);
+  return y ? y.resta : m.deposito;
+}
+
+/**
  * Depósitos no identificados cuya cuenta / CLABE / emisor ya pagó a algún cliente.
  * Con `todos` también regresa los demás no identificados con su motivo:
  * 'sin_dato' (el concepto no trae quién pagó) o 'sin_historial' (la cuenta nunca
@@ -152,7 +169,9 @@ async function sugerencias({ banco, todos = false } = {}) {
   // 'nuevo' = recién cargado y aún sin identificar (2026-12-10: también se sugiere; son los más recientes).
   const filtro = { status: { $in: ['no_identificado', 'nuevo'] }, deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
-  const movs = await BankMovement.find(filtro).select('banco fecha deposito concepto folio numeroAutorizacion status').sort({ fecha: -1 }).lean();
+  const movs = await BankMovement.find(filtro)
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
+    .sort({ fecha: -1 }).lean();
   const conHuella = [];
   const sinDato = [];
   for (const m of movs) {
@@ -170,7 +189,7 @@ async function sugerencias({ banco, todos = false } = {}) {
   const ventas = new Map((await VentaSugerida.find({ movId: { $in: conHuella.map(x => String(x.m._id)) } }).lean()).map(v => [v.movId, v]));
   const lista = [];
   const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
-    folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null });
+    folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m) });
   const otros = [];
   for (const { m, h } of conHuella) {
     const candidatos = porClave.get(h.clave);
@@ -182,8 +201,9 @@ async function sugerencias({ banco, todos = false } = {}) {
     lista.push({
       id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
       folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
+      yaLigado: _yaLigado(m),
       huella: { tipo: h.tipo, valor: h.valor }, candidatos,
-      ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), m.deposito),
+      ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
     });
   }
   return {
@@ -372,6 +392,31 @@ async function _calcularVentas({ soloNuevos }) {
   const ops = [];
   let conVenta = 0;
   for (const d of depositos) {
+    const { op, elegido } = await _opVenta(d, porCliente);
+    if (elegido) conVenta++;
+    ops.push(op);
+  }
+  if (ops.length) await VentaSugerida.bulkWrite(ops, { ordered: false });
+  return { depositos: depositos.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
+}
+
+/**
+ * Recalcula en vivo la venta sugerida de UN depósito (al abrirlo en la pantalla) y la guarda.
+ * Usa la caché de 10 min de Kore por cliente.
+ */
+async function recalcularVentaDeposito(id) {
+  const VentaSugerida = require('./VentaSugerida.model');
+  const { depositos } = await sugerencias({});
+  const d = depositos.find(x => x.id === String(id));
+  if (!d) return null; // ya se identificó o no tiene cliente probable
+  const { op } = await _opVenta(d, new Map());
+  await VentaSugerida.bulkWrite([op]);
+  const v = await VentaSugerida.findOne({ movId: d.id }).lean();
+  return _ventaParaPantalla(v, _montoPorAplicar(d));
+}
+
+async function _opVenta(d, porCliente) {
+    const monto = _montoPorAplicar(d);
     let elegido = null;
     let advertencia = null;
     let aprox = null; // primer cliente con cuentas que se acercan (si nadie cuadra exacto)
@@ -383,27 +428,26 @@ async function _calcularVentas({ soloNuevos }) {
       }
       const p = porCliente.get(c.nombre);
       if (p.advertencia) advertencia = p.advertencia;
-      const m = _mejorCoincidencia(p.cuentas, d.deposito);
+      // Las cuentas a las que el depósito ya está ligado no se vuelven a sugerir.
+      const yaFacturas = new Set(d.yaLigado?.facturas ?? []);
+      const m = _mejorCoincidencia(p.cuentas.filter(k => !yaFacturas.has(k.remision)), monto);
       if (m.tipo) { elegido = { ...m, rfc: c.rfc, nombre: c.nombre }; break; }
       if (!aprox && m.aproximadas.length) aprox = { rfc: c.rfc, nombre: c.nombre, aproximadas: m.aproximadas };
     }
-    if (elegido) conVenta++;
     const limpia = x => ({ id: String(x.id), remision: x.remision, factura: x.factura, fecha: x.fecha ? String(x.fecha) : null,
       total: x.total, saldo: x.saldo, almacen: x.almacen });
-    ops.push({ updateOne: {
+    const op = { updateOne: {
       filter: { movId: d.id },
       update: { $set: {
-        deposito: d.deposito, rfc: elegido?.rfc ?? aprox?.rfc ?? null, nombre: elegido?.nombre ?? aprox?.nombre ?? null,
+        deposito: monto, rfc: elegido?.rfc ?? aprox?.rfc ?? null, nombre: elegido?.nombre ?? aprox?.nombre ?? null,
         tipo: elegido?.tipo ?? null,
         cuentas: (elegido?.cuentas ?? []).map(limpia), alternativas: elegido?.alternativas ?? 0,
         aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif })),
         advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
       } },
       upsert: true,
-    } });
-  }
-  if (ops.length) await VentaSugerida.bulkWrite(ops, { ordered: false });
-  return { depositos: depositos.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
+    } };
+    return { op, elegido };
 }
 
 const MESES_PENDIENTES = 6;
@@ -533,5 +577,5 @@ async function excel({ q, tipo, banco } = {}) {
   return { buffer: await wb.xlsx.writeBuffer(), filename: `cuentas-y-clientes-${hoy}.xlsx` };
 }
 
-module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas,
-  _marcarParticipacion, _mejorCoincidencia, APROX_PCT, APROX_MAX };
+module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
+  _marcarParticipacion, _mejorCoincidencia, _yaLigado, APROX_PCT, APROX_MAX };

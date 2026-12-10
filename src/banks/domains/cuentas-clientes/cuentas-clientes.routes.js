@@ -17,7 +17,7 @@ router.get('/cuentas', authenticate, permit(PERM), asyncHandler(async (req, res)
 
 // GET /api/cuentas-clientes/sugerencias?banco= — no identificados con cliente probable
 router.get('/sugerencias', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  res.json(await service.sugerencias({ banco: req.query.banco || null }));
+  res.json(await service.sugerencias({ banco: req.query.banco || null, todos: req.query.todos === '1' }));
 }));
 
 // GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente

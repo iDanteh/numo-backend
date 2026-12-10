@@ -23,6 +23,9 @@ const ventaSugeridaSchema = new mongoose.Schema({
   // 'suma' = varias cuentas cuyos saldos suman el depósito · null = ninguna cuadra
   tipo:      { type: String, enum: ['saldo', 'total', 'suma', null], default: null },
   cuentas:   { type: [cuentaSchema], default: [] },
+  // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (≤ 10 %, máx. $2,000),
+  // de la más cercana a la más lejana, con la diferencia (depósito − saldo).
+  aproximadas: { type: [new mongoose.Schema({ cuenta: cuentaSchema, dif: Number }, { _id: false })], default: [] },
   // Otras combinaciones que también cuadran (para avisar que hay más de una opción)
   alternativas: { type: Number, default: 0 },
   advertencia:  { type: String, default: null },

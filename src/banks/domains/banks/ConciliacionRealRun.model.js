@@ -62,6 +62,16 @@ const conciliacionRealRunSchema = new mongoose.Schema({
     index:    true,
   },
 
+  // Nota de diagnóstico cuando `estado==='fallida'` — llenado por
+  // conciliacion-real.service.js#marcarFallida (bulkWrite que revienta a medio
+  // camino) o por el sweep de arranque/cron de corridas huérfanas (ver
+  // src/banks/jobs/conciliacionRealHuerfanaCron.js: una corrida 'procesando'
+  // sin avance por el proceso que murió entre el paso 1 y el paso 5 de
+  // correrConciliacion, detectada por `updatedAt` vencido). `null` en el resto
+  // de los casos (incluidos los 'fallida' de versiones anteriores a este
+  // campo).
+  error: { type: String, default: null },
+
   // Conteos para el history endpoint (GET /conciliacion-real/corridas) sin tener que recorrer
   // `lineas[]` cada vez. Mismas 6 categorías que la respuesta de correrConciliacion (ver
   // design.md "Data Flow" — run summary).

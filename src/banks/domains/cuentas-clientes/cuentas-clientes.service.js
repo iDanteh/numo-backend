@@ -13,7 +13,7 @@
  */
 
 const OrdenanteCliente = require('./OrdenanteCliente.model');
-const { extraerHuella, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
+const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
@@ -145,11 +145,23 @@ function _marcarParticipacion(clientes) {
  * Lo que el depósito ya tiene ligado en Bancos aunque siga "no identificado"
  * (p. ej. 057614: $19,989.58 ligado a una factura de $19,982.62, sobran $6.96).
  */
+// Sobrante chico de un depósito ya ligado = "con variación" (centavos/redondeos/comisiones),
+// no algo por aplicar (pedido 2026-12-10: autorización 558894 sobran $3.31).
+const VARIACION_MAX = 50;
+
 function _yaLigado(m) {
   const ls = (m.erpLinks ?? []).filter(l => l.serie || l.folioExterno);
   if (!ls.length) return null;
   const aplicado = _r2(ls.reduce((s, l) => s + (Number(l.saldoPagado ?? l.total) || 0), 0));
-  return { facturas: ls.map(l => `${l.serie ?? ''}-${l.folioExterno ?? ''}`), aplicado, resta: _r2(Math.max(0, (m.deposito || 0) - aplicado)) };
+  const resta = _r2(Math.max(0, (m.deposito || 0) - aplicado));
+  return {
+    facturas: ls.map(l => `${l.serie ?? ''}-${l.folioExterno ?? ''}`),
+    // "Liquida con": con cuánto se liquidó cada factura contra su total (menos = descuento o abono).
+    detalle: ls.map(l => ({ remision: `${l.serie ?? ''}-${l.folioExterno ?? ''}`, total: l.total != null ? _r2(l.total) : null,
+      liquidaCon: _r2(l.saldoPagado ?? l.total) })),
+    aplicado, resta,
+    variacion: resta > TOL && resta <= VARIACION_MAX,
+  };
 }
 
 /** Importe que falta aplicar del depósito (todo, si no tiene ligas). */
@@ -189,7 +201,8 @@ async function sugerencias({ banco, todos = false } = {}) {
   const ventas = new Map((await VentaSugerida.find({ movId: { $in: conHuella.map(x => String(x.m._id)) } }).lean()).map(v => [v.movId, v]));
   const lista = [];
   const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
-    folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m) });
+    folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m),
+    bancoOrigen: bancoOrigen(m.banco, m.concepto) });
   const otros = [];
   for (const { m, h } of conHuella) {
     const candidatos = porClave.get(h.clave);
@@ -201,7 +214,7 @@ async function sugerencias({ banco, todos = false } = {}) {
     lista.push({
       id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
       folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
-      yaLigado: _yaLigado(m),
+      yaLigado: _yaLigado(m), bancoOrigen: bancoOrigen(m.banco, m.concepto),
       huella: { tipo: h.tipo, valor: h.valor }, candidatos,
       ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
     });
@@ -251,7 +264,7 @@ async function historial({ clave }) {
     filtro.concepto = new RegExp(`Emisor:[^|]*${_reSinAcentos(larga)}`, 'i');
   }
   const movs = (await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado')
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
     .sort({ fecha: -1 }).limit(MAX_HISTORIAL * 3).lean())
     .filter(m => extraerHuella(m.banco, m.concepto)?.clave === k)
     .slice(0, MAX_HISTORIAL);
@@ -272,6 +285,7 @@ async function historial({ clave }) {
         factura: c?.serie && c?.folio ? `${c.serie}-${c.folio}` : (l.serie && l.folioExterno ? `${l.serie}-${l.folioExterno}` : null),
         rfc: c?.receptor?.rfc ?? null, cliente: c?.receptor?.nombre ?? null,
         monto: l.saldoPagado != null ? _r2(l.saldoPagado) : null,
+        total: l.total != null ? _r2(l.total) : null,
       };
     }),
   }));

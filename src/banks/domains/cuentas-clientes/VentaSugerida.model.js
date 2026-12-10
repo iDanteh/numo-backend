@@ -1,0 +1,32 @@
+'use strict';
+
+const mongoose = require('mongoose');
+
+/**
+ * Venta sugerida para un depósito no identificado (Reportes › Cuentas y clientes,
+ * 2026-12-10): la(s) cuenta(s) por cobrar con saldo en Kore del cliente probable
+ * que cuadran con el importe del depósito. Se precalcula (Kore tarda ~10 s por
+ * cliente) cada 2 horas en horario de oficina, de noche y al recalcular. Solo es
+ * sugerencia: la liga se sigue haciendo en Bancos.
+ */
+const cuentaSchema = new mongoose.Schema({
+  id: String, remision: String, factura: String, fecha: String,
+  total: Number, saldo: Number, almacen: String,
+}, { _id: false });
+
+const ventaSugeridaSchema = new mongoose.Schema({
+  movId:     { type: String, required: true, unique: true },
+  deposito:  { type: Number, required: true },
+  rfc:       { type: String, default: null },
+  nombre:    { type: String, default: null },
+  // 'saldo' = una cuenta cuyo saldo cuadra · 'total' = una cuyo total cuadra ·
+  // 'suma' = varias cuentas cuyos saldos suman el depósito · null = ninguna cuadra
+  tipo:      { type: String, enum: ['saldo', 'total', 'suma', null], default: null },
+  cuentas:   { type: [cuentaSchema], default: [] },
+  // Otras combinaciones que también cuadran (para avisar que hay más de una opción)
+  alternativas: { type: Number, default: 0 },
+  advertencia:  { type: String, default: null },
+  calculadoEn:  { type: Date, default: null },
+}, { collection: 'cuentas_clientes_ventas_sugeridas' });
+
+module.exports = mongoose.model('VentaSugerida', ventaSugeridaSchema);

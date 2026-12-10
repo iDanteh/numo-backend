@@ -159,6 +159,8 @@ async function sugerencias({ banco } = {}) {
     if (!porClave.has(r.clave)) porClave.set(r.clave, []);
     porClave.get(r.clave).push({ rfc: r.rfc, nombre: r.nombre, depositos: r.depositos, total: r.total, primerPago: r.primerPago, ultimoPago: r.ultimoPago, facturas: r.facturas.slice(0, 10) });
   }
+  const VentaSugerida = require('./VentaSugerida.model');
+  const ventas = new Map((await VentaSugerida.find({ movId: { $in: conHuella.map(x => String(x.m._id)) } }).lean()).map(v => [v.movId, v]));
   const lista = [];
   for (const { m, h } of conHuella) {
     const candidatos = porClave.get(h.clave);
@@ -168,6 +170,7 @@ async function sugerencias({ banco } = {}) {
       id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
       folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null,
       huella: { tipo: h.tipo, valor: h.valor }, candidatos,
+      ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), m.deposito),
     });
   }
   return {
@@ -176,6 +179,8 @@ async function sugerencias({ banco } = {}) {
       conHuella: conHuella.length,
       conSugerencia: lista.length,
       montoConSugerencia: _r2(lista.reduce((s, x) => s + x.deposito, 0)),
+      conVenta: lista.filter(x => x.ventaSugerida?.tipo).length,
+      ventasCalculadasEn: lista.map(x => x.ventaSugerida?.calculadoEn).filter(Boolean).sort().pop() ?? null,
     },
     depositos: lista,
   };
@@ -264,6 +269,100 @@ async function _pegarDepositosLigados(cuentas) {
       if (l) c.depositosLigados.push({ banco: m.banco, fecha: m.fecha, folio: m.folio ?? null, deposito: m.deposito, aplicado: l.saldoPagado != null ? _r2(l.saldoPagado) : null });
     }
   }
+}
+
+const TOL = 0.05;
+
+/**
+ * Combinaciones de 2 a 4 cuentas cuyos saldos suman el monto (±5 centavos).
+ * Se corta en `max` resultados; con más de 25 cuentas solo se usan las 25 más
+ * recientes (evita explosión combinatoria).
+ */
+function _combinaciones(cuentas, monto, max = 5) {
+  const xs = cuentas.filter(c => c.saldo > 0 && c.saldo < monto + TOL).slice(0, 25);
+  const res = [];
+  const rec = (inicio, elegidas, suma) => {
+    if (res.length >= max) return;
+    if (elegidas.length >= 2 && Math.abs(suma - monto) <= TOL) { res.push([...elegidas]); return; }
+    if (elegidas.length === 4) return;
+    for (let i = inicio; i < xs.length; i++) {
+      if (suma + xs[i].saldo > monto + TOL) continue;
+      elegidas.push(xs[i]); rec(i + 1, elegidas, suma + xs[i].saldo); elegidas.pop();
+    }
+  };
+  rec(0, [], 0);
+  return res;
+}
+
+/** Mejor coincidencia entre un depósito y las cuentas con saldo de un cliente. */
+function _mejorCoincidencia(cuentas, monto) {
+  const porSaldo = cuentas.filter(c => Math.abs(c.saldo - monto) <= TOL);
+  if (porSaldo.length) return { tipo: 'saldo', cuentas: [porSaldo[0]], alternativas: porSaldo.length - 1 };
+  const porTotal = cuentas.filter(c => Math.abs(c.total - monto) <= TOL);
+  if (porTotal.length) return { tipo: 'total', cuentas: [porTotal[0]], alternativas: porTotal.length - 1 };
+  const combos = _combinaciones(cuentas, monto);
+  if (combos.length) {
+    combos.sort((a, b) => a.length - b.length);
+    return { tipo: 'suma', cuentas: combos[0], alternativas: combos.length - 1 };
+  }
+  return { tipo: null, cuentas: [], alternativas: 0 };
+}
+
+function _ventaParaPantalla(v, deposito) {
+  if (!v) return null;
+  if (Math.abs((v.deposito ?? 0) - deposito) > TOL) return null; // el depósito cambió: recalcular
+  return { tipo: v.tipo, rfc: v.rfc, nombre: v.nombre, cuentas: v.cuentas ?? [], alternativas: v.alternativas ?? 0,
+    advertencia: v.advertencia ?? null, calculadoEn: v.calculadoEn };
+}
+
+let _calculandoVentas = null;
+
+/**
+ * Precalcula la venta sugerida de cada depósito no identificado con cliente
+ * probable: busca en las cuentas con saldo en Kore de sus clientes probables
+ * (el habitual primero). Una corrida a la vez.
+ */
+function calcularVentasSugeridas() {
+  if (!_calculandoVentas) _calculandoVentas = _calcularVentas().finally(() => { _calculandoVentas = null; });
+  return _calculandoVentas;
+}
+
+async function _calcularVentas() {
+  const VentaSugerida = require('./VentaSugerida.model');
+  const inicio = Date.now();
+  const { depositos } = await sugerencias({});
+  const porCliente = new Map(); // nombre → pendientes (una consulta a Kore por cliente)
+  const ops = [];
+  let conVenta = 0;
+  for (const d of depositos) {
+    let elegido = null;
+    let advertencia = null;
+    for (const c of d.candidatos.slice(0, 3)) {
+      if (!c.nombre) continue;
+      if (!porCliente.has(c.nombre)) {
+        try { porCliente.set(c.nombre, await pendientesCliente({ nombre: c.nombre })); }
+        catch (err) { porCliente.set(c.nombre, { cuentas: [], advertencia: `Kore no respondió: ${err.message}` }); }
+      }
+      const p = porCliente.get(c.nombre);
+      if (p.advertencia) advertencia = p.advertencia;
+      const m = _mejorCoincidencia(p.cuentas, d.deposito);
+      if (m.tipo) { elegido = { ...m, rfc: c.rfc, nombre: c.nombre }; break; }
+    }
+    if (elegido) conVenta++;
+    const limpia = x => ({ id: String(x.id), remision: x.remision, factura: x.factura, fecha: x.fecha ? String(x.fecha) : null,
+      total: x.total, saldo: x.saldo, almacen: x.almacen });
+    ops.push({ updateOne: {
+      filter: { movId: d.id },
+      update: { $set: {
+        deposito: d.deposito, rfc: elegido?.rfc ?? null, nombre: elegido?.nombre ?? null, tipo: elegido?.tipo ?? null,
+        cuentas: (elegido?.cuentas ?? []).map(limpia), alternativas: elegido?.alternativas ?? 0,
+        advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
+      } },
+      upsert: true,
+    } });
+  }
+  if (ops.length) await VentaSugerida.bulkWrite(ops, { ordered: false });
+  return { depositos: depositos.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
 }
 
 const MESES_PENDIENTES = 6;
@@ -367,14 +466,21 @@ async function excel({ q, tipo, banco } = {}) {
     { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 30 }, { header: 'Cliente probable', key: 'nombre', width: 42 },
     { header: 'RFC', key: 'rfc', width: 15 }, { header: '% de los pagos de la cuenta', key: 'part', width: 12 },
     { header: 'Pagos desde la cuenta', key: 'pagos', width: 10 }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
+    { header: 'Venta sugerida', key: 'venta', width: 40 },
+    { header: 'Cómo cuadra', key: 'como', width: 16 },
     { header: 'Concepto', key: 'concepto', width: 70 },
   ];
+  const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos' };
   for (const d of sug.depositos) {
+    const v = d.ventaSugerida;
     for (const cl of d.candidatos) {
       const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito,
         tipo: ETQ[d.huella.tipo] ?? d.huella.tipo, valor: d.huella.valor, nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion / 100,
-        pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto });
+        pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
+        venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ') : '',
+        como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : '' });
       row.getCell('part').numFmt = '0.0%';
+      if (v?.tipo && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; }
       if (cl.principal) row.getCell('nombre').font = { bold: true };
     }
   }
@@ -384,4 +490,5 @@ async function excel({ q, tipo, banco } = {}) {
   return { buffer: await wb.xlsx.writeBuffer(), filename: `cuentas-y-clientes-${hoy}.xlsx` };
 }
 
-module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, _marcarParticipacion };
+module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas,
+  _marcarParticipacion, _mejorCoincidencia };

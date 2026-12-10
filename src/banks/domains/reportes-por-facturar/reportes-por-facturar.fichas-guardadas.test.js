@@ -98,3 +98,30 @@ test('cancelar: solo admin y con motivo', async () => {
   expect(r.estado).toBe('cancelada');
   expect(FichaEfectivo.findOneAndUpdate.mock.calls[0][0]).toMatchObject({ estado: 'vigente' });
 });
+
+test('actualizar: solo admin, recalcula con el mismo folio y guarda quién y el total antes/después', async () => {
+  const actual = { _id: 'x', rfc: 'R', folio: 12010, estado: 'vigente', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', totales: { totalEntregar: 1000 } };
+  esAdmin.mockResolvedValue(false);
+  await expect(svc.actualizar({ rfc: 'R', id: 'x' }, {})).rejects.toThrow(/administrador/);
+  esAdmin.mockResolvedValue(true);
+  FichaEfectivo.findOne.mockReturnValue(lean(actual));
+  fichas.calcularFicha.mockResolvedValue(fichaCalc({ yaEnFicha: [{ caja: 'C0|2026-10-31', folio: 12010, id: 'x' }] }));
+  FichaEfectivo.findOneAndUpdate.mockImplementation((f, u) => lean({ ...actual, ...u.$set, actualizaciones: [u.$push.actualizaciones] }));
+  const r = await svc.actualizar({ rfc: 'R', id: 'x' }, { dbId: '7', nombre: 'Lenin' });
+  expect(fichas.calcularFicha).toHaveBeenCalledWith({ rfc: 'R', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31' });
+  expect(r).toMatchObject({ folio: 12010, id: 'x', actualizadaPor: { id: '7', nombre: 'Lenin' }, totales: { totalEntregar: 1520.39 }, cajas: ['C0|2026-10-31'] });
+  expect(r.actualizaciones[0]).toMatchObject({ por: { nombre: 'Lenin' }, totalAntes: 1000, totalDespues: 1520.39 });
+});
+
+test('actualizar: no cambia nada si Kore no respondió, si está cancelada o si un día ya está en otra ficha', async () => {
+  esAdmin.mockResolvedValue(true);
+  const actual = { _id: 'x', rfc: 'R', folio: 12010, estado: 'vigente', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', totales: { totalEntregar: 1000 } };
+  FichaEfectivo.findOne.mockReturnValue(lean(actual));
+  fichas.calcularFicha.mockResolvedValueOnce(fichaCalc({ incompleta: true }));
+  await expect(svc.actualizar({ rfc: 'R', id: 'x' }, {})).rejects.toThrow(/Kore/);
+  fichas.calcularFicha.mockResolvedValueOnce(fichaCalc({ yaEnFicha: [{ caja: 'C0|2026-10-31', folio: 12011, id: 'otra' }] }));
+  await expect(svc.actualizar({ rfc: 'R', id: 'x' }, {})).rejects.toThrow(/12011/);
+  FichaEfectivo.findOne.mockReturnValue(lean({ ...actual, estado: 'cancelada' }));
+  await expect(svc.actualizar({ rfc: 'R', id: 'x' }, {})).rejects.toThrow(/cancelada/);
+  expect(FichaEfectivo.findOneAndUpdate).not.toHaveBeenCalled();
+});

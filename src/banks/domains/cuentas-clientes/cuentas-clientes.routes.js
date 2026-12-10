@@ -25,6 +25,19 @@ router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, r
   res.json(await service.pendientesCliente({ nombre: req.query.nombre }));
 }));
 
+// GET /api/cuentas-clientes/historial?clave= — todos los depósitos de esa cuenta (ligados o no)
+router.get('/historial', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json(await service.historial({ clave: req.query.clave }));
+}));
+
+// GET /api/cuentas-clientes/excel?q=&tipo=&banco=
+router.get('/excel', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  const { buffer, filename } = await service.excel({ q: req.query.q, tipo: req.query.tipo, banco: req.query.banco });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(Buffer.from(buffer));
+}));
+
 // POST /api/cuentas-clientes/reconstruir — vuelve a armar el rastro ahora (también corre cada noche)
 router.post('/reconstruir', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
   res.json(await service.reconstruir());

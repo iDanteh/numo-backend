@@ -112,7 +112,7 @@ const upload = multer({
   limits:  { fileSize: 50 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ok = /\.(xlsx|xls)$/i.test(file.originalname);
-    cb(ok ? null : new Error('Solo se aceptan archivos Excel (.xlsx, .xls)'), ok);
+    cb(ok ? null : new BadRequestError('Solo se aceptan archivos Excel (.xlsx, .xls)'), ok);
   },
 });
 
@@ -123,7 +123,7 @@ const uploadFichaImagen = multer({
   limits:  { fileSize: 15 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ok = /^image\/(jpeg|png|webp)$/.test(file.mimetype) || file.mimetype === 'application/pdf';
-    cb(ok ? null : new Error('Solo se aceptan imágenes (jpg/png/webp) o PDF'), ok);
+    cb(ok ? null : new BadRequestError('Solo se aceptan imágenes (jpg/png/webp) o PDF'), ok);
   },
 });
 
@@ -136,7 +136,7 @@ const uploadEstadoCuenta = multer({
   limits:  { fileSize: 50 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ok = file.mimetype === 'application/pdf';
-    cb(ok ? null : new Error('Solo se aceptan archivos PDF'), ok);
+    cb(ok ? null : new BadRequestError('Solo se aceptan archivos PDF'), ok);
   },
 });
 
@@ -1277,11 +1277,15 @@ router.post('/conciliacion-real/correr',
 );
 
 // GET /api/banks/conciliacion-real/corridas?banco=&year=&month=  — historial de corridas
+// `String(...)` en cada query param neutraliza una posible inyección de objeto de
+// Express/qs (`?banco[$ne]=x`), mismo cuidado que `_resolverScopeUserIdBancos` con `userIds`.
 router.get('/conciliacion-real/corridas',
   authenticate,
   permit(PERMISSIONS.BANKS_READ),
   asyncHandler(async (req, res) => {
-    const { banco, year, month } = req.query;
+    const banco = req.query.banco !== undefined ? String(req.query.banco) : undefined;
+    const year = req.query.year !== undefined ? String(req.query.year) : undefined;
+    const month = req.query.month !== undefined ? String(req.query.month) : undefined;
     res.json(await conciliacionRealService.listarCorridas({ banco, year, month }));
   }),
 );

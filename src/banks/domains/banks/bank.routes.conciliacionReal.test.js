@@ -92,15 +92,16 @@ describe('POST /conciliacion-real/correr', () => {
       .field('month', '10')
       .attach('pdf', Buffer.from('no es un pdf'), { filename: 'estado.xlsx', contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 
-    // Mismo patrón ya usado por `upload`/`uploadFichaImagen` en este router: el
-    // fileFilter rechaza con un Error genérico (sin statusCode/MulterError), así
-    // que el status real — confirmado empíricamente contra el multer real del
-    // repo, CON y SIN error-handler.js registrado — es 500, no 400/422. Se deja
-    // documentado como hallazgo en el resumen de la unidad: si se quisiera un
-    // 400/422 real, los 3 multers del archivo (`upload`, `uploadFichaImagen`,
-    // `uploadEstadoCuenta`) necesitarían lanzar un AppError (BadRequestError/
-    // UnprocessableError) en vez de un Error plano.
-    expect(res.status).toBe(500);
+    // Los 3 multers del archivo (`upload`, `uploadFichaImagen`, `uploadEstadoCuenta`)
+    // rechazan con un BadRequestError (AppError, statusCode 400) en vez del Error
+    // genérico de antes (que error-handler.js no reconocía y caía al fallback 500
+    // — hallazgo CRITICAL de confiabilidad, review de la Fase 5, cerrado acá).
+    // Este router de prueba no monta error-handler.js (solo prueba ruteo/permisos,
+    // mismo criterio que el resto de este archivo) — el status 400 ya lo resuelve
+    // el manejador DEFAULT de Express a partir de `err.statusCode`, sin necesitar
+    // el middleware centralizado; el body JSON con `{error}` SÍ depende de ese
+    // middleware (ver error-handler.js) y se prueba en producción vía app.js, no acá.
+    expect(res.status).toBe(400);
     expect(parseEstadoCuentaReal).not.toHaveBeenCalled();
     expect(conciliacionRealService.correrConciliacion).not.toHaveBeenCalled();
   });

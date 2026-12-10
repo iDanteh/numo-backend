@@ -19,16 +19,17 @@ async function _correr(origen) {
 
 cron.schedule('40 2 * * *', async () => { await _correr('nocturno'); await _ventas('nocturno'); }, { timezone: 'America/Mexico_City' });
 
-// Venta sugerida de los no identificados (consulta Kore por cliente): cada 2 h en horario de oficina.
-async function _ventas(origen) {
+// Venta sugerida de los no identificados (consulta Kore por cliente): de noche todos; de día,
+// cada 2 h, solo los depósitos nuevos (para no cargar Kore).
+async function _ventas(origen, soloNuevos = false) {
   try {
-    const r = await service.calcularVentasSugeridas();
+    const r = await service.calcularVentasSugeridas({ soloNuevos });
     console.log(`[CronCuentasClientes] ventas sugeridas ${origen}: ${r.conVenta} de ${r.depositos} depósitos (${r.clientes} clientes, ${r.segundos}s)`);
   } catch (err) {
     console.error(`[CronCuentasClientes] Error en ventas sugeridas: ${err.message}`);
   }
 }
-cron.schedule('15 8-20/2 * * 1-6', () => _ventas('cada 2 h'), { timezone: 'America/Mexico_City' });
+cron.schedule('15 8-20/2 * * 1-6', () => _ventas('nuevos cada 2 h', true), { timezone: 'America/Mexico_City' });
 
 setTimeout(async () => {
   try {

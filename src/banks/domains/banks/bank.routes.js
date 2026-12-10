@@ -2,11 +2,14 @@
 
 const express = require('express');
 const multer  = require('multer');
+const crypto  = require('crypto');
 const { authenticate, permit }     = require('../../shared/middleware/auth.real');
 const { asyncHandler }             = require('../../shared/middleware/error-handler');
 const rbacStore                    = require('../../../shared/services/rbac-store');
 const { PERMISSIONS, MOVEMENT_SCOPE, getMovementScope } = require('../../../shared/config/rbac');
 const service                      = require('./bank.service');
+const conciliacionRealService       = require('./conciliacion-real.service');
+const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
 const {
   parseAuxiliaryFile,
   applyAuxiliaryMatching,
@@ -121,6 +124,19 @@ const uploadFichaImagen = multer({
   fileFilter: (_req, file, cb) => {
     const ok = /^image\/(jpeg|png|webp)$/.test(file.mimetype) || file.mimetype === 'application/pdf';
     cb(ok ? null : new Error('Solo se aceptan imágenes (jpg/png/webp) o PDF'), ok);
+  },
+});
+
+// Multer separado, específico para el PDF del estado de cuenta real (Fase 5,
+// design.md sección F / tasks.md 5.1) — el `upload` de arriba solo acepta
+// .xlsx/.xls y NO debe reusarse para este flujo. Solo `application/pdf`, mismo
+// límite de tamaño que `upload` (50MB).
+const uploadEstadoCuenta = multer({
+  storage: multer.memoryStorage(),
+  limits:  { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok = file.mimetype === 'application/pdf';
+    cb(ok ? null : new Error('Solo se aceptan archivos PDF'), ok);
   },
 });
 
@@ -1227,5 +1243,66 @@ router.get('/template', authenticate, asyncHandler(async (_req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="plantilla-bancos-${fecha}.xlsx"`);
   res.send(Buffer.from(buffer));
 }));
+
+// ── Conciliación contra el estado de cuenta real (Fase 5) ────────────────────
+// design.md sección F / tasks.md 5.1 — topic sdd/conciliacion-bancaria-estado-cuenta-real.
+
+// POST /api/banks/conciliacion-real/correr  (multipart: pdf, banco, year, month)
+// Parsea el PDF real (Fase 3, estado-cuenta-pdf/index.js#parseEstadoCuentaReal) y corre
+// la conciliación de ese mes (Fase 4, conciliacion-real.service.js#correrConciliacion).
+// Los errores del parser (BANCO_NO_SOPORTADO/FORMATO_NO_SOPORTADO/PDF_ILEGIBLE/
+// PDF_SIN_TEXTO/LAYOUT_NO_RECONOCIDO/ESTADO_CUENTA_INCONSISTENTE) ya llegan como
+// BadRequestError/UnprocessableError con su `statusCode` (400/422) y su `code` de
+// negocio propios (ver AppError.js) — el errorHandler centralizado los traduce sin
+// mapeo manual acá, mismo patrón que el resto de este módulo (y que ocr-engine.js).
+router.post('/conciliacion-real/correr',
+  authenticate,
+  permit('banks:import'),
+  uploadEstadoCuenta.single('pdf'),
+  asyncHandler(async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No se envió ningún archivo PDF' });
+    const { banco, year, month } = req.body;
+    const { lineas } = await parseEstadoCuentaReal(req.file.buffer, banco);
+    const archivo = {
+      nombre: req.file.originalname,
+      sha256: crypto.createHash('sha256').update(req.file.buffer).digest('hex'),
+    };
+    const result = await conciliacionRealService.correrConciliacion(
+      banco, year, month, lineas,
+      { _id: req.user._id, nombre: req.user.nombre },
+      archivo,
+    );
+    res.json(result);
+  }),
+);
+
+// GET /api/banks/conciliacion-real/corridas?banco=&year=&month=  — historial de corridas
+router.get('/conciliacion-real/corridas',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ),
+  asyncHandler(async (req, res) => {
+    const { banco, year, month } = req.query;
+    res.json(await conciliacionRealService.listarCorridas({ banco, year, month }));
+  }),
+);
+
+// GET /api/banks/conciliacion-real/corridas/:runId  — detalle de una corrida puntual
+router.get('/conciliacion-real/corridas/:runId',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ),
+  asyncHandler(async (req, res) => {
+    res.json(await conciliacionRealService.obtenerCorrida(req.params.runId));
+  }),
+);
+
+// POST /api/banks/conciliacion-real/corridas/:runId/revertir  — solo admin (design.md:
+// "Permissions are banks:import to run and banks:admin to revert")
+router.post('/conciliacion-real/corridas/:runId/revertir',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.json(await conciliacionRealService.revertirCorrida(req.params.runId, req.user));
+  }),
+);
 
 module.exports = router;

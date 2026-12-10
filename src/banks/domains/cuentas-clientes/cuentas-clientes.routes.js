@@ -20,6 +20,11 @@ router.get('/sugerencias', authenticate, permit(PERM), asyncHandler(async (req, 
   res.json(await service.sugerencias({ banco: req.query.banco || null, todos: req.query.todos === '1' }));
 }));
 
+// POST /api/cuentas-clientes/sugerencias/:id/recalcular — venta sugerida en vivo de un depósito (al abrirlo)
+router.post('/sugerencias/:id/recalcular', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json({ ventaSugerida: await service.recalcularVentaDeposito(req.params.id) });
+}));
+
 // GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente
 router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
   res.json(await service.pendientesCliente({ nombre: req.query.nombre }));

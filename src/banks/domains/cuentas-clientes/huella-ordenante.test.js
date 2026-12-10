@@ -92,3 +92,10 @@ describe('aproximadas: sin coincidencia exacta, las que se acercan (≤ 10 %, m�
     expect(_mejorCoincidencia([cta('A', 100)], 100).aproximadas).toBeUndefined();
   });
 });
+
+test('depósito ya ligado en parte: lo aplicado y lo que resta', () => {
+  const { _yaLigado } = require('./cuentas-clientes.service');
+  expect(_yaLigado({ deposito: 19989.58, erpLinks: [{ serie: 'B0', folioExterno: '261101949', saldoPagado: 19982.62 }] }))
+    .toEqual({ facturas: ['B0-261101949'], aplicado: 19982.62, resta: 6.96 });
+  expect(_yaLigado({ deposito: 100, erpLinks: [] })).toBeNull();
+});

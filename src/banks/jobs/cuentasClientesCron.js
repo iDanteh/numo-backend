@@ -17,11 +17,24 @@ async function _correr(origen) {
   }
 }
 
-cron.schedule('40 2 * * *', () => _correr('nocturno'), { timezone: 'America/Mexico_City' });
+cron.schedule('40 2 * * *', async () => { await _correr('nocturno'); await _ventas('nocturno'); }, { timezone: 'America/Mexico_City' });
+
+// Venta sugerida de los no identificados (consulta Kore por cliente): cada 2 h en horario de oficina.
+async function _ventas(origen) {
+  try {
+    const r = await service.calcularVentasSugeridas();
+    console.log(`[CronCuentasClientes] ventas sugeridas ${origen}: ${r.conVenta} de ${r.depositos} depósitos (${r.clientes} clientes, ${r.segundos}s)`);
+  } catch (err) {
+    console.error(`[CronCuentasClientes] Error en ventas sugeridas: ${err.message}`);
+  }
+}
+cron.schedule('15 8-20/2 * * 1-6', () => _ventas('cada 2 h'), { timezone: 'America/Mexico_City' });
 
 setTimeout(async () => {
   try {
     if (!(await OrdenanteCliente.estimatedDocumentCount())) await _correr('arranque');
+    const VentaSugerida = require('../domains/cuentas-clientes/VentaSugerida.model');
+    if (!(await VentaSugerida.estimatedDocumentCount())) await _ventas('arranque');
   } catch (err) {
     console.error(`[CronCuentasClientes] Error al revisar: ${err.message}`);
   }

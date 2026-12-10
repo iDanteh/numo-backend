@@ -28,17 +28,11 @@ const bankMovementSchema = new mongoose.Schema({
   numeroAutorizacion: { type: String, trim: true, default: null },
   referenciaNumerica: { type: String, trim: true, default: null },
 
-  // Estado de conciliación del movimiento. 'nuevo' (2026-12-01, Conciliación Bancaria fase 1):
-  // default real de un movimiento recién importado — reemplaza el default anterior
-  // ('no_identificado') excepto cuando una regla 'cambiar_estado'/'categorizar' resuelve
-  // 'otros', que sigue aplicándose de inmediato al importar (ver bank.service.js#importFile/
-  // importIndividual). Un cron (bankNuevoReclasificacionCron.js) reclasifica los 'nuevo' a
-  // 'no_identificado'/'reclasificado' tras DIAS_GRACIA_NUEVO días (Configuraciones Globales,
-  // sección bancos) vía bank-rules.service.js#applyRules().
+  // Estado de conciliación del movimiento.
   status: {
     type:    String,
-    enum:    ['nuevo', 'no_identificado', 'identificado', 'otros', 'reclasificado'],
-    default: 'nuevo',
+    enum:    ['no_identificado', 'identificado', 'otros', 'reclasificado'],
+    default: 'no_identificado',
     index:   true,
   },
 

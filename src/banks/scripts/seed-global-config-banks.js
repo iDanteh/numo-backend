@@ -144,7 +144,6 @@ async function seedBancos(fallos) {
       // cada elemento del array debe ser ≤255 caracteres, Postgres rechaza el UPDATE
       // completo si una sola excede el límite). Solo texto descriptivo para la UI, no
       // afecta ningún valor ni lógica real.
-      'DIAS_GRACIA_NUEVO — Días que un movimiento nuevo permanece en status \'nuevo\' antes de reclasificarse automático a \'no_identificado\'/\'reclasificado\' (excepto reglas a \'otros\', inmediato). Conciliación bancaria (2026-11-27).',
       'TAGS_IDENTIDAD_TRANSFERENCIA / _DEPOSITO_EN_EFECTIVO / _CHEQUE — JSON de "Tag:rol": qué adicionales (Numo/Aut/Num Recibo) identifican un abono propio al vincular CxC manual. Sin config válida, usa el criterio hardcodeado de siempre.',
     ],
   });
@@ -301,25 +300,6 @@ async function seedBancos(fallos) {
       console.log(`[seed-banks] bancos.${clave} = ${valorDefault} (default de arranque — ajustable desde la UI)`);
     });
   }
-
-  // DIAS_GRACIA_NUEVO (2026-11-27, Conciliación Bancaria — mecanismo de status 'nuevo') —
-  // mismo criterio "solo si no existe" que TRANSFERENCIAS_DATE_WINDOW_DAYS/
-  // NETPAY_DATE_WINDOW_DAYS: valor de tuning ajustable por un admin, un re-run del seed no
-  // debe resetearlo. El cron que todavía no existe (reclasificación automática de 'nuevo')
-  // deberá leer esta clave en vez de hardcodear el número de días.
-  await _sembrarClave(fallos, 'bancos', 'DIAS_GRACIA_NUEVO', async () => {
-    const yaExiste = await svc.getValue('bancos', 'DIAS_GRACIA_NUEVO').then(() => true).catch(() => false);
-    if (yaExiste) {
-      console.log('[seed-banks] bancos.DIAS_GRACIA_NUEVO ya existe — no se pisa.');
-      return;
-    }
-    await svc.setValue('bancos', 'DIAS_GRACIA_NUEVO', '1', {
-      esSecreto: false, tipo: 'numero',
-      descripcion: 'Días que un movimiento nuevo permanece en status \'nuevo\' antes de reclasificarse automáticamente. Default de arranque, ajustable desde la UI.',
-      usuarioNombre: 'seed-script',
-    });
-    console.log('[seed-banks] bancos.DIAS_GRACIA_NUEVO = 1 (default de arranque — ajustable desde la UI)');
-  });
 
   // TAGS_IDENTIDAD_TRANSFERENCIA / TAGS_IDENTIDAD_DEPOSITO_EN_EFECTIVO / TAGS_IDENTIDAD_CHEQUE
   // (2026-11-27, conciliacion-manual-cxc-tags-identidad — spec kore-identity-tags-config,

@@ -18,7 +18,6 @@ const { MOVEMENT_SCOPE, PERMISSIONS } = require('../../../shared/config/rbac');
 const rbacStore = require('../../../shared/services/rbac-store');
 const { logger }         = require('../../../shared/utils/logger');
 const { subirImagenFicha, eliminarImagenFicha, descargarImagenFicha } = require('./drive-fichas.service');
-const { getValue } = require('../../../shared/services/global-config.service');
 // ── Constantes ────────────────────────────────────────────────────────────────
 
 const BANCOS_VALIDOS = [
@@ -27,7 +26,7 @@ const BANCOS_VALIDOS = [
   'BanBajío', 'Afirme', 'Intercam', 'Nu',
   'Spin', 'Hey Banco', 'Albo',
 ];
-const STATUS_VALIDOS = ['nuevo', 'no_identificado', 'identificado', 'otros', 'reclasificado'];
+const STATUS_VALIDOS = ['no_identificado', 'identificado', 'otros', 'reclasificado'];
 
 const BANK_PREFIX = {
   bbva:       'BBVA',
@@ -1128,30 +1127,12 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     const ops = batch.map((m) => ({
       updateOne: {
         filter: { hash: m.hash },
-        // `status` explícito (bug real 2026-12-01) — este bulkWrite es una operación
-        // nativa de Mongo, NO pasa por los defaults del schema de Mongoose. Sin esto, el
-        // documento se insertaba SIN el campo `status` (no con ningún valor), y cualquier
-        // filtro status:'nuevo' (listMovements, dashboard, etc.) no lo encontraba porque
-        // el campo no existía, no porque valiera otra cosa.
-        //
-        // BUG REAL 2026-12-07 (reportado por el usuario): el fix de arriba ponía un literal
-        // fijo `status: 'nuevo'` DESPUÉS de `...m` en el mismo objeto — en JS, la clave que
-        // aparece después siempre gana, así que pisaba el `status: 'otros'` que el parser
-        // (bank.parser.js#isOtros/BBVA_OTROS/BANAMEX_OTROS) ya había resuelto por patrones
-        // propios de concepto (ej. BBVA: `/\bSQ\b/i`), totalmente independientes de
-        // bank_rules. Un movimiento BBVA con "SQ" en el concepto (SPEI entre bancos, ruido
-        // de compensación) quedaba en 'nuevo' en vez de 'otros' — y el cron tampoco lo
-        // corregía después, porque hoy no hay ninguna regla `cambiar_estado` configurada que
-        // lo reclasifique. Fix: respetar `m.status` cuando el parser YA resolvió 'otros'
-        // (mismo criterio que el resto de esta feature: solo 'otros' se aplica de
-        // inmediato), 'nuevo' en cualquier otro caso — sin depender de bank_rules.
         update: {
           $setOnInsert: {
             ...m,
             categoria:  null,
             uploadedBy: userId,
             isActive:   true,
-            status:     m.status === 'otros' ? 'otros' : 'nuevo',
           },
         },
         upsert: true,
@@ -1294,10 +1275,7 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
               if (matchRegla(mov, rule)) { estadoDestino = rule.estadoDestino; break; }
             }
           }
-          // Conciliación Bancaria fase 1 (2026-12-01): solo 'otros' se aplica de inmediato al
-          // importar — 'no_identificado'/'reclasificado' (o ningún match) quedan en 'nuevo' (el
-          // default del schema) hasta que el cron de reclasificación los resuelva.
-          if (estadoDestino === 'otros') $set.status = 'otros';
+          if (estadoDestino) $set.status = estadoDestino;
           if (Object.keys($set).length > 0) {
             ops.push({ updateOne: { filter: { _id: mov._id }, update: { $set } } });
           }
@@ -1408,10 +1386,8 @@ async function importIndividual(mov, banco, userId, { auth0Sub } = {}) {
         if (matchRegla(nuevo, rule)) { estadoDestino = rule.estadoDestino; break; }
       }
     }
-    // Conciliación Bancaria fase 1 (2026-12-01): mismo criterio que importFile() arriba —
-    // solo 'otros' se aplica de inmediato, el resto queda en 'nuevo' (default del schema).
-    const estadoCambiado = estadoDestino === 'otros';
-    if (estadoCambiado) nuevo.status = 'otros';
+    const estadoCambiado = !!estadoDestino;
+    if (estadoCambiado) nuevo.status = estadoDestino;
     if (categorizado || nuevo.oculto || estadoCambiado) await nuevo.save();
   }
 
@@ -1483,57 +1459,6 @@ function aplicarLogicaErp(mov) {
     status = 'identificado';
   }
   return { saldoErp, uuidXML, status };
-}
-
-// ── Restaurar 'nuevo' dentro de la ventana de gracia ─────────────────────────────────
-// Bug real reportado 2026-12-08: aplicarLogicaErp() se escribió antes de que existiera el
-// status 'nuevo' (Conciliación Bancaria Fase 1) y nunca supo de él — siempre resuelve
-// 'no_identificado' cuando los erpLinks no cubren el depósito, sin importar si el
-// movimiento seguía dentro de DIAS_GRACIA_NUEVO. Afecta a cualquier operación que quita lo
-// que tenía identificado a un movimiento (desvincular una CxC, quitar la ficha): un
-// movimiento 'nuevo' que se identificó y luego se desidentifica caía directo a
-// 'no_identificado', saltándose la gracia que bankNuevoReclasificacionCron.js sí respeta.
-//
-// Se basa SOLO en `createdAt` (nunca en el status que tenía el documento en memoria antes
-// de esta llamada) porque para cuando esto corre ese status previo ya puede ser
-// 'identificado' (el ciclo real es nuevo→identificado→[esta llamada]) — la fecha de
-// creación es el único rastro que sobrevive a ese ciclo.
-//
-// Mismo criterio que el cron: si `createdAt` sigue dentro de la ventana, 'nuevo'; si ya
-// venció, se evalúan las reglas vigentes del banco con la MISMA prioridad que
-// applyRules()/bank-rules.service.js (categorizar primero, luego cambiar_estado) y solo si
-// ninguna aplica cae a 'no_identificado'.
-async function _resolverStatusGraciaNuevo(mov, statusNatural) {
-  if (statusNatural !== 'no_identificado') return statusNatural;
-
-  const diasGracia = Number(await getValue('bancos', 'DIAS_GRACIA_NUEVO'));
-  if (!Number.isFinite(diasGracia) || diasGracia < 0) {
-    logger.warn(`[BankService] DIAS_GRACIA_NUEVO invalido al resolver status de ${mov._id} — se conserva 'no_identificado'.`);
-    return statusNatural;
-  }
-
-  const ahora     = new Date();
-  const inicioHoy = new Date(ahora.getFullYear(), ahora.getMonth(), ahora.getDate());
-  const corte     = new Date(inicioHoy.getTime() - diasGracia * 24 * 60 * 60 * 1000);
-  if (mov.createdAt >= corte) return 'nuevo'; // sigue dentro de la ventana de gracia
-
-  // Ya venció la gracia: mismo criterio que bankNuevoReclasificacionCron.js#reclasificarNuevos
-  // — se evalúan las reglas vigentes del banco (categorizar primero, luego cambiar_estado,
-  // misma prioridad que applyRules()) y solo si ninguna aplica cae a 'no_identificado'.
-  const [catRules, cambiarEstadoRules] = await Promise.all([
-    bankRuleRepo.listByBanco(mov.banco, { accion: 'categorizar' }),
-    bankRuleRepo.listByBanco(mov.banco, { accion: 'cambiar_estado' }),
-  ]);
-  let matchedEstado = null;
-  for (const rule of catRules) {
-    if (matchRegla(mov, rule)) { matchedEstado = rule.estadoDestino ?? null; break; }
-  }
-  if (!matchedEstado) {
-    for (const rule of cambiarEstadoRules) {
-      if (matchRegla(mov, rule)) { matchedEstado = rule.estadoDestino; break; }
-    }
-  }
-  return matchedEstado ?? 'no_identificado';
 }
 
 async function updateStatus(id, status, user) {
@@ -1771,8 +1696,7 @@ async function updateErpIds(id, action, erpId, user) {
     mov.identificadoPor = (mov.identificadoPor || []).filter(e => e.erpId !== cleanId);
   }
 
-  const { saldoErp, uuidXML, status: statusNatural } = aplicarLogicaErp(mov);
-  const status = await _resolverStatusGraciaNuevo(mov, statusNatural);
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
   mov.saldoErp = saldoErp;
   mov.uuidXML  = uuidXML;
   mov.status   = status;
@@ -2015,8 +1939,7 @@ async function setErpIds(id, erpLinks, user, opts = {}) {
     mov.historialVinculacion = [...(mov.historialVinculacion || []), ...nuevasEntradasHistorial];
   }
 
-  const { saldoErp, uuidXML, status: statusNatural } = aplicarLogicaErp(mov);
-  const status = await _resolverStatusGraciaNuevo(mov, statusNatural);
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
   mov.saldoErp = saldoErp;
   mov.uuidXML  = uuidXML;
   mov.status   = status;
@@ -2368,7 +2291,6 @@ async function exportMovements(filters) {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
   const STATUS_LABELS = {
-    nuevo:           'Nuevo',
     no_identificado: 'No identificado',
     identificado:    'Identificado',
     otros:           'Otros',
@@ -2813,17 +2735,14 @@ async function deleteFicha(id, user) {
   mov.fichaAt     = null;
 
   // Recalcular status sin la ficha
-  const { saldoErp, uuidXML, status: statusNatural } = aplicarLogicaErp(mov);
-  const status = await _resolverStatusGraciaNuevo(mov, statusNatural);
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
   mov.saldoErp = saldoErp;
   mov.uuidXML  = uuidXML;
   mov.status   = status;
 
-  // Normalmente no-op salvo que el movimiento siga dentro de la ventana de gracia de
-  // 'nuevo' (ver _resolverStatusGraciaNuevo) — fuera de ese caso, el status suele volver a
-  // 'no_identificado' al quitar la ficha, así que resolvePrimeraIdentificacion no encuentra
-  // un nuevo 'identificado' que setear. Se llama igual para respetar la regla de
-  // inmutabilidad (si ya había valor, se conserva).
+  // Normalmente no-op: el status suele volver a 'no_identificado' al quitar la ficha, así
+  // que resolvePrimeraIdentificacion no encuentra un nuevo 'identificado' que setear. Se
+  // llama igual para respetar la regla de inmutabilidad (si ya había valor, se conserva).
   const primeraId = resolvePrimeraIdentificacion(
     mov.status,
     { primeraIdentificacionAt: mov.primeraIdentificacionAt, primeraIdentificacionPor: mov.primeraIdentificacionPor },

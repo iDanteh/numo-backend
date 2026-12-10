@@ -194,6 +194,14 @@ const PERMISSIONS = Object.freeze({
   // botón/panel completo de la sección Netpay.
   BANKS_NETPAY: 'banks:netpay',
 
+  // Conciliación de payouts de Shopify Payments (ver banks/domains/erp/shopify-reporte.*) —
+  // carga del CSV exportado, matching 1:1 contra BankMovement, resolución/rechazo manual.
+  // Permiso propio y exclusivo (2026-12-10, mismo criterio que BANKS_NETPAY/
+  // BANKS_TRANSFERENCIAS_CAJA): sin asignar a ningún rol todavía, admin lo tiene por el
+  // wildcard '*'. Gatea el panel completo (carga, listado, candidatos, resolver, descartar,
+  // eliminar, restaurar) y la fuente "Shopify" dentro de la pestaña Reportes.
+  BANKS_SHOPIFY: 'banks:shopify',
+
   // Configuraciones Globales (runtime, ver global-config.service.js) — dos niveles a propósito,
   // mismo patrón que banks:erp:read/link/unlink. CONFIG_MANAGE: ver/crear secciones, ver
   // valores (secretos enmascarados), editar cualquier valor. CONFIG_SECRETS_REVEAL: además,

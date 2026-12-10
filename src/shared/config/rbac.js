@@ -176,6 +176,7 @@ const PERMISSIONS = Object.freeze({
   // Anexo de la ficha (detalle de cada venta, cliente, factura / global) — 2026-11-05:
   // solo administrador o quien tenga este permiso; también solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_ANEXO: 'reportes:fichas-efectivo:anexo',
+  REPORTES_CUENTAS_CLIENTES: 'reportes:cuentas-clientes', // Cuentas y clientes (2026-12-10)
 });
 
 // ── Roles y sus permisos ──────────────────────────────────────────────────────

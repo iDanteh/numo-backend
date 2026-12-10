@@ -110,7 +110,7 @@ async function listar({ q, tipo, limite = 200 } = {}) {
     const re = new RegExp(texto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     filtro.$or = [{ valor: re }, { nombre: re }, { rfc: re }];
   }
-  const docs = await OrdenanteCliente.find(filtro).sort({ ultimoPago: -1 }).limit(5000).lean();
+  const docs = await OrdenanteCliente.find(filtro).sort({ ultimoPago: -1 }).limit(50000).lean();
   const grupos = new Map();
   for (const d of docs) {
     if (!grupos.has(d.clave)) grupos.set(d.clave, { clave: d.clave, tipo: d.tipo, valor: d.valor, banco: d.banco, ultimoPago: d.ultimoPago, clientes: [] });
@@ -119,10 +119,26 @@ async function listar({ q, tipo, limite = 200 } = {}) {
     if (d.ultimoPago && (!g.ultimoPago || d.ultimoPago > g.ultimoPago)) g.ultimoPago = d.ultimoPago;
   }
   const lista = [...grupos.values()];
-  for (const g of lista) g.clientes.sort((a, b) => b.depositos - a.depositos);
-  const tope = Math.min(Number(limite) || 200, 1000);
+  for (const g of lista) _marcarParticipacion(g.clientes);
+  const tope = limite === Infinity ? lista.length : Math.min(Number(limite) || 200, 1000);
   const ultima = await OrdenanteCliente.findOne().sort({ actualizadoEn: -1 }).select('actualizadoEn').lean();
   return { total: lista.length, cuentas: lista.slice(0, tope), actualizadoEn: ultima?.actualizadoEn ?? null };
+}
+
+/**
+ * Ordena los clientes de una cuenta por depósitos y marca qué parte de los pagos
+ * de esa cuenta fueron para cada uno. Cuando una cuenta paga a varios clientes,
+ * el `principal` es el que tiene ≥ 80 % de los depósitos (los demás son pagos
+ * ocasionales: un familiar, otra empresa del mismo dueño, o una liga equivocada).
+ */
+function _marcarParticipacion(clientes) {
+  clientes.sort((a, b) => b.depositos - a.depositos);
+  const total = clientes.reduce((s, c) => s + (c.depositos || 0), 0) || 1;
+  for (const c of clientes) {
+    c.participacion = Math.round((c.depositos || 0) * 1000 / total) / 10;
+    c.principal = clientes.length === 1 || c.participacion >= 80;
+  }
+  return clientes;
 }
 
 /** Depósitos no identificados cuya cuenta / CLABE / emisor ya pagó a algún cliente. */
@@ -141,13 +157,13 @@ async function sugerencias({ banco } = {}) {
   const porClave = new Map();
   for (const r of rel) {
     if (!porClave.has(r.clave)) porClave.set(r.clave, []);
-    porClave.get(r.clave).push({ rfc: r.rfc, nombre: r.nombre, depositos: r.depositos, total: r.total, ultimoPago: r.ultimoPago, facturas: r.facturas.slice(0, 10) });
+    porClave.get(r.clave).push({ rfc: r.rfc, nombre: r.nombre, depositos: r.depositos, total: r.total, primerPago: r.primerPago, ultimoPago: r.ultimoPago, facturas: r.facturas.slice(0, 10) });
   }
   const lista = [];
   for (const { m, h } of conHuella) {
     const candidatos = porClave.get(h.clave);
     if (!candidatos?.length) continue;
-    candidatos.sort((a, b) => b.depositos - a.depositos);
+    _marcarParticipacion(candidatos);
     lista.push({
       id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
       folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null,
@@ -163,6 +179,91 @@ async function sugerencias({ banco } = {}) {
     },
     depositos: lista,
   };
+}
+
+/** Regex tolerante a acentos para una palabra ya normalizada (sin acentos, mayúsculas). */
+function _reSinAcentos(palabra) {
+  const m = { A: '[AÁÀ]', E: '[EÉÈ]', I: '[IÍÌ]', O: '[OÓÒ]', U: '[UÚÜÙ]', N: '[NÑ]' };
+  return palabra.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[AEIOUN]/g, ch => m[ch]);
+}
+
+const MAX_HISTORIAL = 300;
+
+/**
+ * Historial de una cuenta / CLABE / emisor: TODOS sus depósitos (ligados o no),
+ * con la factura y el cliente a los que se ligó cada uno. Se busca en vivo en
+ * Bancos (solo lectura), así que también salen los no identificados.
+ */
+async function historial({ clave }) {
+  const k = String(clave ?? '').trim();
+  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR):(.+)$/) ?? [];
+  if (!valor) throw new BadRequestError('Clave de cuenta no válida');
+  const BankMovement = require('../banks/BankMovement.model');
+  const CFDI = require('../../../visor/models/CFDI');
+
+  const filtro = { deposito: { $gt: 0 }, isActive: { $ne: false } };
+  if (tipoClave === 'BBVA-CTA') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`BNET\\s+${valor}`); }
+  else if (tipoClave === 'CLABE') { filtro.banco = 'Santander'; filtro.concepto = new RegExp(`${valor}\\s*$`); }
+  else {
+    filtro.banco = 'Banamex';
+    const larga = valor.split(' ').sort((a, b) => b.length - a.length)[0];
+    filtro.concepto = new RegExp(`Emisor:[^|]*${_reSinAcentos(larga)}`, 'i');
+  }
+  const movs = (await BankMovement.find(filtro)
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado')
+    .sort({ fecha: -1 }).limit(MAX_HISTORIAL * 3).lean())
+    .filter(m => extraerHuella(m.banco, m.concepto)?.clave === k)
+    .slice(0, MAX_HISTORIAL);
+
+  const uuids = [...new Set(movs.flatMap(m => (m.erpLinks ?? []).map(l => l.folioFiscal).filter(Boolean)))];
+  const receptor = new Map();
+  if (uuids.length) {
+    const docs = await CFDI.find({ uuid: { $in: [...uuids, ...uuids.map(u => u.toLowerCase()), ...uuids.map(u => u.toUpperCase())] } })
+      .select('uuid serie folio receptor.rfc receptor.nombre').lean();
+    for (const c of docs) receptor.set(String(c.uuid).toUpperCase(), c);
+  }
+  const depositos = movs.map(m => ({
+    id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, folio: m.folio ?? null,
+    numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
+    ligas: (m.erpLinks ?? []).map(l => {
+      const c = l.folioFiscal ? receptor.get(String(l.folioFiscal).toUpperCase()) : null;
+      return {
+        factura: c?.serie && c?.folio ? `${c.serie}-${c.folio}` : (l.serie && l.folioExterno ? `${l.serie}-${l.folioExterno}` : null),
+        rfc: c?.receptor?.rfc ?? null, cliente: c?.receptor?.nombre ?? null,
+        monto: l.saldoPagado != null ? _r2(l.saldoPagado) : null,
+      };
+    }),
+  }));
+  return {
+    clave: k, depositos,
+    ligados: depositos.filter(d => d.ligas.length).length,
+    sinLigar: depositos.filter(d => !d.ligas.length).length,
+    total: _r2(depositos.reduce((s, d) => s + d.deposito, 0)),
+    truncado: movs.length >= MAX_HISTORIAL,
+  };
+}
+
+/**
+ * A cada cuenta por cobrar de Kore le pega los depósitos de Bancos que ya están
+ * ligados a ella (por id de la cuenta Kore o por el UUID de su factura).
+ */
+async function _pegarDepositosLigados(cuentas) {
+  if (!cuentas.length) return;
+  const BankMovement = require('../banks/BankMovement.model');
+  const ids = cuentas.map(c => String(c.id));
+  const uuids = cuentas.map(c => c.folioFiscal).filter(Boolean);
+  const movs = await BankMovement.find({
+    isActive: { $ne: false },
+    $or: [{ erpIds: { $in: ids } }, ...(uuids.length ? [{ 'erpLinks.folioFiscal': { $in: [...uuids, ...uuids.map(u => u.toUpperCase()), ...uuids.map(u => u.toLowerCase())] } }] : [])],
+  }).select('banco fecha deposito folio erpLinks.erpId erpLinks.folioFiscal erpLinks.saldoPagado').lean();
+  for (const c of cuentas) {
+    const uuid = c.folioFiscal ? c.folioFiscal.toUpperCase() : null;
+    c.depositosLigados = [];
+    for (const m of movs) {
+      const l = (m.erpLinks ?? []).find(x => String(x.erpId) === String(c.id) || (uuid && String(x.folioFiscal ?? '').toUpperCase() === uuid));
+      if (l) c.depositosLigados.push({ banco: m.banco, fecha: m.fecha, folio: m.folio ?? null, deposito: m.deposito, aplicado: l.saldoPagado != null ? _r2(l.saldoPagado) : null });
+    }
+  }
 }
 
 const MESES_PENDIENTES = 6;
@@ -213,10 +314,74 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES }) {
     }
   }
   const cuentas = [...vistas.values()].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+  await _pegarDepositosLigados(cuentas);
   const r = { nombre: n, palabra, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
     advertencia: fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null };
   if (!fallidas) _cachePendientes.set(clave, { en: Date.now(), r });
   return r;
 }
 
-module.exports = { reconstruir, listar, sugerencias, pendientesCliente };
+/** Excel: hoja de cuentas → clientes (con los filtros de la pantalla) y hoja de no identificados con sugerencia. */
+async function excel({ q, tipo, banco } = {}) {
+  const ExcelJS = require('exceljs');
+  const [ctas, sug] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco })]);
+  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)' };
+  const wb = new ExcelJS.Workbook();
+  const MONEDA = '"$"#,##0.00';
+  const FECHA = 'dd/mm/yyyy';
+  const _f = d => (d ? new Date(d) : null);
+  const _encabezado = ws => {
+    const r = ws.getRow(1);
+    r.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    r.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1D4ED8' } };
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: ws.columns.length } };
+  };
+
+  const ws1 = wb.addWorksheet('Cuentas y clientes');
+  ws1.columns = [
+    { header: 'Tipo', key: 'tipo', width: 16 }, { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 32 },
+    { header: 'Banco', key: 'banco', width: 11 }, { header: 'Clientes de la cuenta', key: 'nCli', width: 10 },
+    { header: 'Cliente', key: 'nombre', width: 42 }, { header: 'RFC', key: 'rfc', width: 15 },
+    { header: 'Principal', key: 'principal', width: 10 }, { header: '% de los pagos', key: 'part', width: 10 },
+    { header: 'Depósitos', key: 'dep', width: 10 }, { header: 'Total', key: 'total', width: 15, style: { numFmt: MONEDA } },
+    { header: 'Primer pago', key: 'primer', width: 12, style: { numFmt: FECHA } }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
+    { header: 'Facturas (últimas 30)', key: 'facturas', width: 60 },
+  ];
+  for (const c of ctas.cuentas) {
+    for (const cl of c.clientes) {
+      const row = ws1.addRow({ tipo: ETQ[c.tipo] ?? c.tipo, valor: c.valor, banco: c.banco, nCli: c.clientes.length, nombre: cl.nombre, rfc: cl.rfc,
+        principal: c.clientes.length > 1 ? (cl.principal ? 'Sí' : 'Ocasional') : '', part: cl.participacion / 100,
+        dep: cl.depositos, total: cl.total, primer: _f(cl.primerPago), ultimo: _f(cl.ultimoPago), facturas: (cl.facturas ?? []).join(', ') });
+      row.getCell('part').numFmt = '0.0%';
+      if (c.clientes.length > 1) row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF7D6' } };
+    }
+  }
+  _encabezado(ws1);
+
+  const ws2 = wb.addWorksheet('No identificados sugeridos');
+  ws2.columns = [
+    { header: 'Fecha', key: 'fecha', width: 12, style: { numFmt: FECHA } }, { header: 'Banco', key: 'banco', width: 11 },
+    { header: 'Folio', key: 'folio', width: 14 }, { header: 'Autorización', key: 'aut', width: 14 },
+    { header: 'Depósito', key: 'dep', width: 14, style: { numFmt: MONEDA } }, { header: 'Tipo', key: 'tipo', width: 16 },
+    { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 30 }, { header: 'Cliente probable', key: 'nombre', width: 42 },
+    { header: 'RFC', key: 'rfc', width: 15 }, { header: '% de los pagos de la cuenta', key: 'part', width: 12 },
+    { header: 'Pagos desde la cuenta', key: 'pagos', width: 10 }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
+    { header: 'Concepto', key: 'concepto', width: 70 },
+  ];
+  for (const d of sug.depositos) {
+    for (const cl of d.candidatos) {
+      const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito,
+        tipo: ETQ[d.huella.tipo] ?? d.huella.tipo, valor: d.huella.valor, nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion / 100,
+        pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto });
+      row.getCell('part').numFmt = '0.0%';
+      if (cl.principal) row.getCell('nombre').font = { bold: true };
+    }
+  }
+  _encabezado(ws2);
+
+  const hoy = new Date().toISOString().slice(0, 10);
+  return { buffer: await wb.xlsx.writeBuffer(), filename: `cuentas-y-clientes-${hoy}.xlsx` };
+}
+
+module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, _marcarParticipacion };

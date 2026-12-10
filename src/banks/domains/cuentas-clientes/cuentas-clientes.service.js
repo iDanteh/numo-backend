@@ -321,16 +321,21 @@ let _calculandoVentas = null;
  * Precalcula la venta sugerida de cada depósito no identificado con cliente
  * probable: busca en las cuentas con saldo en Kore de sus clientes probables
  * (el habitual primero). Una corrida a la vez.
+ *
+ * Para no cargar Kore (~6 consultas por cliente): `soloNuevos` (de día, cada 2 h
+ * y al recalcular) calcula únicamente los depósitos que aún no tienen cálculo o
+ * cuyo importe cambió; el recálculo completo es de noche.
  */
-function calcularVentasSugeridas() {
-  if (!_calculandoVentas) _calculandoVentas = _calcularVentas().finally(() => { _calculandoVentas = null; });
+function calcularVentasSugeridas({ soloNuevos = false } = {}) {
+  if (!_calculandoVentas) _calculandoVentas = _calcularVentas({ soloNuevos }).finally(() => { _calculandoVentas = null; });
   return _calculandoVentas;
 }
 
-async function _calcularVentas() {
+async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
-  const { depositos } = await sugerencias({});
+  let { depositos } = await sugerencias({});
+  if (soloNuevos) depositos = depositos.filter(d => !d.ventaSugerida);
   const porCliente = new Map(); // nombre → pendientes (una consulta a Kore por cliente)
   const ops = [];
   let conVenta = 0;

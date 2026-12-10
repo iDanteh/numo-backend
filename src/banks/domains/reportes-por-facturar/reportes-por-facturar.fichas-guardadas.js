@@ -117,7 +117,7 @@ async function listar({ rfc, centroCostoId, centroCostoIds = null, q, limite = 1
     filtro.$or = or;
   }
   const docs = await FichaEfectivo.find(filtro).sort({ createdAt: -1 }).limit(Math.min(Number(limite) || 100, 500))
-    .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totalContado estado creadoPor createdAt canceladaEn motivoCancelacion' + (texto ? ' detalle' : ''))
+    .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totalContado estado creadoPor createdAt canceladaEn motivoCancelacion actualizadaEn actualizadaPor' + (texto ? ' detalle' : ''))
     .lean();
   return docs.map(d => {
     const { detalle, ...resto } = d;
@@ -150,6 +150,48 @@ async function actualizarAnexo({ rfc, id }) {
   return { ...obj, id: String(obj._id), resultadoActualizar: { nuevas: r.nuevas, siguenSinFactura: r.siguenSinFactura, advertencias: r.advertencias } };
 }
 
+/**
+ * Actualizar (2026-12-10, pedido del usuario: "un botón de actualizar a un lado de cancelar y que guarde
+ * el usuario que actualizó"): vuelve a calcular una ficha VIGENTE con los datos actuales (reglas nuevas,
+ * facturas o cobros que llegaron después) y la guarda con el MISMO folio. Conserva bancos y lo capturado a
+ * mano; guarda quién y cuándo, con el total antes y después. Solo administrador, como cancelar.
+ */
+async function actualizar({ rfc, id }, user) {
+  if (!(await esAdmin(user))) throw new ForbiddenError('Solo un administrador puede actualizar una ficha');
+  const actual = await FichaEfectivo.findOne({ _id: id, rfc }).lean().catch(() => null);
+  if (!actual) throw new NotFoundError('Ficha no encontrada');
+  if (actual.estado !== 'vigente') throw new ConflictError('La ficha está cancelada; no se puede actualizar');
+
+  const { calcularFicha } = require('./reportes-por-facturar.fichas');
+  const ficha = await calcularFicha({ rfc, centroCostoId: actual.centroCostoId, fechaInicio: actual.fechaInicio, fechaFin: actual.fechaFin });
+  if (ficha.incompleta) throw new ConflictError('Kore no respondió alguna caja; vuelve a intentarlo. La ficha no se cambió.');
+  if (!ficha.cortes.length) throw new ConflictError('Ya no hay efectivo en la caja en esas fechas; la ficha no se cambió.');
+  const otras = (ficha.yaEnFicha ?? []).filter(x => String(x.id) !== String(actual._id));
+  if (otras.length) {
+    const folios = [...new Set(otras.map(x => folioTexto(x.folio)))].join(', ');
+    throw new ConflictError(`Algunos días ya están en la ficha ${folios}; la ficha no se cambió.`);
+  }
+
+  const ahora = new Date();
+  const por = _usuario(user);
+  const doc = await FichaEfectivo.findOneAndUpdate(
+    { _id: id, rfc, estado: 'vigente' },
+    {
+      $set: {
+        sucursal: ficha.sucursal ?? actual.sucursal, series: ficha.series,
+        cajas: ficha.cortes.map(c => `${c.serie}|${c.dia}`),
+        totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
+        retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo,
+        actualizadaEn: ahora, actualizadaPor: por,
+      },
+      $push: { actualizaciones: { en: ahora, por, totalAntes: actual.totales?.totalEntregar ?? null, totalDespues: ficha.totales?.totalEntregar ?? null } },
+    },
+    { new: true },
+  ).lean().catch(() => null);
+  if (!doc) throw new NotFoundError('Ficha no encontrada o ya cancelada');
+  return { ...doc, id: String(doc._id), advertencias: ficha.advertencias ?? null };
+}
+
 /** Solo administrador; libera las cajas para volver a generarlas. */
 async function cancelar({ rfc, id, motivo }, user) {
   if (!(await esAdmin(user))) throw new ForbiddenError('Solo un administrador puede cancelar una ficha');
@@ -164,4 +206,4 @@ async function cancelar({ rfc, id, motivo }, user) {
   return { ...doc, id: String(doc._id) };
 }
 
-module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizarAnexo };
+module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizar, actualizarAnexo };

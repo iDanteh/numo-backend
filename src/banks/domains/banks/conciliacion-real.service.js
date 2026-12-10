@@ -59,9 +59,10 @@ const { conTransaccion } = require('../../shared/utils/mongo-tx');
 const { logger } = require('../../../shared/utils/logger');
 const BankMovement = require('./BankMovement.model');
 const ConciliacionRealRun = require('./ConciliacionRealRun.model');
-const { evaluarCandidato, CROSS_DATE_WINDOW_MS } = require('./bank-match.predicates');
-const { erpDiferencia } = require('./erp-cuadre.util');
+const { CROSS_DATE_WINDOW_MS } = require('./bank-match.predicates');
 const { _rangoAnioMesMexico } = require('./bank.service');
+const { runMatchInPool } = require('./conciliacion-matching-worker-pool');
+const { _clasificarCandidato } = require('./conciliacion-matching.pure');
 const {
   NotFoundError, BadRequestError, ConflictError, UnprocessableError,
 } = require('../../shared/errors/AppError');
@@ -80,51 +81,12 @@ function _usuarioSnapshot(usuario) {
   };
 }
 
-/**
- * Clasificador de Capa B (puro, sin I/O) para un BankMovement YA matcheado por
- * Capa A y YA resuelto de cualquier ambigüedad (candidato único para su línea, y
- * línea única para el candidato).
- *
- * Decisión cerrada (tasks.md "Closed Decisions", sobreescribe spec.md): tolerancia
- * EXACTA $0 (`erpDiferencia(mov) === 0`), MÁS ESTRICTA que `erpCuadra()`/
- * `ERP_TOLERANCE=1.00` (erp-cuadre.util.js) — ese helper y su tolerancia de $1
- * siguen intactos y SIN TOCAR para el uso existente de `identificado` en el resto
- * del sistema (aplicarLogicaErp/updateStatus en bank.service.js). Esta regla de $0
- * es adicional y acotada SOLO a esta clasificación de "conciliado" de Fase 4.
- *
- * Retiros (sin CxC posible — spec.md "Withdrawal Reconciliation"): conciliado
- * únicamente por Capa A, sin chequear erpDiferencia/identificado en absoluto.
- * `retiro > 0` es el mismo criterio que usa el resto de bank.service.js para
- * filtrar `tipo==='retiro'`.
- *
- * @param {{retiro:number|null, status:string, saldoErp:?number, erpLinks:Array}} cand
- * @returns {{resultado:'conciliado'|'diferencia', conciliado:boolean, diferencia:?number}}
- */
-function _clasificarCandidato(cand) {
-  const diferencia = erpDiferencia(cand);
-  if (cand.retiro > 0) {
-    return { resultado: 'conciliado', conciliado: true, diferencia };
-  }
-  const conciliado = cand.status === 'identificado' && diferencia === 0;
-  return { resultado: conciliado ? 'conciliado' : 'diferencia', conciliado, diferencia };
-}
-
-function _snapshotLinea(linea, resultado, movementIds, capa, diferencia) {
-  return {
-    idx: linea.idx,
-    fecha: linea.fecha ?? null,
-    concepto: linea.concepto ?? null,
-    deposito: linea.deposito ?? null,
-    retiro: linea.retiro ?? null,
-    saldo: linea.saldo ?? null,
-    numeroAutorizacion: linea.numeroAutorizacion ?? null,
-    referenciaNumerica: linea.referenciaNumerica ?? null,
-    resultado,
-    movementIds,
-    capa,
-    diferencia,
-  };
-}
+// `_clasificarCandidato` (clasificador puro de Capa B) y `_snapshotLinea` ahora
+// viven en conciliacion-matching.pure.js, junto con el resto del cómputo de
+// matching que antes estaba inline acá (ver nota en correrConciliacion, más
+// abajo, sobre por qué se movió a un worker thread) — `_clasificarCandidato`
+// se re-importa arriba solo para no romper el contrato de export de este
+// módulo (los tests de la Sección 1 lo importan desde acá).
 
 // ── correrConciliacion ───────────────────────────────────────────────────────
 
@@ -166,113 +128,26 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
   }).lean();
   const candidatosPorId = new Map(candidatos.map((c) => [String(c._id), c]));
 
-  const lineasProcesadas = lineas.map((l) => {
-    const fecha = l.fecha instanceof Date ? l.fecha : new Date(l.fecha);
-    const fechaValida = !Number.isNaN(fecha.getTime());
-    const dentroDeMes = fechaValida && fecha >= rangoMes.$gte && fecha < rangoMes.$lt;
-    return { ...l, fecha: fechaValida ? fecha : null, banco, dentroDeMes };
-  });
-
-  // Pass 1: matches de Capa A por línea (solo líneas dentro del mes exacto).
-  const matchesPorLinea = new Map(); // idx -> [{cand, capa}]
-  for (const linea of lineasProcesadas) {
-    if (!linea.dentroDeMes) continue;
-    const matches = [];
-    for (const cand of candidatos) {
-      const capa = evaluarCandidato(linea, cand);
-      if (capa) matches.push({ cand, capa });
-    }
-    matchesPorLinea.set(linea.idx, matches);
-  }
-
-  // Pass 2: reclamos por candidato — "un candidato reclamado por 2+ líneas hace
-  // ambiguas a ambas líneas" (design.md "Architecture Decisions" / Ambiguity).
-  const claimsPorCandidato = new Map(); // candId -> Set<idx>
-  for (const [idx, matches] of matchesPorLinea) {
-    for (const { cand } of matches) {
-      const id = String(cand._id);
-      if (!claimsPorCandidato.has(id)) claimsPorCandidato.set(id, new Set());
-      claimsPorCandidato.get(id).add(idx);
-    }
-  }
-
   const runId = randomUUID();
   const now = new Date();
-  const movUpdates = new Map(); // candId -> conciliacionReal nuevo
 
-  function marcarAmbiguo(cand, lineaIdx) {
-    const id = String(cand._id);
-    const prev = movUpdates.get(id);
-    const prevIdxs = prev?.estado === 'ambiguo' ? prev.lineaIdx : [];
-    const nuevos = Array.from(new Set([...prevIdxs, lineaIdx])).sort((a, b) => a - b);
-    movUpdates.set(id, {
-      estado: 'ambiguo', conciliado: false, conciliadoEn: null, runId, capa: null, diferencia: null, lineaIdx: nuevos,
-    });
-  }
-
-  const resumen = {
-    conciliado: 0, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0,
-  };
-  const lineasFinal = [];
-
-  // Pass 3: clasificar cada línea (fuera_mes / falta / ambiguo / conciliado-diferencia).
-  for (const linea of lineasProcesadas) {
-    if (!linea.dentroDeMes) {
-      resumen.fueraDeMes++;
-      lineasFinal.push(_snapshotLinea(linea, 'fuera_mes', [], null, null));
-      continue;
-    }
-
-    const matches = matchesPorLinea.get(linea.idx);
-
-    if (matches.length === 0) {
-      resumen.falta++;
-      lineasFinal.push(_snapshotLinea(linea, 'falta', [], null, null));
-      continue;
-    }
-
-    if (matches.length >= 2) {
-      resumen.ambiguo++;
-      lineasFinal.push(_snapshotLinea(linea, 'ambiguo', matches.map((mm) => mm.cand._id), null, null));
-      for (const { cand } of matches) marcarAmbiguo(cand, linea.idx);
-      continue;
-    }
-
-    // Exactamente 1 candidato para esta línea.
-    const { cand, capa } = matches[0];
-    const candId = String(cand._id);
-    const claims = claimsPorCandidato.get(candId);
-
-    if (claims.size >= 2) {
-      resumen.ambiguo++;
-      lineasFinal.push(_snapshotLinea(linea, 'ambiguo', [cand._id], null, null));
-      marcarAmbiguo(cand, linea.idx);
-      continue;
-    }
-
-    const { resultado, conciliado, diferencia } = _clasificarCandidato(cand);
-    resumen[resultado]++;
-    lineasFinal.push(_snapshotLinea(linea, resultado, [cand._id], capa, diferencia));
-    movUpdates.set(candId, {
-      estado: resultado, conciliado, conciliadoEn: conciliado ? now : null, runId, capa, diferencia, lineaIdx: [linea.idx],
-    });
-  }
-
-  // "Sobra" (extra en Numo): candidatos DENTRO DEL MES EXACTO (no de la ventana
-  // ampliada ±7d, que es solo para encontrar candidatos cross-date) que ninguna
-  // línea reclamó. Los candidatos de la ventana ampliada que nadie tocó quedan
-  // intactos — pertenecen a la corrida de OTRO banco+mes.
-  const sobraIds = [];
-  for (const cand of candidatos) {
-    if (!(cand.fecha >= rangoMes.$gte && cand.fecha < rangoMes.$lt)) continue;
-    const id = String(cand._id);
-    if (movUpdates.has(id)) continue;
-    sobraIds.push(cand._id);
-    movUpdates.set(id, {
-      estado: 'sobra', conciliado: false, conciliadoEn: null, runId, capa: null, diferencia: null, lineaIdx: [],
-    });
-  }
-  resumen.sobra = sobraIds.length;
+  // El matching (Capa A + Capa B, antes un loop O(n×m) inline acá mismo) ahora
+  // corre en un worker thread dedicado (conciliacion-matching-worker-pool.js —
+  // mismo patrón que estado-cuenta-pdf/pdf-worker-pool.js y
+  // collection-requests/ocr-worker-pool.js, fix del hallazgo BLOCKER de
+  // resiliencia: un mes son unos pocos miles de líneas × candidatos, CPU-bound
+  // y síncrono, bloqueaba TODO el backend mientras corría en el hilo
+  // principal). `candidatos` viaja con `_id` ya convertido a String: el
+  // structured clone de worker_threads NO preserva el prototipo de un
+  // ObjectId real (lo deja como objeto plano sin `toString()` hexadecimal) —
+  // ver conciliacion-matching.pure.js para el detalle completo de qué campos
+  // de `cand` sí sobreviven el clone sin conversión (todos primitivos/Date).
+  const candidatosParaMatching = candidatos.map((c) => ({ ...c, _id: String(c._id) }));
+  const {
+    lineasFinal, resumen, movUpdates, sobraIds,
+  } = await runMatchInPool({
+    lineas, candidatos: candidatosParaMatching, rangoMes, banco, runId,
+  });
 
   const nuevaCorrida = {
     runId,

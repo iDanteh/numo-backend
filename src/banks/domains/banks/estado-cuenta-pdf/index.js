@@ -4,13 +4,15 @@
 // Real" (design.md sección D.3, tasks.md 3.11-3.13, topic
 // sdd/conciliacion-bancaria-estado-cuenta-real).
 //
-// Único punto de entrada del pipeline de parseo de PDF: pdf-lines.js
-// (extracción posicional, PR3b) -> máquina de estados del banco
-// (bbva.estado-cuenta.js/banamex.estado-cuenta.js, PR3c/PR3d) -> self-check
-// obligatorio de totales/saldo (self-check.js, wireado DENTRO de cada máquina
-// de estados en esta misma unidad, PR3e tarea 3.10). Este archivo solo
-// resuelve CUÁL máquina de estados usar y arma el contrato final
-// `{lineas, meta}` (design.md D.3) — no repite ninguna lógica de parseo.
+// Único punto de entrada del pipeline de parseo de PDF. Desde la Fase 5 (fix
+// del hallazgo BLOCKER de resiliencia de la review: parsear un PDF de 200+
+// páginas es CPU-bound y síncrono, y antes corría en el único hilo de Node,
+// bloqueando TODO el backend) este archivo es un dispatcher DELGADO: el
+// contrato público `parseEstadoCuentaReal(buffer, banco) -> {lineas, meta}` no
+// cambió, pero el trabajo pesado ahora corre en un worker thread dedicado
+// (parse-core.js, vía pdf-worker-pool.js/pdf-worker-entry.js — mismo patrón
+// que collection-requests/ocr-worker-pool.js). Quien ya importaba
+// `parseEstadoCuentaReal` de acá (bank.routes.js) no necesita cambiar nada.
 //
 // Detección de banco (NO inventada acá): `banco` es un parámetro EXPLÍCITO
 // que el caller debe pasar, exactamente como ya hace
@@ -18,48 +20,13 @@
 // usuario elige el banco al subir el archivo (design.md Data Flow: "POST
 // /conciliacion-real/correr (pdf, banco, year, month)") — este módulo nunca
 // intenta adivinar el banco a partir del contenido del PDF.
-//
-// Fase 5 (rutas, FUERA de alcance de esta unidad): la ruta que exponga este
-// módulo necesita un multer DEDICADO para aceptar `application/pdf` (el
-// `upload` existente en bank.routes.js solo acepta `.xlsx/.xls` — ver
-// design.md sección F / tasks.md 5.1). Esta unidad NO toca bank.routes.js.
-
-const { extraerLineasPdf } = require('./pdf-lines');
-const { parseEstadoCuentaBBVA } = require('./bbva.estado-cuenta');
-const { parseEstadoCuentaBanamex } = require('./banamex.estado-cuenta');
-const { BadRequestError } = require('../../../shared/errors/AppError');
-
-// Cada entrada adapta la forma de salida propia de su máquina de estados al
-// contrato COMÚN que esta función necesita armar: `{lineas, periodo, totalesDeclarados}`.
-// `periodo` se normaliza acá a `{desde, hasta}` para ambos bancos (design.md
-// D.3 "meta.periodo"), aunque Banamex solo declara el corte (`hasta`) — su
-// estado de cuenta nunca imprime una fecha de inicio explícita (a diferencia
-// de BBVA, que sí imprime "Periodo DEL ... AL ..."), así que `desde` queda
-// `null` para Banamex: es fiel a lo que el PDF realmente declara, no un dato
-// inventado.
-const PARSERS = {
-  BBVA: (lineasVisuales) => {
-    const { lineas, periodo, totalesDeclarados } = parseEstadoCuentaBBVA(lineasVisuales);
-    return { lineas, periodo, totalesDeclarados };
-  },
-  Banamex: (lineasVisuales) => {
-    const { lineas, corte, totalesDeclarados } = parseEstadoCuentaBanamex(lineasVisuales);
-    return { lineas, periodo: { desde: null, hasta: corte }, totalesDeclarados };
-  },
-};
+const { runInPool } = require('./pdf-worker-pool');
 
 /**
  * Parsea un estado de cuenta real en PDF (BBVA o Banamex) a movimientos
- * estructurados, con el self-check obligatorio de totales/saldo ya aplicado
- * (design.md D.2 punto 6 / D.3, tasks.md 3.10 — corre DENTRO de cada máquina
- * de estados, ver bbva.estado-cuenta.js/banamex.estado-cuenta.js).
- *
- * Tabla de errores completa (design.md D.4): `banco` no soportado -> 400
- * `BANCO_NO_SOPORTADO` (este módulo); buffer no-PDF/cifrado-corrupto/sin
- * texto/demasiado grande -> 422 (pdf-lines.js, PR3b); encabezado de columnas
- * no reconocido o layout inesperado -> 422 `LAYOUT_NO_RECONOCIDO` (máquina de
- * estados del banco); totales o saldo que no cuadran -> 422
- * `ESTADO_CUENTA_INCONSISTENTE` (self-check.js).
+ * estructurados, con el self-check obligatorio de totales/saldo ya aplicado.
+ * Ver parse-core.js para la implementación real (tabla de errores completa
+ * en su JSDoc) — este archivo solo despacha al pool de workers.
  *
  * @param {Buffer} buffer - contenido del PDF
  * @param {string} banco - 'BBVA' | 'Banamex', elegido por el usuario al subir
@@ -70,32 +37,7 @@ const PARSERS = {
  * }>}
  */
 async function parseEstadoCuentaReal(buffer, banco) {
-  const parser = PARSERS[banco];
-  if (!parser) {
-    const err = new BadRequestError(`Banco no soportado para estado de cuenta real: ${banco}`);
-    err.code = 'BANCO_NO_SOPORTADO';
-    throw err;
-  }
-
-  const { lineas: lineasVisuales, numPaginas } = await extraerLineasPdf(buffer);
-  const { lineas, periodo, totalesDeclarados } = parser(lineasVisuales);
-
-  return {
-    lineas,
-    meta: {
-      banco,
-      periodo,
-      // GAP CONOCIDO (flaggeado, no inventado): ni bbva.estado-cuenta.js ni
-      // banamex.estado-cuenta.js extraen hoy la cuenta enmascarada del
-      // encabezado del PDF (design.md D.3 la lista en `meta`, pero ninguna
-      // máquina de estados la captura todavía — tarea no asignada a PR3e).
-      // `null` es más honesto que inventar un regex sin verificación
-      // empírica contra el PDF real de cada banco.
-      cuentaUltimos4: null,
-      totalesDeclarados,
-      paginas: numPaginas,
-    },
-  };
+  return runInPool(buffer, banco);
 }
 
 module.exports = {

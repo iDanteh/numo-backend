@@ -229,6 +229,10 @@ const PERMISSIONS = Object.freeze({
   // solo administrador o quien tenga este permiso; también solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_ANEXO: 'reportes:fichas-efectivo:anexo',
 
+  // Cuentas y clientes (Reportes, 2026-12-10): rastro cuenta/CLABE/emisor → cliente y
+  // sugerencias para los depósitos no identificados. Sin rol asignado de inicio (admin por '*').
+  REPORTES_CUENTAS_CLIENTES: 'reportes:cuentas-clientes',
+
   // Sistema de Lealtad (ver src/loyalty/) — ocho permisos finos, cada uno gatea
   // SOLO su propia acción (openspec/changes/sistema-lealtad/specs/loyalty-permissions).
   // El split sigue el riesgo: trabajo rutinario de mostrador (crear, editar, acumular,

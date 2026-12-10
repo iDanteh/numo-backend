@@ -852,6 +852,21 @@ const CONCEPTOS_CONTADO = new Set(['efectivoFacturado', 'consignacionFacturada',
 // mostrador (_sumar la marca recibidoMostrador), así que con factura individual es contado facturado
 // (2026-12-02, pedido del usuario: I0-261200003 con factura I0-261200000 no salía en ningún renglón).
 const _esJuntaMostrador = d => d.concepto === 'cobroOtraSucursal' && d.recibi === 'recibidoMostrador';
+// Remisión de una sucursal JUNTA con factura individual PPD (2026-12-10, pedido del usuario: EJUTLA
+// I0-261100446, factura PPD I0-261100241, ABO-261210163 $496.59 cobrado en CEDIS el 9-dic salía en
+// Contado facturado): el cobro genera complemento de pago → en "Recibí efectivo" va en Cobranza, como
+// una venta PPD propia. El total a entregar no cambia (solo el renglón de Recibí efectivo).
+function _juntaPpdACobranza({ filas, detalle }) {
+  for (const d of detalle) {
+    if (!_esJuntaMostrador(d) || d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false || !d._facturaPpd) continue;
+    const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
+    if (!f) continue;
+    const imp = Number(d.importe) || 0;
+    f.recibidoMostrador = _r2((f.recibidoMostrador || 0) - imp);
+    f.recibidoCobranza = _r2((f.recibidoCobranza || 0) + imp);
+    d.recibi = 'recibidoCobranza';
+  }
+}
 function _contadoFacturado({ filas, detalle }) {
   for (const f of filas) f.contadoFacturadoEfectivo = 0;
   for (const d of detalle) {
@@ -875,10 +890,11 @@ async function _completarDetalle({ rfc, detalle }) {
   if (facturas.length) {
     const pares = facturas.map(f => { const i = f.indexOf('-'); return { serie: f.slice(0, i), folio: f.slice(i + 1) }; });
     const docs = await CFDI.find({ 'emisor.rfc': rfc, tipoDeComprobante: 'I', $or: pares })
-      .select(`uuid serie folio satStatus erpStatus source ${CAMPOS_GLOBAL}`).lean();
+      .select(`uuid serie folio satStatus erpStatus source metodoPago ${CAMPOS_GLOBAL}`).lean();
     for (const [uuid, c] of _vigentesPorUuid(docs)) {
       porFactura.set(`${_serie(c.serie)}-${String(c.folio ?? '').trim()}`, {
         uuid, esGlobal: _esGlobal(c), cliente: c.receptor?.nombre ?? null,
+        ppd: String(c.metodoPago ?? '').toUpperCase() === 'PPD',
       });
     }
   }
@@ -898,6 +914,8 @@ async function _completarDetalle({ rfc, detalle }) {
     const f = d.factura ? porFactura.get(d.factura) : null;
     d.facturaUuid = f?.uuid ?? null;
     d.esGlobal = f ? f.esGlobal : null;
+    // Solo para clasificar en esta corrida (no se guarda en la ficha).
+    Object.defineProperty(d, '_facturaPpd', { value: !!f?.ppd, enumerable: false, configurable: true, writable: true });
     d.cliente = (f && !f.esGlobal ? f.cliente : null) ?? clienteDe.get(d.remision) ?? (f?.esGlobal ? 'PÚBLICO EN GENERAL' : null);
   }
   return detalle;
@@ -964,6 +982,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
   advertencias.push(...await _mostradorKoreEfectivo({
     rfc, filas, detalle, propias: new Set([...series, ...(SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [])]),
   }));
+  _juntaPpdACobranza({ filas, detalle });
   _contadoFacturado({ filas, detalle });
   // Lo sin factura (no suma) va al final del anexo, con su desglose (2026-11-25).
   const _alFinal = d => (SIN_FACTURA.includes(d.concepto) ? 1 : 0);
@@ -1053,4 +1072,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, ENTRADAS, SALIDAS, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, ENTRADAS, SALIDAS, SIN_FACTURA, CONCEPTOS };

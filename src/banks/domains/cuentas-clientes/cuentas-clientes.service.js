@@ -532,12 +532,19 @@ const TTL_PENDIENTES = 10 * 60 * 1000;
  * 30 días). Kore filtra por palabra del nombre, así que se pide la palabra más
  * distintiva y se quedan solo las del mismo cliente (todas las palabras).
  */
-async function pendientesCliente({ nombre, meses = MESES_PENDIENTES }) {
+async function pendientesCliente({ nombre, meses = MESES_PENDIENTES, guardado = false }) {
   const n = String(nombre ?? '').trim();
   if (!n) throw new BadRequestError('Falta el nombre del cliente');
   const clave = `${n.toUpperCase()}|${meses}`;
   const c = _cachePendientes.get(clave);
-  if (c && Date.now() - c.en < TTL_PENDIENTES) return c.r;
+  if (c && Date.now() - c.en < TTL_PENDIENTES) return { ...c.r, guardadoEn: null };
+  const Guardados = require('./PendientesGuardados.model');
+  // `guardado`: respuesta instantánea con la última consulta guardada (la pantalla la
+  // muestra y pide la actualización en vivo aparte). Sin guardado → consulta normal.
+  if (guardado) {
+    const g = await Guardados.findOne({ clave }).lean();
+    if (g) return { ...g.r, guardadoEn: g.en };
+  }
 
   const { sincronizarCuentasPendientes } = require('../erp/erp-sync.service');
   const palabra = palabraBusqueda(n);
@@ -551,8 +558,9 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES }) {
   }
   const vistas = new Map();
   let fallidas = 0;
-  for (let i = 0; i < ventanas.length; i += 2) {
-    const resp = await Promise.all(ventanas.slice(i, i + 2).map(([d, h]) =>
+  // 3 ventanas a la vez (6 meses = 2 vueltas, ~7 s); antes 2 (3 vueltas, ~11 s).
+  for (let i = 0; i < ventanas.length; i += 3) {
+    const resp = await Promise.all(ventanas.slice(i, i + 3).map(([d, h]) =>
       sincronizarCuentasPendientes({ fechaDesde: `${d}T00:00:00-06:00`, fechaHasta: `${h}T23:59:59-06:00`, estadoCobro: 'pendiente', nombrePersona: palabra })
         .catch(() => { fallidas++; return { raw: [] }; })));
     for (const { raw } of resp) {
@@ -575,8 +583,11 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES }) {
   const avisos = [fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null, avisoDesc].filter(Boolean);
   const r = { nombre: n, palabra, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
     advertencia: avisos.length ? avisos.join(' ') : null };
-  if (!avisos.length) _cachePendientes.set(clave, { en: Date.now(), r });
-  return r;
+  if (!avisos.length) {
+    _cachePendientes.set(clave, { en: Date.now(), r });
+    await Guardados.updateOne({ clave }, { $set: { r, en: new Date() } }, { upsert: true }).catch(() => {});
+  }
+  return { ...r, guardadoEn: null };
 }
 
 /** Excel: hoja de cuentas → clientes (con los filtros de la pantalla) y hoja de no identificados con sugerencia. */

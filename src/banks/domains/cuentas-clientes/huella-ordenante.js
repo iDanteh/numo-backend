@@ -91,4 +91,54 @@ function palabraBusqueda(nombre) {
   return ps.reduce((a, b) => (b.length > a.length ? b : a));
 }
 
-module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, _norm };
+/**
+ * ¿El emisor de Banamex es este nombre del catálogo? Todas las palabras del emisor
+ * están en el nombre; Banamex corta el emisor a 30 caracteres, así que la última
+ * palabra puede venir incompleta (basta con que sea el inicio de una palabra).
+ */
+function coincideEmisor(emisor, nombre) {
+  const pe = _palabras(emisor);
+  const pn = _palabras(nombre);
+  if (!pe.length || !pn.length) return false;
+  const cortado = _norm(emisor).length >= 29;
+  // Cada palabra del emisor usa una palabra distinta del nombre ("FLORES FLORES" pide dos FLORES).
+  const libres = [...pn];
+  const usar = i => { libres.splice(i, 1); return true; };
+  const completas = pe.slice(0, cortado ? -1 : undefined);
+  for (const p of completas) {
+    const i = libres.indexOf(p);
+    if (i < 0) return false;
+    usar(i);
+  }
+  if (!cortado) return true;
+  const ult = pe[pe.length - 1];
+  const i = libres.findIndex(q => q.startsWith(ult));
+  return i >= 0;
+}
+
+/** Palabras para buscar un emisor en el catálogo: las 2 más largas (sin la última si viene cortada). */
+function palabrasEmisor(emisor) {
+  let ps = _palabras(emisor);
+  if (_norm(emisor).length >= 29 && ps.length > 1) ps = ps.slice(0, -1);
+  return [...new Set(ps)].sort((a, b) => b.length - a.length).slice(0, 2);
+}
+
+/**
+ * Folios de venta/factura que el cliente escribió en el concepto: 9 dígitos que empiezan
+ * con año y mes (26 12 xxxxx), con serie opcional ("A0 260912926", "A0261202542",
+ * "pago facts 260608436"). Los de 6 dígitos ("C0 418516", "COT D0 427479") son
+ * cotizaciones/pedidos, no facturas: no se toman.
+ */
+function extraerFolios(concepto) {
+  const t = String(concepto ?? '').toUpperCase();
+  const vistos = new Map();
+  for (const m of t.matchAll(/([A-Z])[0O]\s?-?\s?(2[5-9](?:0[1-9]|1[0-2])\d{5})(?!\d)/g)) {
+    vistos.set(m[2], { serie: `${m[1]}0`, folio: m[2] });
+  }
+  for (const m of t.matchAll(/(?<![0-9A-Z])(2[5-9](?:0[1-9]|1[0-2])\d{5})(?!\d)/g)) {
+    if (!vistos.has(m[1])) vistos.set(m[1], { serie: null, folio: m[1] });
+  }
+  return [...vistos.values()].slice(0, 5);
+}
+
+module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, _palabras, _norm };

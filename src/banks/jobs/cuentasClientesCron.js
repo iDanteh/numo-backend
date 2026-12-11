@@ -19,8 +19,7 @@ async function _correr(origen) {
 
 cron.schedule('40 2 * * *', async () => { await _correr('nocturno'); await _ventas('nocturno'); }, { timezone: 'America/Mexico_City' });
 
-// Venta sugerida de los no identificados (consulta Kore por cliente): de noche todos; de día,
-// cada 2 h, solo los depósitos nuevos (para no cargar Kore).
+// Venta sugerida de los no identificados (consulta Kore por cliente): de noche, todos.
 async function _ventas(origen, soloNuevos = false) {
   try {
     const r = await service.calcularVentasSugeridas({ soloNuevos });
@@ -29,8 +28,8 @@ async function _ventas(origen, soloNuevos = false) {
     console.error(`[CronCuentasClientes] Error en ventas sugeridas: ${err.message}`);
   }
 }
-// De día también se rearma el rastro (solo base de NUMO, ~20 s) para que lo ligado en Bancos cuente pronto.
-cron.schedule('15 8-20/2 * * 1-6', async () => { await _correr('cada 2 h'); await _ventas('nuevos cada 2 h', true); }, { timezone: 'America/Mexico_City' });
+// 2026-12-11 (pedido del usuario): solo de noche. Se quitó la corrida de cada 2 h de día;
+// al abrir un depósito en la pantalla se recalcula ese depósito al momento.
 
 setTimeout(async () => {
   try {

@@ -305,6 +305,7 @@ const startServer = async () => {
     require('./banks/jobs/cuentasClientesCron');
     require('./banks/jobs/cajaTransferenciaSyncCron');
     require('./banks/jobs/anticipoGeneradoReconciliacionCron');
+    require('./banks/jobs/conciliacionRealHuerfanaCron');
     require('./visor/jobs/credencialesAlertJob');
     require('./visor/jobs/cfdiCanceladoNotificacionJob');
     require('./system-monitor/system-monitor.cron');
@@ -312,6 +313,7 @@ const startServer = async () => {
     await require('./visor/sat/credenciales').asegurarTtlIndice();
     await require('./visor/jobs/satSyncJob').liberarVerificandoHuerfanos();
     await require('./visor/jobs/backendCaidoAlertJob').revisarCaidaAlArrancar();
+    await require('./banks/jobs/conciliacionRealHuerfanaCron').recuperarCorridasHuerfanas();
     try {
       await seed();
     } catch (err) {

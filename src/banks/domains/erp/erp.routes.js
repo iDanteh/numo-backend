@@ -70,6 +70,15 @@ const {
   consultarFoliosPendientesDeBandeja, generarExcelBandejaNetpay,
 }                                          = require('./netpay-match-export.service');
 const { obtenerVariacionComisiones }      = require('./netpay-comision.service');
+// Shopify: conciliación de payouts (PR2, design.md "Shopify Payments payout reconciliation") —
+// a diferencia de Netpay, el matching es SIEMPRE 1:1, sin folios ni llamadas a Kore, así que
+// el upload es síncrono (ver shopify-reporte.service.js#cargarReporte).
+const {
+  cargarReporte: cargarReporteShopify, listar: listarShopify, obtenerDetalle: obtenerDetalleShopify,
+  buscarCandidatos: buscarCandidatosShopify, evaluarReporte: evaluarReporteShopify,
+  resolverReporte: resolverReporteShopify, rechazarReporte: rechazarReporteShopify,
+  eliminarReporte: eliminarReporteShopify, restaurarReporte: restaurarReporteShopify,
+}                                          = require('./shopify-reporte.service');
 // Registra en bank.service.js el hook que revierte una CajaTransferencia a 'pendiente'
 // cuando se desvincula su erpId sintético (ver caja-transferencia-revert.service.js) —
 // se ejecuta al cargar este archivo, único lugar que conoce ambos dominios.
@@ -81,6 +90,10 @@ require('./netpay-match-revert.service').init();
 // netpay-reporte-revert.service.js) — a diferencia de NetpayMatch, NO borra el documento al
 // desvincular su erpId sintético NETPAYRPT-<claveRastreo>, solo lo vuelve a 'pendiente'.
 require('./netpay-reporte-revert.service').init();
+// Mismo mecanismo, para el payout Shopify (ver shopify-reporte-revert.service.js) — revierte
+// AMBOS estados (confirmado_automatico Y resuelto_manual) a discrepancia/revertido al
+// desvincular el erpId sintético SHOPIFYRPT-<payoutId>[-MANUAL].
+require('./shopify-reporte-revert.service').init();
 // Registra en global-config.service.js el hook que reaplica el filtro de transferencias
 // de caja automáticamente cuando cambia NOMBRE_TIPO_TRANSFERENCIA_PERMITIDOS/
 // NOMBRE_CAJA_DESTINO_PERMITIDAS (ver caja-transferencia-sync.service.js#init) — pedido
@@ -93,6 +106,17 @@ const uploadCyc = multer({
   fileFilter: (_req, file, cb) => {
     const ok = /\.(xlsx|xls)$/i.test(file.originalname);
     cb(ok ? null : new Error('Solo se aceptan archivos Excel (.xlsx, .xls)'), ok);
+  },
+});
+
+// Shopify: conciliación de payouts (PR2, design.md "Routes") — CSV chico (5MB alcanza de
+// sobra), campo `csvFile` (distinto de `excelFile` de uploadCyc — nunca son intercambiables).
+const uploadCsv = multer({
+  storage: multer.memoryStorage(),
+  limits:  { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok = /\.csv$/i.test(file.originalname);
+    cb(ok ? null : new Error('Solo se aceptan archivos CSV (.csv)'), ok);
   },
 });
 
@@ -840,6 +864,74 @@ router.get('/netpay/comisiones', authenticate, permit(PERMISSIONS.BANKS_NETPAY),
 // silencio (simplemente no muestra la sección), no como un error visible.
 router.get('/netpay/reporte/by-movement/:movementId', authenticate, permit(PERMISSIONS.BANKS_NETPAY), asyncHandler(async (req, res) => {
   const resultado = await obtenerNetpayReportePorMovimiento(req.params.movementId);
+  res.json(resultado);
+}));
+
+// ── Shopify: conciliación de payouts (PR2, design.md "Routes") ─────────────────────────────
+// Todas gatean con banks:shopify (permiso propio, ver rbac.js). El upload es SÍNCRONO (sin
+// llamadas a Kore, CSVs chicos) — a diferencia de /netpay/reporte/upload, responde 200 directo
+// con el resultado completo de cargarReporte(), nunca 202+jobId. Timeout extendido (mismo
+// valor que /netpay/bandeja/export, /netpay/reporte/export-lote y /netpay/reporte/:id/export,
+// ver más arriba) — mismo motivo de fondo: esta ruta también procesa una carga síncrona
+// (cargarReporte procesa cada payout del CSV secuencialmente) y no hay garantía de que el
+// archivo venga siempre chico; el incidente documentado en /netpay/reporte/upload (línea
+// ~646) mostró que sin esto el socket puede morir sin dejar rastro en los logs.
+router.post('/shopify/reporte/upload', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), uploadCsv.single('csvFile'), asyncHandler(async (req, res) => {
+  req.setTimeout(300000);
+  res.setTimeout(300000);
+
+  if (!req.file) return res.status(400).json({ error: 'No se envió ningún archivo CSV' });
+  const resultado = await cargarReporteShopify(req.file.buffer, req.file.originalname, req.user);
+  res.json(resultado);
+}));
+
+// design.md "Model": incluirEliminados oculta eliminado por default, mismo criterio que
+// GET /netpay/reporte.
+router.get('/shopify/reporte', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const { estatus, incluirEliminados, dateFrom, dateTo, search } = req.query;
+  const resultado = await listarShopify({
+    estatus, incluirEliminados: incluirEliminados === 'true', dateFrom, dateTo, search,
+  });
+  res.json(resultado);
+}));
+
+router.get('/shopify/reporte/:id', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const resultado = await obtenerDetalleShopify(req.params.id);
+  res.json(resultado);
+}));
+
+// design.md "modo=ventana": sin filtro de monto/concepto, ordenado por |diferencia| — para el
+// diálogo de resolver manual de un payout en discrepancia.
+router.get('/shopify/reporte/:id/candidatos', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const resultado = await buscarCandidatosShopify(req.params.id, req.query.modo);
+  res.json(resultado);
+}));
+
+router.post('/shopify/reporte/:id/reevaluar', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const resultado = await evaluarReporteShopify(req.params.id);
+  res.json(resultado);
+}));
+
+router.post('/shopify/reporte/:id/resolver', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const { justificacion, movementIds } = req.body;
+  const resultado = await resolverReporteShopify(req.params.id, { justificacion, movementIds }, req.user);
+  res.json(resultado);
+}));
+
+router.post('/shopify/reporte/:id/descartar', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const { motivo } = req.body;
+  const resultado = await rechazarReporteShopify(req.params.id, { motivo }, req.user);
+  res.json(resultado);
+}));
+
+router.post('/shopify/reporte/:id/eliminar', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const { motivo } = req.body;
+  const resultado = await eliminarReporteShopify(req.params.id, motivo, req.user);
+  res.json(resultado);
+}));
+
+router.post('/shopify/reporte/:id/restaurar', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), asyncHandler(async (req, res) => {
+  const resultado = await restaurarReporteShopify(req.params.id);
   res.json(resultado);
 }));
 

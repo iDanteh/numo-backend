@@ -157,7 +157,7 @@ function _yaLigado(m) {
   return {
     facturas: ls.map(l => `${l.serie ?? ''}-${l.folioExterno ?? ''}`),
     // "Liquida con": con cuánto se liquidó cada factura contra su total (menos = descuento o abono).
-    detalle: ls.map(l => ({ remision: `${l.serie ?? ''}-${l.folioExterno ?? ''}`, total: l.total != null ? _r2(l.total) : null,
+    detalle: ls.map(l => ({ erpId: l.erpId ?? null, remision: `${l.serie ?? ''}-${l.folioExterno ?? ''}`, total: l.total != null ? _r2(l.total) : null,
       liquidaCon: _r2(l.saldoPagado ?? l.total) })),
     aplicado, resta,
     variacion: resta > TOL && resta <= VARIACION_MAX,
@@ -182,7 +182,7 @@ async function sugerencias({ banco, todos = false } = {}) {
   const filtro = { status: { $in: ['no_identificado', 'nuevo'] }, deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
   const movs = await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
     .sort({ fecha: -1 }).lean();
   const conHuella = [];
   const sinDato = [];
@@ -365,6 +365,9 @@ function _mejorCoincidencia(cuentas, monto) {
   if (porSaldo.length) return { tipo: 'saldo', cuentas: [porSaldo[0]], alternativas: porSaldo.length - 1 };
   const porTotal = cuentas.filter(c => Math.abs(c.total - monto) <= TOL);
   if (porTotal.length) return { tipo: 'total', cuentas: [porTotal[0]], alternativas: porTotal.length - 1 };
+  // Pronto pago (pedido 2026-12-11, A0-261201314 $1,467.47 −4% = $1,408.77 BBVA 063893)
+  const porDesc = cuentas.filter(c => c.conDescuento && Math.abs(c.conDescuento.saldo - monto) <= TOL);
+  if (porDesc.length) return { tipo: 'descuento', cuentas: [porDesc[0]], alternativas: porDesc.length - 1 };
   const combos = _combinaciones(cuentas, monto);
   if (combos.length) {
     combos.sort((a, b) => a.length - b.length);
@@ -420,13 +423,68 @@ async function _calcularVentas({ soloNuevos }) {
  */
 async function recalcularVentaDeposito(id) {
   const VentaSugerida = require('./VentaSugerida.model');
-  const { depositos } = await sugerencias({});
+  const { depositos } = await sugerencias({ todos: true });
   const d = depositos.find(x => x.id === String(id));
-  if (!d) return null; // ya se identificó o no tiene cliente probable
+  if (!d) return null; // ya se identificó
+  const liquidacion = _liquidacionLigadas(d);
+  if (!d.candidatos?.length) return { ventaSugerida: null, liquidacion: await liquidacion };
   const { op } = await _opVenta(d, new Map());
   await VentaSugerida.bulkWrite([op]);
   const v = await VentaSugerida.findOne({ movId: d.id }).lean();
-  return _ventaParaPantalla(v, _montoPorAplicar(d));
+  return { ventaSugerida: _ventaParaPantalla(v, _montoPorAplicar(d)), liquidacion: await liquidacion };
+}
+
+/** Saldo con el descuento de pronto pago de una cuenta cruda de Kore (null si no hay). */
+function _descuentoDeCuenta(raw) {
+  const saldo = _r2(raw?.SaldoActual);
+  const calc = _r2(raw?.SaldoActualCalculado);
+  if (!(saldo > TOL) || !(calc > TOL) || calc >= saldo - TOL) return null;
+  const p = (raw.Descuentos ?? [])[0] ?? {};
+  return { saldo: calc, monto: _r2(saldo - calc), porcentaje: p.Porcentaje ?? null, politica: p.NombrePolitica ?? null };
+}
+
+/**
+ * Con qué se liquidó una cuenta según sus movimientos en Kore: pagos (abonos ABO),
+ * bonificaciones (descuento de pronto pago, SerieOrigen/Serie BON) y otros abonos (NC…).
+ */
+function _liquidacionDeCuenta(raw) {
+  let pagos = 0, bonificaciones = 0, otros = 0;
+  for (const m of raw?.Movimientos ?? []) {
+    const t = -(Number(m.Total) || 0);
+    if (t <= 0 || m.Reversion) continue;
+    if (m.SerieOrigen === 'BON' || m.Serie === 'BON') bonificaciones += t;
+    else if (m.Serie === 'ABO') pagos += t;
+    else otros += t;
+  }
+  return { total: _r2(raw?.Total), pagos: _r2(pagos), bonificaciones: _r2(bonificaciones), otros: _r2(otros), saldo: _r2(raw?.SaldoActual) };
+}
+
+/** Para un depósito ya ligado: la liquidación en Kore de cada cuenta ligada (por remisión). */
+async function _liquidacionLigadas(d) {
+  const ids = (d.yaLigado?.detalle ?? []).map(x => x.erpId).filter(Boolean);
+  if (!ids.length) return null;
+  try {
+    const { obtenerDetalleCuentasSistema } = require('../erp/kore-caja.service');
+    const raws = await obtenerDetalleCuentasSistema(ids);
+    const porId = new Map(raws.map(r => [String(r.Id), r]));
+    const out = {};
+    for (const x of d.yaLigado.detalle) { const r = porId.get(String(x.erpId)); if (r) out[x.remision] = _liquidacionDeCuenta(r); }
+    return out;
+  } catch { return null; }
+}
+
+/** Pega a cada cuenta su saldo con descuento de pronto pago (una consulta a Kore por cada 40). */
+async function _pegarDescuentos(cuentas) {
+  const ids = cuentas.map(c => c.id).filter(id => /^[0-9a-f]{24}$/i.test(String(id)));
+  if (!ids.length) return null;
+  try {
+    const { obtenerDetalleCuentasSistema } = require('../erp/kore-caja.service');
+    const porId = new Map((await obtenerDetalleCuentasSistema(ids)).map(r => [String(r.Id), r]));
+    for (const c of cuentas) c.conDescuento = _descuentoDeCuenta(porId.get(String(c.id))) ;
+    return null;
+  } catch (err) {
+    return `No se pudieron leer los descuentos de pronto pago en Kore (${err.message}).`;
+  }
 }
 
 async function _opVenta(d, porCliente) {
@@ -449,7 +507,7 @@ async function _opVenta(d, porCliente) {
       if (!aprox && m.aproximadas.length) aprox = { rfc: c.rfc, nombre: c.nombre, aproximadas: m.aproximadas };
     }
     const limpia = x => ({ id: String(x.id), remision: x.remision, factura: x.factura, fecha: x.fecha ? String(x.fecha) : null,
-      total: x.total, saldo: x.saldo, almacen: x.almacen });
+      total: x.total, saldo: x.saldo, almacen: x.almacen, conDescuento: x.conDescuento ?? null });
     const op = { updateOne: {
       filter: { movId: d.id },
       update: { $set: {
@@ -513,9 +571,11 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES }) {
   }
   const cuentas = [...vistas.values()].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
   await _pegarDepositosLigados(cuentas);
+  const avisoDesc = await _pegarDescuentos(cuentas);
+  const avisos = [fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null, avisoDesc].filter(Boolean);
   const r = { nombre: n, palabra, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
-    advertencia: fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null };
-  if (!fallidas) _cachePendientes.set(clave, { en: Date.now(), r });
+    advertencia: avisos.length ? avisos.join(' ') : null };
+  if (!avisos.length) _cachePendientes.set(clave, { en: Date.now(), r });
   return r;
 }
 
@@ -569,7 +629,7 @@ async function excel({ q, tipo, banco } = {}) {
     { header: 'Cómo cuadra', key: 'como', width: 16 },
     { header: 'Concepto', key: 'concepto', width: 70 },
   ];
-  const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos' };
+  const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago' };
   for (const d of sug.depositos) {
     const v = d.ventaSugerida;
     for (const cl of d.candidatos) {
@@ -592,4 +652,4 @@ async function excel({ q, tipo, banco } = {}) {
 }
 
 module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
-  _marcarParticipacion, _mejorCoincidencia, _yaLigado, APROX_PCT, APROX_MAX };
+  _marcarParticipacion, _mejorCoincidencia, _yaLigado, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

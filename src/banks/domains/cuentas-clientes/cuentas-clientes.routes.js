@@ -22,7 +22,7 @@ router.get('/sugerencias', authenticate, permit(PERM), asyncHandler(async (req, 
 
 // POST /api/cuentas-clientes/sugerencias/:id/recalcular — venta sugerida en vivo de un depósito (al abrirlo)
 router.post('/sugerencias/:id/recalcular', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  res.json({ ventaSugerida: await service.recalcularVentaDeposito(req.params.id) });
+  res.json(await service.recalcularVentaDeposito(req.params.id) ?? { ventaSugerida: null, liquidacion: null });
 }));
 
 // GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente

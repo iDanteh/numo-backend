@@ -156,3 +156,17 @@ test('catálogo: RFC válido y sin genéricos', () => {
   expect(_rfc('XAXX010101000')).toBeNull();
   expect(_rfc('123')).toBeNull();
 });
+
+test('clase del no identificado: variación, otros, plataforma, efectivo, cliente', () => {
+  const { clasificar } = require('./cuentas-clientes.service');
+  expect(clasificar({ concepto: 'x', deposito: 4945.14, yaLigado: { variacion: true, resta: 3.31 } }).clase).toBe('variacion');
+  expect(clasificar({ concepto: 'INTERESES GANADOS', deposito: 40.19 })).toEqual({ clase: 'otros', claseDetalle: 'Intereses del banco' });
+  expect(clasificar({ concepto: 'ABONO TRANSFERENCIA SPEI | PRUEBA', deposito: 0.01 }).clase).toBe('otros');
+  expect(clasificar({ concepto: 'Envio', deposito: 0.16 }).claseDetalle).toBe('Centavos');
+  expect(clasificar({ concepto: 'SPEI RECIBIDOCITI MEXICO / 0118820581 124 9520891SHOPIFY', deposito: 11785.82 })).toEqual({ clase: 'plataforma', claseDetalle: 'Shopify' });
+  expect(clasificar({ concepto: 'VENTA NAL. AMEX / 145092169 145092169', deposito: 2474.18 }).claseDetalle).toBe('AMEX');
+  expect(clasificar({ concepto: 'MERCADO*PAGO', deposito: 306.17 }).claseDetalle).toBe('Mercado Pago');
+  expect(clasificar({ concepto: 'Abono | Nombre del Emisor: JUAN PEREZ | Institución Emisora: Mercado Pago W', deposito: 3681 }).clase).toBe('cliente');
+  expect(clasificar({ concepto: 'Depósito de efectivo | Sucursal: 913', deposito: 50000, candidatos: [] })).toEqual({ clase: 'efectivo', claseDetalle: 'Ventanilla' });
+  expect(clasificar({ concepto: 'SPEI RECIBIDOBANORTE / 0164678724 072 0261002pago', deposito: 11564.23 }).clase).toBe('cliente');
+});

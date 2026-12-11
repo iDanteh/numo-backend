@@ -243,6 +243,19 @@ async function sugerencias({ banco, todos = false } = {}) {
     if (candidatos.length) lista.push(_fila(m, null, candidatos)); else sinDatoFinal.push(m);
   }
   lista.sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
+  const todosLos = [...lista, ...otros, ...sinDatoFinal.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))];
+  // Clase (2026-12-11, sin tocar Bancos): con variación / efectivo / plataforma / otros / cliente.
+  for (const d of todosLos) Object.assign(d, clasificar(d));
+  await _pegarFichasEfectivo(todosLos.filter(d => d.clase === 'efectivo'));
+  const porClase = {};
+  for (const d of todosLos) {
+    const c = (porClase[d.clase] ??= { n: 0, monto: 0 });
+    c.n++; c.monto = _r2(c.monto + d.deposito);
+  }
+  // Vista normal: los que tienen cliente probable y los ya clasificados (no son de un cliente
+  // o ya están ligados con variación). "Ver todos" agrega los que no traen dato ni historial.
+  const visibles = todosLos.filter(d => todos || d.candidatos.length || d.clase !== 'cliente')
+    .sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
   return {
     resumen: {
       noIdentificados: movs.length,
@@ -251,12 +264,65 @@ async function sugerencias({ banco, todos = false } = {}) {
       montoConSugerencia: _r2(lista.reduce((s, x) => s + x.deposito, 0)),
       conVenta: lista.filter(x => x.ventaSugerida?.tipo).length,
       ventasCalculadasEn: lista.map(x => x.ventaSugerida?.calculadoEn).filter(Boolean).sort().pop() ?? null,
+      porClase,
     },
-    depositos: todos
-      ? [...lista, ...otros, ...sinDatoFinal.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))]
-        .sort((a, b) => new Date(b.fecha) - new Date(a.fecha))
-      : lista,
+    depositos: visibles,
   };
+}
+
+const RE_EFECTIVO = /EFECTIVO|PRACTIC/i;
+const PLATAFORMAS = [['Shopify', /SHOPIFY/i], ['Stripe', /STRIPE/i], ['AMEX', /\bAMEX\b/i], ['Mercado Pago', /MERCADO\s*\*\s*PAGO/i]];
+
+/**
+ * Qué es el depósito, para no perseguir como "cliente" lo que no lo es (2026-12-11):
+ * - variacion: ya ligado en Bancos y solo sobran ≤ $50 (centavos/redondeo).
+ * - otros: intereses del banco, transferencias de prueba, centavos (< $1).
+ * - plataforma: liquidación de Shopify / Stripe / AMEX / Mercado Pago (no es un cliente pagando).
+ * - efectivo: depósito en efectivo (ventanilla o practicaja), normalmente de una sucursal.
+ * - cliente: lo demás.
+ */
+function clasificar(d) {
+  const t = String(d.concepto ?? '');
+  if (d.yaLigado?.variacion) return { clase: 'variacion', claseDetalle: `sobran ${d.yaLigado.resta.toFixed(2)}` };
+  if (/INTERESES/i.test(t)) return { clase: 'otros', claseDetalle: 'Intereses del banco' };
+  if (/PRUEBA/i.test(t)) return { clase: 'otros', claseDetalle: 'Transferencia de prueba' };
+  if ((d.deposito ?? 0) < 1) return { clase: 'otros', claseDetalle: 'Centavos' };
+  const p = PLATAFORMAS.find(([, re]) => re.test(t));
+  // Mercado Pago como banco del cliente (Banamex "Institución Emisora: Mercado Pago" con nombre) sí es cliente.
+  if (p && !(p[0] === 'Mercado Pago' && /Nombre del Emisor/i.test(t))) return { clase: 'plataforma', claseDetalle: p[0] };
+  if (RE_EFECTIVO.test(t) && !d.candidatos?.length) return { clase: 'efectivo', claseDetalle: /PRACTIC/i.test(t) ? 'Practicaja' : 'Ventanilla' };
+  return { clase: 'cliente', claseDetalle: null };
+}
+
+const _dia = f => new Date(new Date(f).getTime() - 6 * 3600000).toISOString().slice(0, 10);
+
+/**
+ * Para cada depósito en efectivo: fichas de efectivo vigentes de los 7 días previos (la
+ * sucursal deposita al día siguiente o después) y si alguna cuadra con el depósito o con la
+ * suma de los depósitos en efectivo de ese día en ese banco.
+ */
+async function _pegarFichasEfectivo(efectivo) {
+  if (!efectivo.length) return;
+  const FichaEfectivo = require('../reportes-por-facturar/FichaEfectivo.model');
+  const dias = efectivo.map(d => _dia(d.fecha)).sort();
+  const desde = new Date(new Date(dias[0]).getTime() - 7 * 86400000).toISOString().slice(0, 10);
+  const fichas = await FichaEfectivo.find({ estado: 'vigente', fechaFin: { $gte: desde, $lte: dias[dias.length - 1] } })
+    .select('folio sucursal fechaFin totales.totalEntregar bancos').lean();
+  const sumaDia = new Map();
+  for (const d of efectivo) { const k = `${d.banco}|${_dia(d.fecha)}`; sumaDia.set(k, _r2((sumaDia.get(k) ?? 0) + d.deposito)); }
+  for (const d of efectivo) {
+    const dia = _dia(d.fecha);
+    const min = new Date(new Date(dia).getTime() - 7 * 86400000).toISOString().slice(0, 10);
+    const suma = sumaDia.get(`${d.banco}|${dia}`);
+    const cerca = fichas.filter(f => f.fechaFin >= min && f.fechaFin <= dia).map(f => {
+      const total = _r2(f.totales?.totalEntregar);
+      const enBanco = (f.bancos ?? []).find(b => b.banco === d.banco && b.importe != null);
+      const objetivo = enBanco ? _r2(enBanco.importe) : total;
+      return { folio: f.folio, sucursal: f.sucursal, dia: f.fechaFin, total, objetivo,
+        cuadra: Math.abs(objetivo - d.deposito) <= 1 ? 'deposito' : (Math.abs(objetivo - suma) <= 1 ? 'suma_dia' : null) };
+    }).sort((a, b) => (b.cuadra ? 1 : 0) - (a.cuadra ? 1 : 0) || b.dia.localeCompare(a.dia));
+    d.efectivo = { sumaDia: suma, fichas: cerca.slice(0, 4) };
+  }
 }
 
 let _seriesCfdi = null;
@@ -461,6 +527,7 @@ async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
   let { depositos } = await sugerencias({});
+  depositos = depositos.filter(d => d.candidatos.length);
   if (soloNuevos) depositos = depositos.filter(d => !d.ventaSugerida);
   const porCliente = new Map(); // nombre → pendientes (una consulta a Kore por cliente)
   const ops = [];
@@ -689,7 +756,8 @@ async function excel({ q, tipo, banco } = {}) {
   ws2.columns = [
     { header: 'Fecha', key: 'fecha', width: 12, style: { numFmt: FECHA } }, { header: 'Banco', key: 'banco', width: 11 },
     { header: 'Folio', key: 'folio', width: 14 }, { header: 'Autorización', key: 'aut', width: 14 },
-    { header: 'Depósito', key: 'dep', width: 14, style: { numFmt: MONEDA } }, { header: 'Tipo', key: 'tipo', width: 16 },
+    { header: 'Depósito', key: 'dep', width: 14, style: { numFmt: MONEDA } }, { header: 'Clase', key: 'clase', width: 22 },
+    { header: 'Tipo', key: 'tipo', width: 16 },
     { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 30 }, { header: 'Cliente probable', key: 'nombre', width: 42 },
     { header: 'RFC', key: 'rfc', width: 15 }, { header: '% de los pagos de la cuenta', key: 'part', width: 12 },
     { header: 'Pagos desde la cuenta', key: 'pagos', width: 10 }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
@@ -698,11 +766,20 @@ async function excel({ q, tipo, banco } = {}) {
     { header: 'Concepto', key: 'concepto', width: 70 },
   ];
   const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago' };
+  const CLASE = { variacion: 'Con variación', efectivo: 'Efectivo', plataforma: 'Plataforma', otros: 'Otros (no es cliente)', cliente: 'Cliente' };
   for (const d of sug.depositos) {
     const v = d.ventaSugerida;
+    const clase = `${CLASE[d.clase] ?? ''}${d.claseDetalle ? ` · ${d.claseDetalle}` : ''}`;
+    if (!d.candidatos.length) {
+      ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
+        tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : '', valor: d.huella?.valor ?? '', concepto: d.concepto,
+        venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}` : '') });
+      continue;
+    }
     for (const cl of d.candidatos) {
-      const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito,
-        tipo: ETQ[d.huella.tipo] ?? d.huella.tipo, valor: d.huella.valor, nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion / 100,
+      const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
+        tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : (cl.deFolio ? 'Folio en concepto' : ''), valor: d.huella?.valor ?? cl.deFolio ?? '',
+        nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion != null ? cl.participacion / 100 : null,
         pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
         venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')
           : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `≈ ${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ') : ''),
@@ -720,4 +797,4 @@ async function excel({ q, tipo, banco } = {}) {
 }
 
 module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
-  _marcarParticipacion, _mejorCoincidencia, _yaLigado, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };
+  _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

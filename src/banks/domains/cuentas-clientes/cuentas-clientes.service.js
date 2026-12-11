@@ -263,7 +263,8 @@ async function sugerencias({ banco, todos = false } = {}) {
       conSugerencia: lista.length,
       montoConSugerencia: _r2(lista.reduce((s, x) => s + x.deposito, 0)),
       conVenta: lista.filter(x => x.ventaSugerida?.tipo).length,
-      ventasCalculadasEn: lista.map(x => x.ventaSugerida?.calculadoEn).filter(Boolean).sort().pop() ?? null,
+      // Por número, no .sort() (ordenaba "Thu Dec 10…" después de "Fri Dec 11…" y daba una hora vieja).
+      ventasCalculadasEn: _masReciente(lista.map(x => x.ventaSugerida?.calculadoEn)),
       porClase,
     },
     depositos: visibles,
@@ -582,6 +583,12 @@ function _mejorCoincidencia(cuentas, monto) {
   return { tipo: null, cuentas: [], alternativas: 0, aproximadas: _aproximadas(cuentas, monto) };
 }
 
+/** La fecha más reciente (Date o texto ISO), o null. */
+function _masReciente(fechas) {
+  const ms = fechas.filter(Boolean).map(f => new Date(f).getTime()).filter(Number.isFinite);
+  return ms.length ? new Date(Math.max(...ms)) : null;
+}
+
 function _ventaParaPantalla(v, deposito) {
   if (!v) return null;
   if (Math.abs((v.deposito ?? 0) - deposito) > TOL) return null; // el depósito cambió: recalcular
@@ -879,5 +886,6 @@ async function excel({ q, tipo, banco } = {}) {
   return { buffer: await wb.xlsx.writeBuffer(), filename: `cuentas-y-clientes-${hoy}.xlsx` };
 }
 
-module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
+module.exports = {
+  _masReciente, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
   ventasPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

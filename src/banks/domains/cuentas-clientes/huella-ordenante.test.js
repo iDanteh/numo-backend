@@ -176,3 +176,10 @@ test('catálogo: nombres que no identifican a nadie', () => {
   for (const n of ['0 0', 'X X', 'CC C', '. .', 'X XX XX', 'AA']) expect(_nombreInvalido(n)).toBe(true);
   for (const n of ['SR JESUS', 'JOSE MANUEL GARCIA', 'ALTURATH']) expect(_nombreInvalido(n)).toBe(false);
 });
+
+test('hora de cálculo: la más reciente por fecha, no por texto', () => {
+  const { _masReciente } = require('./cuentas-clientes.service');
+  const r = _masReciente([new Date('2026-12-10T23:15:40Z'), null, new Date('2026-12-11T18:26:41Z'), '2026-12-09T10:00:00Z']);
+  expect(r.toISOString()).toBe('2026-12-11T18:26:41.000Z');
+  expect(_masReciente([null, undefined])).toBeNull();
+});

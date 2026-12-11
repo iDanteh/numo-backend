@@ -51,6 +51,29 @@ router.get('/catalogo', authenticate, permit(PERM), asyncHandler(async (_req, re
   res.json(await catalogo.estado());
 }));
 
+// GET /api/cuentas-clientes/catalogo/clientes?q=&pagina= — buscador del catálogo
+router.get('/catalogo/clientes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json(await catalogo.buscar({ q: req.query.q, pagina: req.query.pagina, limite: req.query.limite }));
+}));
+
+// GET /api/cuentas-clientes/catalogo/duplicados/resumen — cuántos posibles duplicados de cada tipo
+router.get('/catalogo/duplicados/resumen', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
+  res.json(await catalogo.resumenDuplicados());
+}));
+
+// GET /api/cuentas-clientes/catalogo/duplicados/excel — todos los posibles duplicados en Excel
+router.get('/catalogo/duplicados/excel', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
+  const { buffer, filename } = await catalogo.excelDuplicados();
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(Buffer.from(buffer));
+}));
+
+// GET /api/cuentas-clientes/catalogo/duplicados?tipo=rfc|nombre|rfc_distinto|invalidos&q=&pagina=
+router.get('/catalogo/duplicados', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json(await catalogo.duplicados({ tipo: req.query.tipo, q: req.query.q, pagina: req.query.pagina, limite: req.query.limite }));
+}));
+
 // POST /api/cuentas-clientes/catalogo (archivo) — reemplaza el catálogo con el Excel de clientes de Kore
 router.post('/catalogo', authenticate, permit(PERM), upload.single('archivo'), asyncHandler(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No se envió el Excel' });

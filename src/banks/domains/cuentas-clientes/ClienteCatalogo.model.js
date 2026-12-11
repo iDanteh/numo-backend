@@ -13,6 +13,10 @@ const clienteSchema = new mongoose.Schema({
   nombre:   { type: String, required: true },
   rfc:      { type: String, default: null, index: true },
   palabras: { type: [String], index: true }, // nombre normalizado, sin palabras vacías
+  // Para duplicados (2026-12-11): palabras EN ORDEN (al revés es otra persona: DAVID GARCIA
+  // MARTINEZ ≠ DAVID MARTINEZ GARCIA) y nombres basura ("0 0", "X X", "CC C").
+  clave:    { type: String, index: true },
+  nombreInvalido: { type: Boolean, default: false, index: true },
 }, { collection: 'clientes_catalogo', versionKey: false });
 
 const cargaSchema = new mongoose.Schema({

@@ -179,6 +179,27 @@ async function obtenerCuentasKore(koreToken, ids) {
   }));
 }
 
+// Detalle crudo de cuentas por id con el token del sistema (no el del cajero):
+// Descuentos[] de pronto pago, SaldoActualCalculado (saldo con el descuento) y
+// Movimientos[] (abonos ABO, bonificaciones BON). Solo lectura; de 40 en 40 ids.
+// Usado por Reportes › Cuentas y clientes (2026-12-11).
+async function obtenerDetalleCuentasSistema(ids) {
+  const lista = [...new Set((ids ?? []).filter(Boolean).map(String))];
+  if (!lista.length) return [];
+  const base = await obtenerCajaBaseUrl();
+  const token = await _tokenEstatico();
+  const out = [];
+  for (let i = 0; i < lista.length; i += 40) {
+    const r = await axios.get(`${base}/cuentas`, {
+      params: { ids: lista.slice(i, i + 40).join(',') },
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 15000,
+    });
+    out.push(...(r.data?.Data?.cuentas ?? []));
+  }
+  return out;
+}
+
 // Transferencias internas entre cajas (sucursal → gerente, ver bitácora del
 // endpoint) — GET /transferencias/reportes/buscar. Solo trae los datos crudos
 // de Kore, sin ninguna lógica de matching/estatus/ficha contra BankMovement
@@ -468,6 +489,7 @@ module.exports = {
   obtenerTokenKore,
   obtenerSesionCaja,
   obtenerCuentasKore,
+  obtenerDetalleCuentasSistema,
   buscarTransferenciasCajas,
   buscarTransaccionesNetpay,
   listarBancos,

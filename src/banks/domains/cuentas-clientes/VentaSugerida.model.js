@@ -12,6 +12,8 @@ const mongoose = require('mongoose');
 const cuentaSchema = new mongoose.Schema({
   id: String, remision: String, factura: String, fecha: String,
   total: Number, saldo: Number, almacen: String,
+  // Pronto pago vigente en Kore: saldo con el descuento (SaldoActualCalculado) y de cuánto es
+  conDescuento: { type: new mongoose.Schema({ saldo: Number, monto: Number, porcentaje: Number, politica: String }, { _id: false }), default: null },
 }, { _id: false });
 
 const ventaSugeridaSchema = new mongoose.Schema({
@@ -20,8 +22,9 @@ const ventaSugeridaSchema = new mongoose.Schema({
   rfc:       { type: String, default: null },
   nombre:    { type: String, default: null },
   // 'saldo' = una cuenta cuyo saldo cuadra · 'total' = una cuyo total cuadra ·
-  // 'suma' = varias cuentas cuyos saldos suman el depósito · null = ninguna cuadra
-  tipo:      { type: String, enum: ['saldo', 'total', 'suma', null], default: null },
+  // 'suma' = varias cuentas cuyos saldos suman el depósito · 'descuento' = una cuyo saldo con
+  // el descuento de pronto pago cuadra · null = ninguna cuadra
+  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', null], default: null },
   cuentas:   { type: [cuentaSchema], default: [] },
   // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (≤ 10 %, máx. $2,000),
   // de la más cercana a la más lejana, con la diferencia (depósito − saldo).

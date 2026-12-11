@@ -38,7 +38,9 @@ async function cargarExcel(buffer, { por = null, archivo = null } = {}) {
       if (!nombre) nombre = [col.razon_social, col.apellido_p, col.apellido_m].filter(Boolean).map(v).join(' ');
       nombre = nombre.replace(/\s+/g, ' ').trim();
       if (!nombre) continue;
-      filas.push({ kid: v(col.id) || null, nombre, rfc: col.rfc ? _rfc(v(col.rfc)) : null, palabras: [...new Set(_palabras(nombre))] });
+      const ps = _palabras(nombre);
+      filas.push({ kid: v(col.id) || null, nombre, rfc: col.rfc ? _rfc(v(col.rfc)) : null, palabras: [...new Set(ps)],
+        clave: ps.join(' '), nombreInvalido: _nombreInvalido(nombre) });
     }
     break; // solo la primera hoja
   }
@@ -48,6 +50,115 @@ async function cargarExcel(buffer, { por = null, archivo = null } = {}) {
   const carga = await CatalogoCarga.create({ en: new Date(), por, archivo, total: filas.length });
   _cacheEmisor.clear();
   return { total: filas.length, conRfc: filas.filter(f => f.rfc).length, en: carga.en };
+}
+
+/** Nombre que no identifica a nadie: menos de 4 letras, una letra repetida o puras palabras de 1–2 letras. */
+function _nombreInvalido(nombre) {
+  const letras = _norm(nombre).replace(/[^A-Z]/g, '');
+  const ps = _palabras(nombre);
+  return letras.length < 4 || /^(.)\1*$/.test(letras) || !ps.length || ps.every(p => p.length <= 2);
+}
+
+const _esc = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Buscador del catálogo: por RFC (exacto o inicio), id de Kore, o palabras del nombre. */
+async function buscar({ q = '', pagina = 1, limite = 50 } = {}) {
+  const t = String(q).trim();
+  let filtro = {};
+  if (t) {
+    const T = t.toUpperCase();
+    const ps = _palabras(t);
+    filtro = { $or: [
+      { rfc: new RegExp(`^${_esc(T)}`) },
+      { kid: t },
+      ...(ps.length ? [{ palabras: { $all: ps.map(p => new RegExp(`^${_esc(p)}`)) } }] : []),
+    ] };
+  }
+  const lim = Math.min(Number(limite) || 50, 200);
+  const skip = (Math.max(Number(pagina) || 1, 1) - 1) * lim;
+  const [total, clientes] = await Promise.all([
+    ClienteCatalogo.countDocuments(filtro),
+    ClienteCatalogo.find(filtro).sort({ nombre: 1 }).skip(skip).limit(lim).select('kid nombre rfc nombreInvalido -_id').lean(),
+  ]);
+  return { total, pagina: Math.max(Number(pagina) || 1, 1), limite: lim, clientes };
+}
+
+const TIPOS_DUP = ['rfc', 'nombre', 'rfc_distinto', 'invalidos'];
+
+function _pipelineDup(tipo) {
+  if (tipo === 'rfc') {
+    return [{ $match: { rfc: { $ne: null } } },
+      { $group: { _id: '$rfc', n: { $sum: 1 }, clientes: { $push: { kid: '$kid', nombre: '$nombre', rfc: '$rfc' } } } },
+      { $match: { n: { $gt: 1 } } }];
+  }
+  return [{ $match: { nombreInvalido: { $ne: true }, clave: { $nin: [null, ''] } } },
+    { $group: { _id: '$clave', n: { $sum: 1 }, rfcs: { $addToSet: '$rfc' }, clientes: { $push: { kid: '$kid', nombre: '$nombre', rfc: '$rfc' } } } },
+    { $match: { n: { $gt: 1 } } },
+    { $addFields: { nRfc: { $size: { $filter: { input: '$rfcs', cond: { $ne: ['$$this', null] } } } } } },
+    { $match: tipo === 'rfc_distinto' ? { nRfc: { $gte: 2 } } : { nRfc: { $lte: 1 } } }];
+}
+
+/**
+ * Posibles duplicados del catálogo:
+ * - rfc: mismo RFC en varios clientes (duplicado, o sucursales/dependencias de la misma razón social).
+ * - nombre: mismo nombre (palabras en orden) y a lo más un RFC → probablemente el mismo cliente dado de alta varias veces.
+ * - rfc_distinto: mismo nombre con RFCs distintos → homónimos o un RFC mal capturado (p. ej. 1 por I).
+ * - invalidos: nombres que no identifican a nadie ("0 0", "X X").
+ */
+async function duplicados({ tipo = 'rfc', q = '', pagina = 1, limite = 50 } = {}) {
+  if (!TIPOS_DUP.includes(tipo)) throw new BadRequestError('Tipo de duplicado no válido');
+  const lim = Math.min(Number(limite) || 50, 500);
+  const skip = (Math.max(Number(pagina) || 1, 1) - 1) * lim;
+  if (tipo === 'invalidos') {
+    const f = { nombreInvalido: true };
+    const [total, clientes] = await Promise.all([ClienteCatalogo.countDocuments(f),
+      ClienteCatalogo.find(f).sort({ nombre: 1 }).skip(skip).limit(lim).select('kid nombre rfc -_id').lean()]);
+    return { tipo, total, grupos: [{ clave: 'Nombres no válidos', n: total, clientes }] };
+  }
+  const t = _norm(q);
+  const filtroQ = t ? [{ $match: { $or: [{ _id: new RegExp(_esc(t)) }, { 'clientes.nombre': new RegExp(_esc(t), 'i') }] } }] : [];
+  const [r] = await ClienteCatalogo.aggregate([..._pipelineDup(tipo), ...filtroQ, { $sort: { n: -1, _id: 1 } },
+    { $facet: { total: [{ $count: 'n' }], clientes: [{ $group: { _id: null, n: { $sum: '$n' } } }],
+      grupos: [{ $skip: skip }, { $limit: lim }, { $project: { _id: 0, clave: '$_id', n: 1, clientes: 1 } }] } }]).allowDiskUse(true);
+  return { tipo, total: r?.total[0]?.n ?? 0, clientes: r?.clientes[0]?.n ?? 0, grupos: r?.grupos ?? [] };
+}
+
+/** Cuántos grupos (y clientes) hay de cada tipo de duplicado. */
+async function resumenDuplicados() {
+  const out = {};
+  for (const tipo of ['rfc', 'nombre', 'rfc_distinto']) {
+    const [r] = await ClienteCatalogo.aggregate([..._pipelineDup(tipo), { $group: { _id: null, grupos: { $sum: 1 }, clientes: { $sum: '$n' } } }]).allowDiskUse(true);
+    out[tipo] = { grupos: r?.grupos ?? 0, clientes: r?.clientes ?? 0 };
+  }
+  const inv = await ClienteCatalogo.countDocuments({ nombreInvalido: true });
+  out.invalidos = { grupos: inv ? 1 : 0, clientes: inv };
+  return out;
+}
+
+/** Excel con todos los posibles duplicados (una hoja por tipo). */
+async function excelDuplicados() {
+  const ExcelJS = require('exceljs');
+  const wb = new ExcelJS.Workbook();
+  const hojas = { rfc: 'Mismo RFC', nombre: 'Mismo nombre', rfc_distinto: 'Nombre con RFC distinto', invalidos: 'Nombres no válidos' };
+  for (const [tipo, titulo] of Object.entries(hojas)) {
+    const ws = wb.addWorksheet(titulo);
+    ws.columns = [{ header: 'Grupo', key: 'g', width: 8 }, { header: 'Repetido', key: 'clave', width: 40 }, { header: 'Veces', key: 'n', width: 8 },
+      { header: 'Id Kore', key: 'kid', width: 28 }, { header: 'Nombre', key: 'nombre', width: 50 }, { header: 'RFC', key: 'rfc', width: 16 }];
+    const { grupos } = await duplicados({ tipo, limite: tipo === 'invalidos' ? 100000 : 500, pagina: 1 });
+    let g = 0;
+    // Hasta 500 grupos por hoja (los más repetidos primero); en la pantalla se pueden ver todos.
+    for (const gr of grupos) {
+      g++;
+      for (const c of gr.clientes) {
+        const row = ws.addRow({ g, clave: gr.clave, n: gr.n, kid: c.kid, nombre: c.nombre, rfc: c.rfc ?? '' });
+        if (g % 2 === 0) row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+      }
+    }
+    ws.getRow(1).font = { bold: true };
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+  }
+  const hoy = new Date().toISOString().slice(0, 10);
+  return { buffer: await wb.xlsx.writeBuffer(), filename: `catalogo-clientes-duplicados-${hoy}.xlsx` };
 }
 
 async function estado() {
@@ -80,4 +191,4 @@ async function clientesPorEmisor(emisor) {
   return res;
 }
 
-module.exports = { cargarExcel, estado, clientesPorEmisor, _rfc };
+module.exports = { cargarExcel, estado, clientesPorEmisor, buscar, duplicados, resumenDuplicados, excelDuplicados, _rfc, _nombreInvalido };

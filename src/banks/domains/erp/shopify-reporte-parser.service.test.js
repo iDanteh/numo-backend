@@ -212,6 +212,44 @@ describe('parseShopifyReporte — consistencia de Payout Date dentro de un mismo
   });
 });
 
+describe('parseShopifyReporte — celda numérica corrupta (Amount/Fee/Net)', () => {
+  test('Amount con texto no numérico (no vacío): rechaza el archivo con BadRequestError, nunca sigue con 0', async () => {
+    const buffer = _csvDesdeFilas(HEADER_COMPLETO, [
+      _filaCompleta({ Amount: 'no-es-un-numero', Order: '#1' }),
+    ]);
+
+    await expect(parseShopifyReporte(buffer)).rejects.toThrow(/Amount/);
+  });
+
+  test('Fee con texto no numérico (no vacío): rechaza el archivo con BadRequestError', async () => {
+    const buffer = _csvDesdeFilas(HEADER_COMPLETO, [
+      _filaCompleta({ Fee: 'N/D', Order: '#1' }),
+    ]);
+
+    await expect(parseShopifyReporte(buffer)).rejects.toThrow(/Fee/);
+  });
+
+  test('Net con texto no numérico (no vacío): rechaza el archivo con BadRequestError', async () => {
+    const buffer = _csvDesdeFilas(HEADER_COMPLETO, [
+      _filaCompleta({ Net: '#¡ERROR!', Order: '#1' }),
+    ]);
+
+    await expect(parseShopifyReporte(buffer)).rejects.toThrow(/Net/);
+  });
+
+  test('celda VACÍA (no corrupta) sigue tratándose como 0, sin error', async () => {
+    const buffer = _csvDesdeFilas(HEADER_COMPLETO, [
+      _filaCompleta({
+        Amount: '0', Fee: '', Net: '', Order: '#1',
+      }),
+    ]);
+
+    const { payouts } = await parseShopifyReporte(buffer);
+    expect(payouts[0].items[0].fee).toBe(0);
+    expect(payouts[0].items[0].net).toBe(0);
+  });
+});
+
 describe('huella — sha256 canónico de items[]', () => {
   function item(overrides = {}) {
     return {
@@ -247,5 +285,24 @@ describe('huella — sha256 canónico de items[]', () => {
     const a = [item({ order: '#1' }), item({ order: '#2' })];
     const b = [item({ order: '#2' }), item({ order: '#1' })];
     expect(huella(a)).toBe(huella(b));
+  });
+
+  // Bug real: la clave de ordenamiento `${order}|${transactionDate}|${amount}` empata cuando
+  // dos filas comparten order+fecha+monto pero difieren en fee/net/cardBrand/checkout — el
+  // sort estable de Array deja el empate resuelto por POSICIÓN ORIGINAL en el CSV, justo lo
+  // que huella() necesita evitar (misma huella sin importar el orden de filas en el archivo).
+  test('empate order+fecha+amount con fee/net distintos: huella() da el mismo hash sin importar el orden de entrada', () => {
+    const base = {
+      order: '#1',
+      transactionDate: new Date('2026-11-10T00:00:00.000Z'),
+      amount: 100,
+    };
+    const itemA = item({ ...base, fee: 5, net: 95, cardBrand: 'visa', checkout: '#111' });
+    const itemB = item({ ...base, fee: 3, net: 97, cardBrand: 'mastercard', checkout: '#222' });
+
+    const entradaUno = [itemA, itemB];
+    const entradaDos = [itemB, itemA];
+
+    expect(huella(entradaUno)).toBe(huella(entradaDos));
   });
 });

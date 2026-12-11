@@ -40,10 +40,21 @@ function _estaVacio(raw) {
   return raw === null || raw === undefined || String(raw).trim() === '';
 }
 
-function _numero(raw) {
+// `contexto` (fila/columna) solo se usa para el mensaje de error — una celda genuinamente
+// vacía siempre vale 0 sin error (comportamiento legítimo, no es el bug). Una celda NO vacía
+// pero no-parseable (texto corrupto) nunca sigue silenciosamente con 0 — contaminaría
+// montoBruto/feeTotal/montoNeto sin dejar rastro — se rechaza el archivo entero.
+function _numero(raw, contexto) {
   if (typeof raw === 'number') return raw;
-  const n = parseFloat(String(raw ?? '0').replace(/,/g, ''));
-  return Number.isFinite(n) ? n : 0;
+  if (_estaVacio(raw)) return 0;
+  const n = parseFloat(String(raw).replace(/,/g, ''));
+  if (Number.isFinite(n)) return n;
+  if (contexto) {
+    throw new BadRequestError(
+      `La fila ${contexto.fila} del CSV tiene un valor no numérico en la columna "${contexto.columna}": "${raw}".`,
+    );
+  }
+  return 0;
 }
 
 // 'YYYY-MM-DD' (Payout Date, Available On) -> medianoche UTC. A diferencia de
@@ -113,6 +124,7 @@ async function _leerFilas(buffer) {
       obj[nombre] = _valorCelda(cell);
     });
     if (!huboCelda) continue; // fila en blanco (ej. salto de línea al final del archivo)
+    obj.__row = r; // número de fila real del CSV, solo para mensajes de error (_numero)
     filas.push(obj);
   }
   return filas;
@@ -122,19 +134,20 @@ async function _leerFilas(buffer) {
 // (design.md "Model `ShopifyReporte`" -> items[]). El cálculo de Fee/Net ocurre acá, por
 // fila, antes de cualquier agrupación.
 function _itemDesdeFila(fila) {
-  const amount = _numero(fila['Amount']);
+  const _ctx = (columna) => ({ fila: fila.__row, columna });
+  const amount = _numero(fila['Amount'], _ctx('Amount'));
 
   const feeVacio = _estaVacio(fila['Fee']);
   const feeEstimado = feeVacio && amount > 0;
   const fee = feeVacio
     ? (amount > 0 ? _redondear2(FEE_ESTIMADO_FIJO + FEE_ESTIMADO_PCT * amount) : 0)
-    : _numero(fila['Fee']);
+    : _numero(fila['Fee'], _ctx('Fee'));
 
   // design.md "Net blank -> amount - fee, usando el fee estimado donde aplique" — el Net
   // YA presente en el archivo NUNCA se recalcula, sin importar si el fee fue estimado o no
   // (spec.md "matching amount is unaffected").
   const netVacio = _estaVacio(fila['Net']);
-  const net = netVacio ? _redondear2(amount - fee) : _numero(fila['Net']);
+  const net = netVacio ? _redondear2(amount - fee) : _numero(fila['Net'], _ctx('Net'));
 
   return {
     transactionDate: _parseFechaHora(fila['Transaction Date']),
@@ -152,14 +165,37 @@ function _itemDesdeFila(fila) {
   };
 }
 
+// Clave de orden TOTAL — mismos campos exactos que el canon de huella() (ver abajo). Dos
+// items distintos en CUALQUIER campo persistible producen claves distintas; dos items
+// idénticos en todos esos campos son indistinguibles para el hash de cualquier forma
+// (tanto da cuál quede primero). A diferencia de la clave anterior (solo
+// order+transactionDate+amount), esto evita que un empate en esos 3 campos (p.ej. dos filas
+// del mismo order/fecha/monto con fee/net/cardBrand/checkout distintos) se resuelva por
+// POSICIÓN ORIGINAL en el CSV — ya no depende del orden estable de Array.sort.
+function _claveOrdenTotal(i) {
+  return JSON.stringify([
+    i.transactionDate ? i.transactionDate.toISOString() : null,
+    i.type,
+    i.order,
+    i.cardBrand,
+    i.availableOn ? i.availableOn.toISOString() : null,
+    i.amount,
+    i.fee,
+    i.feeEstimado,
+    i.net,
+    i.checkout,
+    i.paymentMethod,
+    i.currency,
+  ]);
+}
+
 // Orden determinístico de items[] antes de hashear/persistir — independiente del orden en
 // que las filas aparecen en el archivo (dos exports del mismo payout con filas reordenadas
 // deben producir la MISMA huella).
 function _ordenarItems(items) {
-  const clave = (i) => `${i.order ?? ''}|${i.transactionDate ? i.transactionDate.toISOString() : ''}|${i.amount}`;
   return [...items].sort((a, b) => {
-    const ka = clave(a);
-    const kb = clave(b);
+    const ka = _claveOrdenTotal(a);
+    const kb = _claveOrdenTotal(b);
     return ka < kb ? -1 : (ka > kb ? 1 : 0);
   });
 }

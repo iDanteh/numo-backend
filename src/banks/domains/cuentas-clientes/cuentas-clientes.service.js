@@ -295,6 +295,89 @@ function clasificar(d) {
 }
 
 const _dia = f => new Date(new Date(f).getTime() - 6 * 3600000).toISOString().slice(0, 10);
+const _sumaDias = (dia, n) => new Date(Date.parse(`${dia}T12:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+
+// Ventas en línea en Kore (mismo criterio que la póliza "VENTAS SHOPIFY", 2026-11-06): el
+// cliente de Kore dice por qué plataforma se cobró. Palabra = la que Kore busca en el nombre.
+const CLIENTE_PLATAFORMA = {
+  Shopify: { cliente: 'MOSTRADOR ECOMMERCE CLIENTE', palabra: 'ECOMMERCE', procesador: 'Shopify Payments' },
+  Stripe:  { cliente: 'CLIENTE MOSTRADOR SHOPIFY', palabra: 'SHOPIFY', procesador: 'Stripe' },
+};
+const DIAS_PLATAFORMA = 10;
+const COMISION_MAX = 0.06;
+const _cachePlataforma = new Map();
+
+/**
+ * Para un depósito de Shopify / Stripe: las ventas en línea de Kore de los 10 días previos,
+ * por día, y los tramos de días seguidos cuya venta, menos la comisión (0–6 %), da el depósito.
+ * La plataforma deposita la suma de varios días ya sin su comisión, así que no cuadra exacto.
+ */
+async function ventasPlataforma(id) {
+  const { depositos } = await sugerencias({ todos: true });
+  const d = depositos.find(x => x.id === String(id));
+  const cfg = d && d.clase === 'plataforma' ? CLIENTE_PLATAFORMA[d.claseDetalle] : null;
+  if (!cfg) return null;
+  const dia = _dia(d.fecha);
+  const desde = _sumaDias(dia, -DIAS_PLATAFORMA);
+  const clave = `${cfg.palabra}|${desde}|${dia}`;
+  let raw = _cachePlataforma.get(clave);
+  if (!raw || Date.now() - raw.en > TTL_PENDIENTES) {
+    const { sincronizarCuentasPendientes } = require('../erp/erp-sync.service');
+    const r = await sincronizarCuentasPendientes({ fechaDesde: `${desde}T00:00:00-06:00`, fechaHasta: `${dia}T23:59:59-06:00`, nombrePersona: cfg.palabra });
+    raw = { en: Date.now(), cuentas: r.raw ?? [] };
+    _cachePlataforma.set(clave, raw);
+  }
+  const porDia = new Map();
+  const ventas = [];
+  for (const c of raw.cuentas) {
+    if (String(c.nombrePersona ?? '').trim().replace(/\s+/g, ' ').toUpperCase() !== cfg.cliente) continue;
+    if (!c.fechaCreacion) continue;
+    const k = _dia(c.fechaCreacion);
+    ventas.push({ remision: c.serieExterna && c.folioExterno ? `${c.serieExterna}-${c.folioExterno}` : null,
+      dia: k, total: _r2(c.total), saldo: _r2(c.saldoActual), almacen: c.almacen ?? null });
+    const x = porDia.get(k) ?? { dia: k, ventas: 0, total: 0 };
+    x.ventas++; x.total = _r2(x.total + (Number(c.total) || 0));
+    porDia.set(k, x);
+  }
+  const dias = [...porDia.values()].sort((a, b) => a.dia.localeCompare(b.dia));
+  const tramos = [];
+  for (let i = 0; i < dias.length; i++) {
+    let suma = 0, ventas = 0;
+    for (let j = i; j < dias.length && j < i + 5; j++) {
+      suma = _r2(suma + dias[j].total); ventas += dias[j].ventas;
+      if (dias[j].dia > dia) break;
+      const comision = suma > 0 ? (suma - d.deposito) / suma : null;
+      if (comision != null && comision >= -0.001 && comision <= COMISION_MAX) {
+        tramos.push({ desde: dias[i].dia, hasta: dias[j].dia, ventas, total: suma, comision: _r2(suma - d.deposito), pct: Math.round(comision * 10000) / 100 });
+      }
+    }
+  }
+  tramos.sort((a, b) => a.pct - b.pct);
+  // Ventas sueltas (1 a 3) cuyo total menos la comisión da el depósito: la plataforma paga por
+  // pedido, no el día completo (el cliente de Kore también tiene ventas con otras formas de pago).
+  const xs = ventas.filter(v => v.total >= d.deposito * 0.3 && v.total <= d.deposito / (1 - COMISION_MAX) + TOL)
+    .sort((a, b) => b.dia.localeCompare(a.dia)).slice(0, 60);
+  const combos = [];
+  const prueba = sel => {
+    const total = _r2(sel.reduce((s2, v) => s2 + v.total, 0));
+    const pct = total > 0 ? (total - d.deposito) / total : -1;
+    if (pct >= -0.0005 && pct <= COMISION_MAX) combos.push({ ventas: sel, total, comision: _r2(total - d.deposito), pct: Math.round(pct * 10000) / 100 });
+  };
+  for (let i = 0; i < xs.length; i++) {
+    prueba([xs[i]]);
+    for (let j = i + 1; j < xs.length; j++) {
+      if (xs[i].total + xs[j].total > d.deposito / (1 - COMISION_MAX) + TOL) continue;
+      prueba([xs[i], xs[j]]);
+      for (let k = j + 1; k < xs.length && combos.length < 400; k++) {
+        if (xs[i].total + xs[j].total + xs[k].total > d.deposito / (1 - COMISION_MAX) + TOL) continue;
+        prueba([xs[i], xs[j], xs[k]]);
+      }
+    }
+  }
+  combos.sort((a, b) => a.ventas.length - b.ventas.length || a.pct - b.pct);
+  return { plataforma: d.claseDetalle, procesador: cfg.procesador, clienteKore: cfg.cliente, desde, hasta: dia, dias,
+    tramos: tramos.slice(0, 5), porVenta: combos.slice(0, 5), opcionesPorVenta: combos.length };
+}
 
 /**
  * Para cada depósito en efectivo: fichas de efectivo vigentes de los 7 días previos (la
@@ -797,4 +880,4 @@ async function excel({ q, tipo, banco } = {}) {
 }
 
 module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
-  _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };
+  ventasPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

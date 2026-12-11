@@ -56,6 +56,11 @@ router.get('/catalogo/clientes', authenticate, permit(PERM), asyncHandler(async 
   res.json(await catalogo.buscar({ q: req.query.q, pagina: req.query.pagina, limite: req.query.limite }));
 }));
 
+// GET /api/cuentas-clientes/catalogo/ficha?kid=&rfc=&nombre= — información de un cliente
+router.get('/catalogo/ficha', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json(await catalogo.fichaCliente({ kid: req.query.kid, rfc: req.query.rfc, nombre: req.query.nombre }));
+}));
+
 // GET /api/cuentas-clientes/catalogo/duplicados/resumen — cuántos posibles duplicados de cada tipo
 router.get('/catalogo/duplicados/resumen', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
   res.json(await catalogo.resumenDuplicados());

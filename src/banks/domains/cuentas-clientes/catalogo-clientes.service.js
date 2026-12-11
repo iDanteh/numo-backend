@@ -161,6 +161,101 @@ async function excelDuplicados() {
   return { buffer: await wb.xlsx.writeBuffer(), filename: `catalogo-clientes-duplicados-${hoy}.xlsx` };
 }
 
+const _r2 = n => Math.round((Number(n) || 0) * 100) / 100;
+
+/**
+ * Ficha de un cliente (clic en el catálogo, 2026-12-11): datos del catálogo y sus posibles
+ * duplicados, cuentas/CLABEs que le han pagado, facturas emitidas a su RFC en NUMO y
+ * depósitos no identificados que se le sugieren. Solo lectura. Las facturas con saldo en
+ * Kore se piden aparte (GET /pendientes) porque tardan.
+ */
+async function fichaCliente({ kid, rfc, nombre } = {}) {
+  const SEL = 'kid nombre rfc clave nombreInvalido -_id';
+  let cli = kid ? await ClienteCatalogo.findOne({ kid: String(kid) }).select(SEL).lean() : null;
+  // Abierto por RFC o nombre (no desde el catálogo): se toma su registro del catálogo si existe.
+  if (!cli && _rfc(rfc)) cli = await ClienteCatalogo.findOne({ rfc: _rfc(rfc) }).select(SEL).lean();
+  if (!cli && nombre && !_rfc(rfc)) {
+    const ps = _palabras(String(nombre));
+    if (ps.length) cli = await ClienteCatalogo.findOne({ clave: ps.join(' ') }).select(SEL).lean();
+  }
+  const R = _rfc(cli?.rfc ?? rfc);
+  const nom = cli?.nombre ?? (nombre ? String(nombre).trim() : null);
+  if (!cli && !R && !nom) throw new BadRequestError('Falta el cliente');
+  if (!cli) cli = { kid: null, nombre: nom, rfc: R, nombreInvalido: nom ? _nombreInvalido(nom) : false };
+  const clave = cli.clave ?? (nom ? _palabras(nom).join(' ') : null);
+
+  const OrdenanteCliente = require('./OrdenanteCliente.model');
+  const VentaSugerida = require('./VentaSugerida.model');
+  const CFDI = require('../../../visor/models/CFDI');
+
+  const [mismoRfc, mismoNombre, cuentas, cfdis, sugeridos] = await Promise.all([
+    R ? ClienteCatalogo.find({ rfc: R }).select('kid nombre rfc -_id').limit(50).lean() : [],
+    clave && !cli.nombreInvalido ? ClienteCatalogo.find({ clave }).select('kid nombre rfc -_id').limit(50).lean() : [],
+    R ? OrdenanteCliente.find({ rfc: R }).sort({ ultimoPago: -1 }).limit(50)
+      .select('clave tipo valor banco depositos total primerPago ultimoPago facturas -_id').lean() : [],
+    R ? CFDI.find({ 'receptor.rfc': R, isActive: { $ne: false }, uuid: { $not: /^SINUUID/ } })
+      .sort({ fecha: -1 }).limit(400)
+      .select('uuid source serie folio fecha total tipoDeComprobante metodoPago formaPago erpStatus satStatus receptor.nombre -_id').lean() : [],
+    VentaSugerida.find(R ? { rfc: R } : { nombre: nom }).sort({ calculadoEn: -1 }).limit(30)
+      .select('movId deposito tipo cuentas.remision calculadoEn -_id').lean(),
+  ]);
+
+  // Una factura puede venir de ERP y de SAT: una sola, prefiriendo la de ERP.
+  const porUuid = new Map();
+  for (const c of cfdis) {
+    const u = String(c.uuid).toUpperCase();
+    const prev = porUuid.get(u);
+    if (!prev || (prev.source !== 'ERP' && c.source === 'ERP')) porUuid.set(u, { ...c, satStatus: c.satStatus ?? prev?.satStatus });
+  }
+  const facturas = [...porUuid.values()].sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
+  const vigente = f => !['Cancelado', 'Deshabilitado', 'Cancelacion Pendiente'].includes(f.erpStatus) && f.satStatus !== 'Cancelado';
+  const porAnio = new Map();
+  for (const f of facturas) {
+    if (!vigente(f) || f.tipoDeComprobante !== 'I') continue;
+    const a = new Date(f.fecha).getFullYear();
+    const x = porAnio.get(a) ?? { anio: a, facturas: 0, total: 0 };
+    x.facturas++; x.total = _r2(x.total + (f.total || 0));
+    porAnio.set(a, x);
+  }
+
+  // Depósitos sugeridos: solo los que siguen sin identificar.
+  let depositos = [];
+  if (sugeridos.length) {
+    const BankMovement = require('../banks/BankMovement.model');
+    const movs = await BankMovement.find({ _id: { $in: sugeridos.map(s => s.movId) }, isActive: { $ne: false } })
+      .select('banco fecha deposito status erpLinks.folioFiscal').lean();
+    const sinLigar = new Map(movs.filter(m => !(m.erpLinks ?? []).length).map(m => [String(m._id), m]));
+    depositos = sugeridos.filter(s => sinLigar.has(String(s.movId))).map(s => {
+      const m = sinLigar.get(String(s.movId));
+      return { id: String(s.movId), banco: m.banco, fecha: m.fecha, deposito: m.deposito, tipo: s.tipo ?? null,
+        remisiones: (s.cuentas ?? []).map(c => c.remision).filter(Boolean) };
+    });
+  }
+
+  const nombreFacturas = facturas.find(f => f.receptor?.nombre)?.receptor?.nombre ?? null;
+  const yo = x => (cli.kid && x.kid === cli.kid);
+  return {
+    cliente: { kid: cli.kid, nombre: cli.nombre, rfc: cli.rfc ?? R, nombreInvalido: !!cli.nombreInvalido, nombreEnFacturas: nombreFacturas },
+    duplicados: {
+      mismoRfc: mismoRfc.filter(x => !yo(x)),
+      mismoNombre: mismoNombre.filter(x => !yo(x) && !(R && x.rfc === R)),
+    },
+    cuentas: cuentas.map(c => ({ ...c, total: _r2(c.total), facturas: (c.facturas ?? []).slice(0, 5) })),
+    facturas: {
+      total: facturas.length,
+      vigentes: facturas.filter(vigente).length,
+      porAnio: [...porAnio.values()].sort((a, b) => b.anio - a.anio),
+      ultimas: facturas.slice(0, 30).map(f => ({
+        factura: f.serie && f.folio ? `${f.serie}-${f.folio}` : f.uuid, fecha: f.fecha, total: _r2(f.total),
+        tipo: f.tipoDeComprobante, metodoPago: f.metodoPago ?? null, formaPago: f.formaPago ?? null,
+        estado: f.erpStatus ?? f.satStatus ?? null, vigente: vigente(f),
+      })),
+      limitado: cfdis.length >= 400,
+    },
+    depositosSugeridos: depositos,
+  };
+}
+
 async function estado() {
   const u = await CatalogoCarga.findOne().sort({ en: -1 }).lean();
   return { total: await ClienteCatalogo.estimatedDocumentCount(), cargadoEn: u?.en ?? null, cargadoPor: u?.por ?? null, archivo: u?.archivo ?? null };
@@ -191,4 +286,4 @@ async function clientesPorEmisor(emisor) {
   return res;
 }
 
-module.exports = { cargarExcel, estado, clientesPorEmisor, buscar, duplicados, resumenDuplicados, excelDuplicados, _rfc, _nombreInvalido };
+module.exports = { cargarExcel, estado, clientesPorEmisor, buscar, fichaCliente, duplicados, resumenDuplicados, excelDuplicados, _rfc, _nombreInvalido };

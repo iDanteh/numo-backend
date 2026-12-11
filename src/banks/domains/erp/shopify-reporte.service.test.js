@@ -20,6 +20,7 @@ const { parseShopifyReporte } = require('./shopify-reporte-parser.service');
 const { ventanaFechasShopify } = require('./shopify-date-window.util');
 const { setErpIds } = require('../banks/bank.service');
 const { emitToBanco, emitToAll } = require('../../shared/socket');
+const { logger } = require('../../../shared/utils/logger');
 const { BadRequestError, NotFoundError, ConflictError } = require('../../shared/errors/AppError');
 const {
   cargarReporte, listar, obtenerDetalle, buscarCandidatos, evaluarReporte,
@@ -106,7 +107,35 @@ describe('cargarReporte', () => {
       payoutId: 'PO-1', estatus: 'discrepancia', nombreArchivoOriginal: 'export.csv',
     }));
     expect(resultado.payouts[0]).toEqual(expect.objectContaining({ payoutId: 'PO-1', estatusCarga: 'creado' }));
-    expect(resultado.resumen).toEqual({ total: 1, creados: 1, yaCargados: 0, conflictos: 0, errores: 0 });
+    expect(resultado.resumen).toEqual({
+      total: 1, creados: 1, yaCargados: 0, conflictos: 0, errores: 0,
+      creadosAutoResueltos: 1, creadosEnDiscrepancia: 0,
+    });
+  });
+
+  test('hallazgo de revisión (CRITICAL, falta de observabilidad): loguea el resumen completo de la carga, incluyendo auto-resueltos vs. en discrepancia', async () => {
+    jest.spyOn(logger, 'info').mockImplementation(() => {});
+    parseShopifyReporte.mockResolvedValue({
+      payouts: [parsedPayout({ payoutId: 'PO-1' }), parsedPayout({ payoutId: 'PO-2', huella: 'hash-2' })],
+      pendientes: { filas: [], total: 0, montoNeto: 0 },
+    });
+    ShopifyReporte.findOne.mockReturnValue(fakeQuery(null));
+    ShopifyReporte.create.mockImplementation(data => Promise.resolve(fakeReporte({ ...data, _id: `rep-${data.payoutId}` })));
+    ShopifyReporte.findById.mockImplementation(id => fakeQuery(fakeReporte({ _id: id, payoutId: id === 'rep-PO-1' ? 'PO-1' : 'PO-2' })));
+    // PO-1 tiene 1 candidato libre (auto-resuelto); PO-2 no tiene candidatos (discrepancia).
+    BankMovement.find = jest.fn()
+      .mockImplementationOnce(() => fakeFind([{ _id: 'mov-1', banco: 'BBVA', deposito: 970, erpLinks: [] }]))
+      .mockImplementationOnce(() => fakeFind([]));
+    setErpIds.mockResolvedValue({ _id: 'mov-1', banco: 'BBVA' });
+
+    const resultado = await cargarReporte(Buffer.from('x'), 'export.csv', USER);
+
+    expect(resultado.resumen).toEqual({
+      total: 2, creados: 2, yaCargados: 0, conflictos: 0, errores: 0,
+      creadosAutoResueltos: 1, creadosEnDiscrepancia: 1,
+    });
+    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('export.csv'));
+    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify(resultado.resumen)));
   });
 
   test('mismo payoutId, misma huella: ya_cargado, no crea nada', async () => {

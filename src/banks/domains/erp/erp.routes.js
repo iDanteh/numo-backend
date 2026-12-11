@@ -870,8 +870,16 @@ router.get('/netpay/reporte/by-movement/:movementId', authenticate, permit(PERMI
 // ── Shopify: conciliación de payouts (PR2, design.md "Routes") ─────────────────────────────
 // Todas gatean con banks:shopify (permiso propio, ver rbac.js). El upload es SÍNCRONO (sin
 // llamadas a Kore, CSVs chicos) — a diferencia de /netpay/reporte/upload, responde 200 directo
-// con el resultado completo de cargarReporte(), nunca 202+jobId.
+// con el resultado completo de cargarReporte(), nunca 202+jobId. Timeout extendido (mismo
+// valor que /netpay/bandeja/export, /netpay/reporte/export-lote y /netpay/reporte/:id/export,
+// ver más arriba) — mismo motivo de fondo: esta ruta también procesa una carga síncrona
+// (cargarReporte procesa cada payout del CSV secuencialmente) y no hay garantía de que el
+// archivo venga siempre chico; el incidente documentado en /netpay/reporte/upload (línea
+// ~646) mostró que sin esto el socket puede morir sin dejar rastro en los logs.
 router.post('/shopify/reporte/upload', authenticate, permit(PERMISSIONS.BANKS_SHOPIFY), uploadCsv.single('csvFile'), asyncHandler(async (req, res) => {
+  req.setTimeout(300000);
+  res.setTimeout(300000);
+
   if (!req.file) return res.status(400).json({ error: 'No se envió ningún archivo CSV' });
   const resultado = await cargarReporteShopify(req.file.buffer, req.file.originalname, req.user);
   res.json(resultado);

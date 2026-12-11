@@ -15,6 +15,7 @@ const { parseShopifyReporte } = require('./shopify-reporte-parser.service');
 const { ventanaFechasShopify } = require('./shopify-date-window.util');
 const { NotFoundError, BadRequestError, ConflictError } = require('../../shared/errors/AppError');
 const { emitToBanco, emitToAll } = require('../../shared/socket');
+const { logger } = require('../../../shared/utils/logger');
 
 const PREFIJO_ERP_ID_REPORTE = 'SHOPIFYRPT-';
 
@@ -207,7 +208,15 @@ async function cargarReporte(buffer, nombreArchivo, user) {
     yaCargados: payouts.filter(p => p.estatusCarga === 'ya_cargado').length,
     conflictos: payouts.filter(p => p.estatusCarga === 'conflicto').length,
     errores: payouts.filter(p => p.estatusCarga === 'error').length,
+    // De los "creados", cuántos evaluarReporte dejó auto-resueltos (confirmado_automatico) vs.
+    // en discrepancia (sin_candidato/multiples_candidatos/monto_no_positivo) — observabilidad
+    // explícita (hallazgo de revisión): sin esto, un regex de concepto que deje de matchear o
+    // una ventana de días hábiles mal configurada solo se nota abriendo el panel a mano.
+    creadosAutoResueltos: payouts.filter(p => p.estatusCarga === 'creado' && p.reporte?.estatus === 'confirmado_automatico').length,
+    creadosEnDiscrepancia: payouts.filter(p => p.estatusCarga === 'creado' && p.reporte?.estatus === 'discrepancia').length,
   };
+
+  logger.info(`[ShopifyReporte] carga de "${nombreArchivo}": ${JSON.stringify(resumen)}`);
 
   return { payouts, pendientes: parsed.pendientes, resumen };
 }

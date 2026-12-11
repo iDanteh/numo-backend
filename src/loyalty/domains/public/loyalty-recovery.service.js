@@ -54,12 +54,16 @@
  * loyalty-config.service.js — default 3 si nunca se configuró, 0 deshabilita
  * las vistas extra de verdad) — la vista que ya se muestra al confirmar el
  * código no cuenta contra ese número (1 vista por código + N por sesión,
- * confirmado con el usuario). Al agotarse los usos, la sesión se limpia
- * (token/usos/expiración a null) para que no se pueda reusar aunque todavía
- * esté dentro de la ventana de tiempo. La misma sesión habilita
- * `guardarEmailConsulta` (dejar un correo de contacto futuro) — eso NO
- * consume un uso ni toca `ultimaConsultaAt`/`totalConsultas`, no es "ver el
- * saldo".
+ * confirmado con el usuario). Al agotarse los usos, SOLO se bloquean más
+ * vistas (`consultaSesionUsosRestantes` queda en 0) — el token y su
+ * vencimiento NO se tocan (fix 2026-12-08, bug real en producción: limpiar la
+ * sesión entera también tumbaba `guardarEmailConsulta`/
+ * `guardarFechaNacimientoConsulta`/`guardarFotoConsulta`, que NUNCA debieron
+ * depender de los usos de vista — ver `_validarSesion`/`requiereUso` más
+ * abajo). La misma sesión habilita `guardarEmailConsulta` (dejar un correo de
+ * contacto futuro) — eso NO consume un uso ni toca
+ * `ultimaConsultaAt`/`totalConsultas`, no es "ver el saldo", y sigue
+ * funcionando con los usos en 0 mientras no haya pasado la ventana de tiempo.
  *
  * Reingreso transparente (2026-11-09, pedido explícito del usuario): el frontend NO expone
  * ningún botón "ver de nuevo" — en su lugar, persiste el token en el dispositivo (localStorage) y,
@@ -555,13 +559,21 @@ async function confirmarCodigoConsulta(telefono, codigo, ctx = {}) {
  * consume nada por sí misma (eso lo decide cada llamador: `verConsultaSesion` resta un uso,
  * `guardarEmailConsulta` no toca la sesión).
  *
+ * `requiereUso` (fix 2026-12-08, bug real en producción): solo `verConsultaSesion` necesita
+ * `consultaSesionUsosRestantes > 0` — "ver de nuevo" es la única acción limitada por
+ * `SESION_CONSULTA_USOS_MAX`. `guardarEmailConsulta`/`guardarFechaNacimientoConsulta`/
+ * `guardarFotoConsulta` nunca debieron exigir usos disponibles (no los consumen, ver sus
+ * docstrings) — antes de este fix el chequeo de usos era incondicional acá, así que agotar las
+ * vistas de "ver de nuevo" tumbaba también estas 3 acciones sin relación.
+ *
  * @param {string} telefono
  * @param {string} token
  * @param {string} tipoEvento  'ver_consulta' | 'guardar_email' — para _logFallo/auditoría.
- * @param {{ip?: string}} [ctx]
+ * @param {{ip?: string, requiereUso?: boolean}} [ctx]  `requiereUso: true` solo desde
+ *   `verConsultaSesion` — exige `consultaSesionUsosRestantes > 0` además de token+vigencia.
  * @returns {Promise<import('../../../shared/models/postgres').LoyaltyCard>}
  */
-async function _validarSesion(telefono, token, tipoEvento, { ip } = {}) {
+async function _validarSesion(telefono, token, tipoEvento, { ip, requiereUso = false } = {}) {
   const telefonoStr = String(telefono ?? '').trim();
   const tokenStr = String(token ?? '').trim();
 
@@ -586,7 +598,7 @@ async function _validarSesion(telefono, token, tipoEvento, { ip } = {}) {
     !card.consultaSesionTokenHash ||
     card.consultaSesionExpiraEn == null ||
     new Date(card.consultaSesionExpiraEn) <= new Date() ||
-    !(card.consultaSesionUsosRestantes > 0);
+    (requiereUso && !(card.consultaSesionUsosRestantes > 0));
   if (sinSesionVigente) {
     compararSesionToken(tokenStr, card.consultaSesionTokenHash || DUMMY_SESION_TOKEN_HASH);
     _logFallo(tipoEvento, 'sin sesion vigente', telefonoStr, ip);
@@ -611,9 +623,10 @@ async function _validarSesion(telefono, token, tipoEvento, { ip } = {}) {
 /**
  * "Ver de nuevo" el saldo sin pedir un código nuevo (2026-11-09) — consume uno de los
  * `consultaSesionUsosRestantes` de la sesión abierta por `confirmarCodigoConsulta`. Al llegar a
- * 0, limpia la sesión entera (no solo el contador) para que el token quede inservible aunque
- * siga dentro de la ventana de 15 min — a la 4ta vista hay que pedir un código nuevo, sin
- * excepciones.
+ * 0, deja de permitir más vistas (`_validarSesion` con `requiereUso: true` las bloquea) — a la
+ * 4ta vista hay que pedir un código nuevo, sin excepciones. El token y su vencimiento NO se
+ * tocan (fix 2026-12-08): la sesión sigue vigente para `guardarEmailConsulta`/
+ * `guardarFechaNacimientoConsulta`/`guardarFotoConsulta`, que no dependen de los usos de vista.
  *
  * @param {string} telefono
  * @param {string} token
@@ -621,27 +634,21 @@ async function _validarSesion(telefono, token, tipoEvento, { ip } = {}) {
  * @returns {Promise<{nombre: string, nivel: string, saldoPuntos: string, movimientos: object[], usosRestantes: number, nivelRango?: number, nivelTotal?: number}>}
  */
 async function verConsultaSesion(telefono, token, ctx = {}) {
-  const card = await _validarSesion(telefono, token, 'ver_consulta', ctx);
+  const card = await _validarSesion(telefono, token, 'ver_consulta', { ...ctx, requiereUso: true });
 
-  const usosRestantes = card.consultaSesionUsosRestantes - 1;
+  const usosRestantes = Math.max(card.consultaSesionUsosRestantes - 1, 0);
   const cambios = {
+    consultaSesionUsosRestantes: usosRestantes,
     ultimaConsultaAt: new Date(),
     totalConsultas:   (card.totalConsultas || 0) + 1,
   };
-  if (usosRestantes > 0) {
-    cambios.consultaSesionUsosRestantes = usosRestantes;
-  } else {
-    cambios.consultaSesionTokenHash = null;
-    cambios.consultaSesionUsosRestantes = null;
-    cambios.consultaSesionExpiraEn = null;
-  }
   await card.update(cambios);
   _registrarEvento('ver_consulta', 'exito', null, card.telefono, ctx.ip);
 
   const movimientos = await ledgerService.listarMovimientosPublicos(card.id);
   return {
     nombre: card.nombre, nivel: card.nivel, saldoPuntos: card.saldoPuntos, movimientos,
-    usosRestantes: Math.max(usosRestantes, 0),
+    usosRestantes,
     ...(await _rangoNivelParaRespuesta(card.nivel)),
     emailContacto: card.emailContacto,
     // Mismo criterio que confirmarCodigoConsulta — ver comentarios ahí.

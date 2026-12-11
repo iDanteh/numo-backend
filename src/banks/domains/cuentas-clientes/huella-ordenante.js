@@ -42,6 +42,34 @@ function extraerHuella(banco, concepto) {
   return null;
 }
 
+// Clave de banco (3 primeros dígitos de la CLABE) → nombre, para el banco de origen.
+const BANCOS_CLABE = {
+  '002': 'BANAMEX', '012': 'BBVA', '014': 'SANTANDER', '021': 'HSBC', '030': 'BAJIO', '036': 'INBURSA',
+  '044': 'SCOTIABANK', '058': 'BANREGIO', '062': 'AFIRME', '072': 'BANORTE', '127': 'AZTECA', '137': 'BANCOPPEL',
+  '638': 'NU MEXICO', '646': 'STP', '722': 'MERCADO PAGO', '728': 'SPIN BY OXXO',
+};
+
+/**
+ * Banco desde el que se hizo la transferencia (aunque el concepto no traiga la
+ * cuenta): BBVA "SPEI RECIBIDO<BANCO> / <referencia> <clave> …" (la referencia de
+ * 10 dígitos cambia en cada SPEI, no es la cuenta), Banamex "Institución Emisora:",
+ * Santander por la clave de la CLABE. Azteca "MERCADO*PAGO". null si no se sabe.
+ */
+function bancoOrigen(banco, concepto) {
+  const o = _bancoOrigen(banco, concepto);
+  return o && /^MERCADO ?PAGO/.test(o) ? 'MERCADO PAGO' : o;
+}
+
+function _bancoOrigen(banco, concepto) {
+  const t = String(concepto ?? '');
+  let m;
+  if (banco === 'BBVA' && (m = t.match(/^SPEI RECIBIDO(.+?) \/ \d+ (\d{3}) /))) return _norm(m[1]) || BANCOS_CLABE[m[2]] || null;
+  if (banco === 'Banamex' && (m = t.match(/Instituci[oó]n Emisora:\s*([^|]+)/i))) return _norm(m[1]) || null;
+  if (banco === 'Santander' && (m = t.match(/(?:^|\s)(\d{3})\d{15}\s*$/))) return BANCOS_CLABE[m[1]] || null;
+  if (/MERCADO\s*\*?\s*PAGO/i.test(t)) return 'MERCADO PAGO';
+  return null;
+}
+
 // Palabras que no distinguen a un cliente (régimen, artículos) — para comparar
 // el nombre de la factura con el de Kore y para elegir la palabra de búsqueda.
 const PALABRAS_VACIAS = new Set(['S', 'A', 'C', 'V', 'SA', 'DE', 'CV', 'SC', 'RL', 'SRL', 'SAPI', 'SAB', 'AC', 'SPR', 'Y', 'LA', 'EL', 'LOS', 'LAS', 'DEL']);
@@ -63,4 +91,4 @@ function palabraBusqueda(nombre) {
   return ps.reduce((a, b) => (b.length > a.length ? b : a));
 }
 
-module.exports = { extraerHuella, mismoCliente, palabraBusqueda, _norm };
+module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, _norm };

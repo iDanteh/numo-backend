@@ -52,6 +52,7 @@ const PERM_META = {
   'banks:erp:reversiones': { label: 'Ver bandeja de reversiones de CxC (Kore)', module: 'Bancos' },
   'banks:transferencias-caja': { label: 'Transferencias entre cajas (matching de depósitos)', module: 'Bancos' },
   'banks:netpay':        { label: 'Consultar transacciones Netpay',      module: 'Bancos' },
+  'banks:shopify':       { label: 'Conciliación de payouts de Shopify Payments', module: 'Bancos' },
   'banks:cobranza:all':  { label: 'Ver métricas de todo el equipo (dashboard Cobranza)', module: 'Bancos' },
   // Separado a propósito de banks:cobranza:all (2026-09-30, pedido explícito del usuario:
   // "todo debe estar descentralizado") — ese controla el dashboard de indicadores, este la

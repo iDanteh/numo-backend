@@ -13,7 +13,7 @@
  */
 
 const OrdenanteCliente = require('./OrdenanteCliente.model');
-const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
+const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios } = require('./huella-ordenante');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
@@ -198,27 +198,51 @@ async function sugerencias({ banco, todos = false } = {}) {
     porClave.get(r.clave).push({ rfc: r.rfc, nombre: r.nombre, depositos: r.depositos, total: r.total, primerPago: r.primerPago, ultimoPago: r.ultimoPago, facturas: r.facturas.slice(0, 10) });
   }
   const VentaSugerida = require('./VentaSugerida.model');
-  const ventas = new Map((await VentaSugerida.find({ movId: { $in: conHuella.map(x => String(x.m._id)) } }).lean()).map(v => [v.movId, v]));
+  const ventas = new Map((await VentaSugerida.find({ movId: { $in: movs.map(m => String(m._id)) } }).lean()).map(v => [v.movId, v]));
   const lista = [];
   const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
     folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m),
     bancoOrigen: bancoOrigen(m.banco, m.concepto) });
   const otros = [];
+  // Además del rastro (2026-12-11): folio de factura escrito en el concepto y, para
+  // emisores de Banamex nunca identificados, el catálogo de clientes por nombre.
+  const folios = new Map(movs.map(m => [String(m._id), extraerFolios(m.concepto)]));
+  const porFolio = await _clientesPorFolios([...folios.values()].flat());
+  const catalogo = require('./catalogo-clientes.service');
+  const sinDatoFinal = [];
+  const _conCliente = async (m, h) => {
+    const hist = porClave.get(h?.clave) ?? [];
+    if (hist.length) _marcarParticipacion(hist);
+    const rfcs = new Set(hist.map(c => c.rfc));
+    const deFolio = [];
+    for (const f of folios.get(String(m._id)) ?? []) {
+      const c = porFolio.get(f.folio);
+      if (c && !rfcs.has(c.rfc)) { rfcs.add(c.rfc); deFolio.push({ ...c, depositos: 0, total: 0, ultimoPago: null, facturas: [c.factura], principal: true }); }
+    }
+    let deCatalogo = [];
+    if (!hist.length && !deFolio.length && h?.tipo === 'emisor') {
+      deCatalogo = (await catalogo.clientesPorEmisor(h.valor).catch(() => []))
+        .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true }));
+    }
+    return [...deFolio, ...hist, ...deCatalogo];
+  };
+  const _fila = (m, h, candidatos) => ({
+    ..._base(m), huella: h ? { tipo: h.tipo, valor: h.valor } : null, candidatos,
+    ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
+  });
   for (const { m, h } of conHuella) {
-    const candidatos = porClave.get(h.clave);
-    if (!candidatos?.length) {
+    const candidatos = await _conCliente(m, h);
+    if (!candidatos.length) {
       if (todos) otros.push({ ..._base(m), huella: { tipo: h.tipo, valor: h.valor }, candidatos: [], ventaSugerida: null, motivo: 'sin_historial' });
       continue;
     }
-    _marcarParticipacion(candidatos);
-    lista.push({
-      id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
-      folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
-      yaLigado: _yaLigado(m), bancoOrigen: bancoOrigen(m.banco, m.concepto),
-      huella: { tipo: h.tipo, valor: h.valor }, candidatos,
-      ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
-    });
+    lista.push(_fila(m, h, candidatos));
   }
+  for (const m of sinDato) {
+    const candidatos = await _conCliente(m, null);
+    if (candidatos.length) lista.push(_fila(m, null, candidatos)); else sinDatoFinal.push(m);
+  }
+  lista.sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
   return {
     resumen: {
       noIdentificados: movs.length,
@@ -229,10 +253,43 @@ async function sugerencias({ banco, todos = false } = {}) {
       ventasCalculadasEn: lista.map(x => x.ventaSugerida?.calculadoEn).filter(Boolean).sort().pop() ?? null,
     },
     depositos: todos
-      ? [...lista, ...otros, ...sinDato.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))]
+      ? [...lista, ...otros, ...sinDatoFinal.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))]
         .sort((a, b) => new Date(b.fecha) - new Date(a.fecha))
       : lista,
   };
+}
+
+let _seriesCfdi = null;
+let _seriesEn = 0;
+
+/**
+ * Cliente de cada folio escrito en el concepto: la factura emitida (CFDI de ingreso) con
+ * esa serie/folio. Las facturas a público en general no dicen de quién es: se ignoran.
+ */
+async function _clientesPorFolios(lista) {
+  const out = new Map();
+  const folios = [...new Set(lista.map(x => x.folio))];
+  if (!folios.length) return out;
+  const CFDI = require('../../../visor/models/CFDI');
+  if (!_seriesCfdi || Date.now() - _seriesEn > 3600000) {
+    _seriesCfdi = (await CFDI.distinct('serie')).filter(x => /^[A-Z]0$/.test(String(x)));
+    _seriesEn = Date.now();
+  }
+  const docs = await CFDI.find({ serie: { $in: _seriesCfdi }, folio: { $in: folios }, tipoDeComprobante: 'I' })
+    .select('serie folio receptor.rfc receptor.nombre').lean();
+  const pedido = new Map(lista.map(x => [x.folio, x.serie]));
+  for (const d of docs) {
+    const rfc = d.receptor?.rfc;
+    if (!rfc || rfc === RFC_PUBLICO_GENERAL) continue;
+    const serie = pedido.get(d.folio);
+    if (serie && serie !== d.serie) continue;
+    const prev = out.get(d.folio);
+    // Sin serie y el mismo folio en otra serie con otro cliente: no se sabe cuál es.
+    if (prev && prev.rfc !== rfc) { out.set(d.folio, { ...prev, ambiguo: true }); continue; }
+    if (!prev) out.set(d.folio, { rfc, nombre: d.receptor?.nombre ?? null, factura: `${d.serie}-${d.folio}`, deFolio: `${d.serie}-${d.folio}` });
+  }
+  for (const [k, v] of out) if (v.ambiguo) out.delete(k);
+  return out;
 }
 
 /** Regex tolerante a acentos para una palabra ya normalizada (sin acentos, mayúsculas). */

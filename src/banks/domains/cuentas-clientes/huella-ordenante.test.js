@@ -127,3 +127,32 @@ test('pronto pago: saldo con descuento, coincidencia y liquidación (pagos vs bo
     { Serie: 'A0', Total: 2320 }, { Serie: 'ABO', Total: -2227.2 }, { Serie: 'RET', SerieOrigen: 'BON', Total: -92.8 }] }))
     .toEqual({ total: 2320, pagos: 2227.2, bonificaciones: 92.8, otros: 0, saldo: 0 });
 });
+
+test('folios en el concepto: 9 dígitos con año y mes, con o sin serie; cotizaciones de 6 no', () => {
+  const { extraerFolios } = require('./huella-ordenante');
+  expect(extraerFolios('Abono | Concepto del Pago: 260912926 | Nombre del Emisor: X')).toEqual([{ serie: null, folio: '260912926' }]);
+  expect(extraerFolios('SPEI RECIBIDOBANORTE / 0116430517 072 0261208A0261202542')).toEqual([{ serie: 'A0', folio: '261202542' }]);
+  expect(extraerFolios('pago facts 260608436 608256')).toEqual([{ serie: null, folio: '260608436' }]);
+  expect(extraerFolios('COT D0 427479')).toEqual([]);
+  expect(extraerFolios('SPEI RECIBIDOBANORTE / 0194823518 072 0051226C0 433321')).toEqual([]);
+  expect(extraerFolios('Referencia Numérica: 2707260 | 0119253737')).toEqual([]);
+});
+
+test('emisor de Banamex contra el catálogo (cortado a 30 caracteres, nombre al revés)', () => {
+  const { coincideEmisor, palabrasEmisor } = require('./huella-ordenante');
+  expect(coincideEmisor('ALTA TECNOLOGIA EN EQUIPO MEDI', 'ALTA TECNOLOGIA EN EQUIPO MEDICO ISAGEI')).toBe(true);
+  expect(coincideEmisor('PEREZ GOMEZ ANA LUISA', 'ANA LUISA PEREZ GOMEZ')).toBe(true);
+  expect(coincideEmisor('ANA LUISA,PEREZ/GOMEZ', 'ANA LUISA PEREZ GOMEZ')).toBe(true);
+  expect(coincideEmisor('TEXTILES DEL NORTE SA DE', 'TEXTILES DEL SUR')).toBe(false);
+  expect(coincideEmisor('ORLANDO FLORES FLORES', 'ORLANDO FLORES HERNANDEZ')).toBe(false);
+  expect(coincideEmisor('DELFINO CASTELLANOS CASTELLANO', 'DELFINO JESUS ORDAZ CASTELLANOS')).toBe(false);
+  expect(coincideEmisor('DELFINO CASTELLANOS CASTELLANO', 'DELFINO CASTELLANOS CASTELLANOS')).toBe(true);
+  expect(palabrasEmisor('ALTA TECNOLOGIA EN EQUIPO MEDI')).toEqual(['TECNOLOGIA', 'EQUIPO']);
+});
+
+test('catálogo: RFC válido y sin genéricos', () => {
+  const { _rfc } = require('./catalogo-clientes.service');
+  expect(_rfc(' sadj8103094h2 ')).toBe('SADJ8103094H2');
+  expect(_rfc('XAXX010101000')).toBeNull();
+  expect(_rfc('123')).toBeNull();
+});

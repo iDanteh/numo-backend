@@ -170,3 +170,9 @@ test('clase del no identificado: variación, otros, plataforma, efectivo, client
   expect(clasificar({ concepto: 'Depósito de efectivo | Sucursal: 913', deposito: 50000, candidatos: [] })).toEqual({ clase: 'efectivo', claseDetalle: 'Ventanilla' });
   expect(clasificar({ concepto: 'SPEI RECIBIDOBANORTE / 0164678724 072 0261002pago', deposito: 11564.23 }).clase).toBe('cliente');
 });
+
+test('catálogo: nombres que no identifican a nadie', () => {
+  const { _nombreInvalido } = require('./catalogo-clientes.service');
+  for (const n of ['0 0', 'X X', 'CC C', '. .', 'X XX XX', 'AA']) expect(_nombreInvalido(n)).toBe(true);
+  for (const n of ['SR JESUS', 'JOSE MANUEL GARCIA', 'ALTURATH']) expect(_nombreInvalido(n)).toBe(false);
+});

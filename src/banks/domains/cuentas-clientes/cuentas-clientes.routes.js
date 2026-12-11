@@ -4,7 +4,18 @@
 const express = require('express');
 const { authenticate, permit } = require('../../shared/middleware/auth.real');
 const { asyncHandler }         = require('../../shared/middleware/error-handler');
+const multer                   = require('multer');
 const service                  = require('./cuentas-clientes.service');
+const catalogo                 = require('./catalogo-clientes.service');
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits:  { fileSize: 40 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok = /\.xlsx$/i.test(file.originalname);
+    cb(ok ? null : new Error('Solo se acepta Excel .xlsx'), ok);
+  },
+});
 
 const router = express.Router();
 const PERM = 'reportes:cuentas-clientes';
@@ -28,6 +39,17 @@ router.post('/sugerencias/:id/recalcular', authenticate, permit(PERM), asyncHand
 // GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente
 router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
   res.json(await service.pendientesCliente({ nombre: req.query.nombre, guardado: req.query.guardado === '1' }));
+}));
+
+// GET /api/cuentas-clientes/catalogo — cuántos clientes tiene el catálogo y cuándo se cargó
+router.get('/catalogo', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
+  res.json(await catalogo.estado());
+}));
+
+// POST /api/cuentas-clientes/catalogo (archivo) — reemplaza el catálogo con el Excel de clientes de Kore
+router.post('/catalogo', authenticate, permit(PERM), upload.single('archivo'), asyncHandler(async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No se envió el Excel' });
+  res.json(await catalogo.cargarExcel(req.file.buffer, { por: req.user?.nombre ?? null, archivo: req.file.originalname }));
 }));
 
 // GET /api/cuentas-clientes/historial?clave= — todos los depósitos de esa cuenta (ligados o no)

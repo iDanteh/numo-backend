@@ -27,7 +27,7 @@ router.post('/sugerencias/:id/recalcular', authenticate, permit(PERM), asyncHand
 
 // GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente
 router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  res.json(await service.pendientesCliente({ nombre: req.query.nombre }));
+  res.json(await service.pendientesCliente({ nombre: req.query.nombre, guardado: req.query.guardado === '1' }));
 }));
 
 // GET /api/cuentas-clientes/historial?clave= — todos los depósitos de esa cuenta (ligados o no)

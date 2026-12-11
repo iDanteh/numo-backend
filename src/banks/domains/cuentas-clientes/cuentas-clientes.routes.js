@@ -36,6 +36,11 @@ router.post('/sugerencias/:id/recalcular', authenticate, permit(PERM), asyncHand
   res.json(await service.recalcularVentaDeposito(req.params.id) ?? { ventaSugerida: null, liquidacion: null });
 }));
 
+// GET /api/cuentas-clientes/sugerencias/:id/plataforma — ventas en línea de Kore (Shopify/Stripe) de los días previos
+router.get('/sugerencias/:id/plataforma', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json(await service.ventasPlataforma(req.params.id));
+}));
+
 // GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente
 router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
   res.json(await service.pendientesCliente({ nombre: req.query.nombre, guardado: req.query.guardado === '1' }));

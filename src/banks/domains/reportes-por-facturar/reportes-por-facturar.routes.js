@@ -165,6 +165,16 @@ router.post('/fichas/guardadas/:id/actualizar-anexo', authenticate, permit(PERM_
   res.json(await fichasGuardadas.actualizarAnexo({ rfc: req.body?.rfc, id: req.params.id }));
 }));
 
+// POST /api/reportes-por-facturar/fichas/guardadas/:id/actualizar { rfc } — solo administrador (2026-12-10):
+// recalcula la ficha con los datos actuales, mismo folio, y guarda quién la actualizó.
+router.post('/fichas/guardadas/:id/actualizar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  const rfc = req.body?.rfc;
+  const ficha = await fichasGuardadas.obtener({ rfc, id: req.params.id });
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.has(Number(ficha.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
+  res.json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.actualizar({ rfc, id: req.params.id }, req.user)));
+}));
+
 // POST /api/reportes-por-facturar/fichas/guardadas/:id/cancelar { rfc, motivo } — solo administrador
 router.post('/fichas/guardadas/:id/cancelar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   const { rfc, motivo } = req.body ?? {};

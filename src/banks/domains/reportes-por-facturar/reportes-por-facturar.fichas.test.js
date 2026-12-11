@@ -449,3 +449,19 @@ test('_contadoFacturado: sucursal junta con factura individual sí cuenta', () =
   expect(filas[0].contadoFacturadoEfectivo).toBe(1248.26);
   expect(detalle.map(d => d.recibi)).toEqual(['contadoFacturadoEfectivo', 'recibidoMostrador', 'recibidoOtrasSucursales']);
 });
+
+test('_juntaPpdACobranza: sucursal junta con factura individual PPD va a Cobranza, no a Contado facturado', () => {
+  const filas = [{ serie: 'A0', dia: '2026-12-09', recibidoMostrador: 1000, recibidoCobranza: 50 }];
+  const ppd = (d, v) => Object.defineProperty(d, '_facturaPpd', { value: v, enumerable: false });
+  const detalle = [
+    ppd({ serie: 'A0', dia: '2026-12-09', concepto: 'cobroOtraSucursal', recibi: 'recibidoMostrador', remision: 'I0-261100446', factura: 'I0-261100241', esGlobal: false, importe: 496.59 }, true),
+    ppd({ serie: 'A0', dia: '2026-12-09', concepto: 'cobroOtraSucursal', recibi: 'recibidoMostrador', remision: 'I0-261200003', factura: 'I0-261200000', esGlobal: false, importe: 200 }, false),
+    ppd({ serie: 'A0', dia: '2026-12-09', concepto: 'cobroOtraSucursal', recibi: 'recibidoOtrasSucursales', remision: 'B0-1', factura: 'B0-2', esGlobal: false, importe: 70 }, true),
+  ];
+  fichas._juntaPpdACobranza({ filas, detalle });
+  fichas._contadoFacturado({ filas, detalle });
+  expect(detalle.map(d => d.recibi)).toEqual(['recibidoCobranza', 'contadoFacturadoEfectivo', 'recibidoOtrasSucursales']);
+  expect(filas[0].recibidoMostrador).toBe(503.41);
+  expect(filas[0].recibidoCobranza).toBe(546.59);
+  expect(filas[0].contadoFacturadoEfectivo).toBe(200);
+});

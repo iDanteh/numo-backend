@@ -124,6 +124,24 @@ jest.mock('./netpay-reporte-export.service', () => ({
 // (netpay-comision.service.test.js).
 jest.mock('./netpay-comision.service', () => ({ obtenerVariacionComisiones: jest.fn() }));
 
+// Shopify: conciliación de payouts (PR2) — límite de I/O real de las nuevas rutas.
+// shopify-reporte.service tiene sus propios tests unitarios (shopify-reporte.service.test.js);
+// acá solo se cubre el cableado HTTP (multer .csv, permisos, params, códigos de respuesta) —
+// mismo criterio que netpay-reporte.service arriba. init() de shopify-reporte-revert.service
+// se mockea (registra un hook en bank.service.js, sin I/O real que probar acá).
+jest.mock('./shopify-reporte.service', () => ({
+  cargarReporte:      jest.fn(),
+  listar:             jest.fn(),
+  obtenerDetalle:     jest.fn(),
+  buscarCandidatos:   jest.fn(),
+  evaluarReporte:     jest.fn(),
+  resolverReporte:    jest.fn(),
+  rechazarReporte:    jest.fn(),
+  eliminarReporte:    jest.fn(),
+  restaurarReporte:   jest.fn(),
+}));
+jest.mock('./shopify-reporte-revert.service', () => ({ init: jest.fn() }));
+
 // netpay-matching-v2 (Fase 3, route wiring): GET /netpay/bandeja pasa a leer directamente
 // los buckets YA persistidos (NetpayMatch) — ya no llama a Kore en vivo (design.md API
 // table: "Modified: reads persisted buckets only, no call to Kore"). Mismo criterio de mock
@@ -168,6 +186,12 @@ const {
 } = require('./netpay-reporte.service');
 const { generarExcelReporteNetpay, generarExcelReportesNetpay } = require('./netpay-reporte-export.service');
 const { obtenerVariacionComisiones } = require('./netpay-comision.service');
+const {
+  cargarReporte: cargarReporteShopify, listar: listarShopify, obtenerDetalle: obtenerDetalleShopify,
+  buscarCandidatos: buscarCandidatosShopify, evaluarReporte: evaluarReporteShopify,
+  resolverReporte: resolverReporteShopify, rechazarReporte: rechazarReporteShopify,
+  eliminarReporte: eliminarReporteShopify, restaurarReporte: restaurarReporteShopify,
+} = require('./shopify-reporte.service');
 const NetpayMatch = require('./NetpayMatch.model');
 const { evaluarRango } = require('./netpay-evaluacion.service');
 const {
@@ -3515,5 +3539,291 @@ describe('GET /netpay/reporte/by-movement/:movementId', () => {
       .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_NETPAY]));
 
     expect(res.status).toBe(404);
+  });
+});
+
+// ── Shopify: conciliación de payouts (PR2) ──────────────────────────────────────────────────
+// design.md "Routes": todas gatean con PERMISSIONS.BANKS_SHOPIFY. El upload es SÍNCRONO (sin
+// llamadas a Kore, CSVs chicos) — a diferencia de /netpay/reporte/upload, responde 200 directo
+// con el resultado de cargarReporte(), nunca 202+jobId.
+describe('/shopify/reporte/* — requiere banks:shopify', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test.each([
+    ['post', '/shopify/reporte/upload'],
+    ['get', '/shopify/reporte'],
+    ['get', '/shopify/reporte/r1'],
+    ['get', '/shopify/reporte/r1/candidatos'],
+    ['post', '/shopify/reporte/r1/reevaluar'],
+    ['post', '/shopify/reporte/r1/resolver'],
+    ['post', '/shopify/reporte/r1/descartar'],
+    ['post', '/shopify/reporte/r1/eliminar'],
+    ['post', '/shopify/reporte/r1/restaurar'],
+  ])('%s %s responde 403 sin banks:shopify', async (metodo, ruta) => {
+    const res = await request(app)[metodo](ruta).set('x-test-permissions', JSON.stringify([]));
+    expect(res.status).toBe(403);
+  });
+});
+
+describe('POST /shopify/reporte/upload', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('sin archivo adjunto: 400', async () => {
+    const res = await request(app)
+      .post('/shopify/reporte/upload')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(400);
+    expect(cargarReporteShopify).not.toHaveBeenCalled();
+  });
+
+  test('archivo con extensión no permitida (.xlsx): rechazado por el fileFilter de multer', async () => {
+    const res = await request(app)
+      .post('/shopify/reporte/upload')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]))
+      .attach('csvFile', Buffer.from('dummy'), 'reporte.xlsx');
+
+    expect(res.status).toBe(500);
+    expect(cargarReporteShopify).not.toHaveBeenCalled();
+  });
+
+  // Síncrono (design.md "Upload": "sync 200") — a diferencia de Netpay, responde 200 con el
+  // resultado completo de cargarReporte(), nunca 202+jobId (sin Kore de por medio, CSV chico).
+  test('archivo .csv válido: llama a cargarReporte con el buffer/nombre/usuario y responde 200 con el resultado', async () => {
+    cargarReporteShopify.mockResolvedValue({
+      payouts: [{ payoutId: 'PO-1', estatusCarga: 'creado' }],
+      pendientes: { filas: [], total: 0, montoNeto: 0 },
+      resumen: { total: 1, creados: 1, yaCargados: 0, conflictos: 0, errores: 0 },
+    });
+
+    const res = await request(app)
+      .post('/shopify/reporte/upload')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]))
+      .attach('csvFile', Buffer.from('dummy'), 'payment_transactions_export.csv');
+
+    expect(res.status).toBe(200);
+    expect(cargarReporteShopify).toHaveBeenCalledTimes(1);
+    const [buffer, nombreArchivo, user] = cargarReporteShopify.mock.calls[0];
+    expect(Buffer.isBuffer(buffer)).toBe(true);
+    expect(nombreArchivo).toBe('payment_transactions_export.csv');
+    expect(user._id).toBe('user-test');
+    expect(res.body.resumen).toEqual({ total: 1, creados: 1, yaCargados: 0, conflictos: 0, errores: 0 });
+  });
+
+  test('el archivo no se puede leer: propaga el status code tal cual (ej. 400 de un CSV sin columnas requeridas)', async () => {
+    const { BadRequestError } = require('../../shared/errors/AppError');
+    cargarReporteShopify.mockRejectedValue(new BadRequestError('El archivo CSV no tiene las columnas requeridas'));
+
+    const res = await request(app)
+      .post('/shopify/reporte/upload')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]))
+      .attach('csvFile', Buffer.from('dummy'), 'payment_transactions_export.csv');
+
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('GET /shopify/reporte', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('pasa estatus/incluirEliminados al service y devuelve el resultado tal cual', async () => {
+    listarShopify.mockResolvedValue({ reportes: [{ _id: 'r1' }] });
+
+    const res = await request(app)
+      .get('/shopify/reporte')
+      .query({ estatus: 'discrepancia' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(listarShopify).toHaveBeenCalledWith(expect.objectContaining({ estatus: 'discrepancia', incluirEliminados: false }));
+    expect(res.body).toEqual({ reportes: [{ _id: 'r1' }] });
+  });
+});
+
+describe('GET /shopify/reporte/:id', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('200: devuelve el detalle', async () => {
+    obtenerDetalleShopify.mockResolvedValue({ reporte: { _id: 'r1', payoutId: 'PO-1' } });
+
+    const res = await request(app)
+      .get('/shopify/reporte/r1')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(obtenerDetalleShopify).toHaveBeenCalledWith('r1');
+    expect(res.body).toEqual({ reporte: { _id: 'r1', payoutId: 'PO-1' } });
+  });
+
+  test('404 legible cuando no existe', async () => {
+    const { NotFoundError } = require('../../shared/errors/AppError');
+    obtenerDetalleShopify.mockRejectedValue(new NotFoundError('Reporte Shopify'));
+
+    const res = await request(app)
+      .get('/shopify/reporte/r-inexistente')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('GET /shopify/reporte/:id/candidatos', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('pasa modo=ventana al service', async () => {
+    buscarCandidatosShopify.mockResolvedValue({ candidatos: [] });
+
+    const res = await request(app)
+      .get('/shopify/reporte/r1/candidatos')
+      .query({ modo: 'ventana' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(buscarCandidatosShopify).toHaveBeenCalledWith('r1', 'ventana');
+  });
+});
+
+describe('POST /shopify/reporte/:id/reevaluar', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('re-dispara evaluarReporte', async () => {
+    evaluarReporteShopify.mockResolvedValue({ reporte: { _id: 'r1', estatus: 'discrepancia' }, candidatos: [] });
+
+    const res = await request(app)
+      .post('/shopify/reporte/r1/reevaluar')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(evaluarReporteShopify).toHaveBeenCalledWith('r1');
+  });
+});
+
+describe('POST /shopify/reporte/:id/resolver', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use(router);
+  });
+
+  test('pasa justificacion/movementIds y devuelve el resultado', async () => {
+    resolverReporteShopify.mockResolvedValue({ reporte: { _id: 'r1', estatus: 'resuelto_manual' }, movimientos: [] });
+
+    const res = await request(app)
+      .post('/shopify/reporte/r1/resolver')
+      .send({ justificacion: 'confirmado a mano', movementIds: ['mov-1'] })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(resolverReporteShopify).toHaveBeenCalledWith(
+      'r1', { justificacion: 'confirmado a mano', movementIds: ['mov-1'] }, expect.objectContaining({ _id: 'user-test' }),
+    );
+  });
+
+  test('propaga 400 cuando el service rechaza por falta de justificación', async () => {
+    const { BadRequestError } = require('../../shared/errors/AppError');
+    resolverReporteShopify.mockRejectedValue(new BadRequestError('Se requiere una justificación.'));
+
+    const res = await request(app)
+      .post('/shopify/reporte/r1/resolver')
+      .send({})
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('POST /shopify/reporte/:id/descartar', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use(router);
+  });
+
+  test('pasa motivo y devuelve el resultado', async () => {
+    rechazarReporteShopify.mockResolvedValue({ reporte: { _id: 'r1', estatus: 'rechazado' } });
+
+    const res = await request(app)
+      .post('/shopify/reporte/r1/descartar')
+      .send({ motivo: 'depósito duplicado' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(rechazarReporteShopify).toHaveBeenCalledWith('r1', { motivo: 'depósito duplicado' }, expect.objectContaining({ _id: 'user-test' }));
+  });
+});
+
+describe('POST /shopify/reporte/:id/eliminar y /restaurar', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use(router);
+  });
+
+  test('eliminar: pasa motivo y usuario', async () => {
+    eliminarReporteShopify.mockResolvedValue({ reporte: { _id: 'r1', eliminado: true } });
+
+    const res = await request(app)
+      .post('/shopify/reporte/r1/eliminar')
+      .send({ motivo: 'duplicado' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(eliminarReporteShopify).toHaveBeenCalledWith('r1', 'duplicado', expect.objectContaining({ _id: 'user-test' }));
+  });
+
+  test('restaurar: no requiere body', async () => {
+    restaurarReporteShopify.mockResolvedValue({ reporte: { _id: 'r1', eliminado: false } });
+
+    const res = await request(app)
+      .post('/shopify/reporte/r1/restaurar')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_SHOPIFY]));
+
+    expect(res.status).toBe(200);
+    expect(restaurarReporteShopify).toHaveBeenCalledWith('r1');
   });
 });

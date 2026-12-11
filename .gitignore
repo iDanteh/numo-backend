@@ -14,3 +14,7 @@ logs/errors.log
 coverage/
 .atl/
 graphify-out
+
+# Estados de cuenta reales (PDF) usados SOLO localmente por el test opt-in de
+# tasks.md 3.14 (ESTADO_CUENTA_REAL_DIR) — nunca deben commitearse.
+**/estado-cuenta-pdf/__fixtures__/*.pdf

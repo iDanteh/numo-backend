@@ -1,0 +1,115 @@
+'use strict';
+
+// Formatos de concepto de cada banco (datos inventados, misma forma que los reales).
+const { extraerHuella, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
+
+test('BBVA pago de tercero: cuenta BNET de 10 dígitos', () => {
+  expect(extraerHuella('BBVA', 'PAGO CUENTA DE TERCERO / 0012345678 BNET 0123456789 A0260300001'))
+    .toEqual({ tipo: 'cuenta', valor: '0123456789', clave: 'BBVA-CTA:0123456789' });
+});
+
+test('Santander SPEI: CLABE de 18 dígitos al final', () => {
+  expect(extraerHuella('Santander', 'ABONO TRANSFERENCIA SPEI | pago material                            002180000000000001'))
+    .toEqual({ tipo: 'clabe', valor: '002180000000000001', clave: 'CLABE:002180000000000001' });
+});
+
+test('Banamex: nombre del emisor normalizado (comas, diagonales, acentos)', () => {
+  expect(extraerHuella('Banamex', 'Abono Interbancario | Sucursal: 870 | Referencia Numérica: 100001 | Nombre del Emisor: JUAN PÉREZ,LÓPEZ/RUIZ | Institucion: x'))
+    .toEqual({ tipo: 'emisor', valor: 'JUAN PEREZ LOPEZ RUIZ', clave: 'EMISOR:JUAN PEREZ LOPEZ RUIZ' });
+});
+
+test('sin huella: SPEI BBVA, Santander ENLACE, Azteca, efectivo', () => {
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0110000001 072 0260330Material')).toBeNull();
+  expect(extraerHuella('Santander', 'ABONO TRANSFERENCIA ENLACE | pago material')).toBeNull();
+  expect(extraerHuella('Azteca', 'Transf. a comercializadora')).toBeNull();
+  expect(extraerHuella('Santander', 'DEPOSITO EN EFECTIVO')).toBeNull();
+  expect(extraerHuella('Banamex', 'ABONO INTERBANCARIO | Concepto del Pago: PAGO PROVEEDOR | Referencia numérica: D INT 0000001')).toBeNull();
+});
+
+test('mismoCliente: ignora régimen y exige todas las palabras del nombre corto', () => {
+  expect(mismoCliente('CONSTRUCTORA EJEMPLO SA DE CV', 'CONSTRUCTORA EJEMPLO')).toBe(true);
+  expect(mismoCliente('CONSTRUCTORA EJEMPLO', 'CONSTRUCTORA OTRA')).toBe(false);
+  expect(mismoCliente('MUNICIPIO DE SAN EJEMPLO  ', 'Municipio de San Ejemplo')).toBe(true);
+});
+
+test('palabraBusqueda: la palabra más distintiva (la más larga)', () => {
+  expect(palabraBusqueda('CONSTRUCTORA EJEMPLO SA DE CV')).toBe('CONSTRUCTORA');
+  expect(palabraBusqueda('EDIFICACIONES XY')).toBe('EDIFICACIONES');
+});
+
+test('participación: el habitual es el que tiene 80 % o más de los pagos de la cuenta', () => {
+  const { _marcarParticipacion } = require('./cuentas-clientes.service');
+  const cl = _marcarParticipacion([{ rfc: 'B', depositos: 1 }, { rfc: 'A', depositos: 9 }]);
+  expect(cl.map(c => [c.rfc, c.participacion, c.principal])).toEqual([['A', 90, true], ['B', 10, false]]);
+  const parejo = _marcarParticipacion([{ rfc: 'A', depositos: 2 }, { rfc: 'B', depositos: 2 }]);
+  expect(parejo.every(c => !c.principal)).toBe(true);
+  expect(_marcarParticipacion([{ rfc: 'A', depositos: 1 }])[0].principal).toBe(true);
+});
+
+describe('venta sugerida: qué cuenta por cobrar cuadra con el depósito', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const cta = (id, total, saldo) => ({ id, total, saldo });
+
+  test('primero el saldo exacto (±5 centavos)', () => {
+    const r = _mejorCoincidencia([cta('A', 5000, 1200.03), cta('B', 1200, 1200)], 1200);
+    expect(r.tipo).toBe('saldo');
+    expect(r.cuentas.map(c => c.id)).toEqual(['A']);
+    expect(r.alternativas).toBe(1);
+  });
+
+  test('si no, el total exacto', () => {
+    const r = _mejorCoincidencia([cta('A', 900, 300), cta('B', 5000, 5000)], 900);
+    expect([r.tipo, r.cuentas[0].id]).toEqual(['total', 'A']);
+  });
+
+  test('si no, la suma de 2 a 4 saldos (la de menos facturas)', () => {
+    const r = _mejorCoincidencia([cta('A', 100, 100), cta('B', 250.5, 250.5), cta('C', 400, 400), cta('D', 999, 999)], 750.5);
+    expect(r.tipo).toBe('suma');
+    expect(r.cuentas.map(c => c.id).sort()).toEqual(['A', 'B', 'C']);
+  });
+
+  test('ninguna cuadra', () => {
+    expect(_mejorCoincidencia([cta('A', 3349.74, 3349.74), cta('B', 15167.16, 15167.16)], 3513.76).tipo).toBeNull();
+  });
+});
+
+describe('aproximadas: sin coincidencia exacta, las que se acercan (≤ 10 %, máx. $2,000)', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const cta = (id, saldo) => ({ id, total: saldo, saldo });
+
+  test('ordena por cercanía y da la diferencia', () => {
+    const r = _mejorCoincidencia([cta('A', 3349.74), cta('B', 15167.16), cta('C', 3600)], 3513.76);
+    expect(r.tipo).toBeNull();
+    expect(r.aproximadas.map(a => [a.cuenta.id, a.dif])).toEqual([['C', -86.24], ['A', 164.02]]);
+  });
+
+  test('tope de $2,000 aunque el 10 % sea mayor', () => {
+    const r = _mejorCoincidencia([cta('A', 47500), cta('B', 48500)], 50000);
+    expect(r.aproximadas.map(a => a.cuenta.id)).toEqual(['B']);
+  });
+
+  test('con coincidencia exacta no hay aproximadas', () => {
+    expect(_mejorCoincidencia([cta('A', 100)], 100).aproximadas).toBeUndefined();
+  });
+});
+
+test('depósito ya ligado en parte: lo aplicado y lo que resta', () => {
+  const { _yaLigado } = require('./cuentas-clientes.service');
+  expect(_yaLigado({ deposito: 19989.58, erpLinks: [{ serie: 'B0', folioExterno: '261101949', saldoPagado: 19982.62 }] }))
+    .toEqual({ facturas: ['B0-261101949'], detalle: [{ remision: 'B0-261101949', total: null, liquidaCon: 19982.62 }],
+      aplicado: 19982.62, resta: 6.96, variacion: true });
+  // Sobrante grande: no es variación, es algo por aplicar.
+  expect(_yaLigado({ deposito: 195671.48, erpLinks: [{ serie: 'B0', folioExterno: '1', saldoPagado: 194162.97, total: 194162.97 }] }).variacion).toBe(false);
+  expect(_yaLigado({ deposito: 100, erpLinks: [] })).toBeNull();
+});
+
+test('banco de origen aunque no haya cuenta', () => {
+  const { bancoOrigen } = require('./huella-ordenante');
+  expect(bancoOrigen('BBVA', 'SPEI RECIBIDOBANCOPPEL / 0119253737 137 0912260Transf. a tubos')).toBe('BANCOPPEL');
+  expect(bancoOrigen('BBVA', 'SPEI RECIBIDOMercado Pago / 0125759573 722 8552332MERCADO*PAGO')).toBe('MERCADO PAGO');
+  expect(bancoOrigen('Banamex', 'Abono | Nombre del Emisor: JUAN | Institución Emisora: BANCOPPEL')).toBe('BANCOPPEL');
+  expect(bancoOrigen('Santander', 'ABONO TRANSFERENCIA SPEI | x   137180000000000001')).toBe('BANCOPPEL');
+  expect(bancoOrigen('Azteca', 'MERCADO*PAGO')).toBe('MERCADO PAGO');
+  expect(bancoOrigen('Azteca', 'Pago Alan')).toBeNull();
+  expect(bancoOrigen('Banamex', 'x | Institución Emisora: Mercado Pago W')).toBe('MERCADO PAGO');
+});

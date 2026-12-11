@@ -194,6 +194,14 @@ const PERMISSIONS = Object.freeze({
   // botón/panel completo de la sección Netpay.
   BANKS_NETPAY: 'banks:netpay',
 
+  // Conciliación de payouts de Shopify Payments (ver banks/domains/erp/shopify-reporte.*) —
+  // carga del CSV exportado, matching 1:1 contra BankMovement, resolución/rechazo manual.
+  // Permiso propio y exclusivo (2026-12-10, mismo criterio que BANKS_NETPAY/
+  // BANKS_TRANSFERENCIAS_CAJA): sin asignar a ningún rol todavía, admin lo tiene por el
+  // wildcard '*'. Gatea el panel completo (carga, listado, candidatos, resolver, descartar,
+  // eliminar, restaurar) y la fuente "Shopify" dentro de la pestaña Reportes.
+  BANKS_SHOPIFY: 'banks:shopify',
+
   // Configuraciones Globales (runtime, ver global-config.service.js) — dos niveles a propósito,
   // mismo patrón que banks:erp:read/link/unlink. CONFIG_MANAGE: ver/crear secciones, ver
   // valores (secretos enmascarados), editar cualquier valor. CONFIG_SECRETS_REVEAL: además,
@@ -228,6 +236,10 @@ const PERMISSIONS = Object.freeze({
   // Anexo de la ficha (detalle de cada venta, cliente, factura / global) — 2026-11-05:
   // solo administrador o quien tenga este permiso; también solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_ANEXO: 'reportes:fichas-efectivo:anexo',
+
+  // Cuentas y clientes (Reportes, 2026-12-10): rastro cuenta/CLABE/emisor → cliente y
+  // sugerencias para los depósitos no identificados. Sin rol asignado de inicio (admin por '*').
+  REPORTES_CUENTAS_CLIENTES: 'reportes:cuentas-clientes',
 
   // Sistema de Lealtad (ver src/loyalty/) — ocho permisos finos, cada uno gatea
   // SOLO su propia acción (openspec/changes/sistema-lealtad/specs/loyalty-permissions).

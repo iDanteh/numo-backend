@@ -18,7 +18,6 @@ const { MOVEMENT_SCOPE, PERMISSIONS } = require('../../../shared/config/rbac');
 const rbacStore = require('../../../shared/services/rbac-store');
 const { logger }         = require('../../../shared/utils/logger');
 const { subirImagenFicha, eliminarImagenFicha, descargarImagenFicha } = require('./drive-fichas.service');
-const { getValue } = require('../../../shared/services/global-config.service');
 // ── Constantes ────────────────────────────────────────────────────────────────
 
 const BANCOS_VALIDOS = [
@@ -27,7 +26,7 @@ const BANCOS_VALIDOS = [
   'BanBajío', 'Afirme', 'Intercam', 'Nu',
   'Spin', 'Hey Banco', 'Albo',
 ];
-const STATUS_VALIDOS = ['nuevo', 'no_identificado', 'identificado', 'otros', 'reclasificado'];
+const STATUS_VALIDOS = ['no_identificado', 'identificado', 'otros', 'reclasificado'];
 
 const BANK_PREFIX = {
   bbva:       'BBVA',
@@ -49,77 +48,21 @@ const BANK_PREFIX = {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// BBVA exporta ciertos movimientos SPEI con el primer token tras '/' siendo una
-// palabra clave genérica (BNET, REFBNTC, COMPENSACION) en lugar de un número
-// real de autorización.  Estos valores NO son identificadores únicos y usarlos
-// en dedup generaría falsos positivos entre movimientos distintos del mismo banco.
-// COMPENSACION: aparece en MORA SPEI NORMABANXICO — múltiples transacciones
-// distintas comparten este label; la dedup real la hace Layer 1d (saldo+concepto).
-// `\*+\d+` (2026-07-30): cuenta/terminal enmascarada de "DEPOSITO EFECTIVO ... /
-// ******1014 ..." — el parser (bank.parser.js) ya la limpia a `null` en la fuente para
-// movimientos nuevos, pero este regex se mantiene igual como defensa adicional para
-// movimientos YA importados antes del fix (con `numeroAutorizacion:'******1014'` guardado
-// tal cual) que todavía puedan pasar por Capas 1c/2/dedup intra-lote.
-// `REFBNTC\d*` (2026-12-02): "REFBNTC" ya cubría el token suelto, pero no el caso real
-// donde viene pegado a dígitos, ej. "TRASPASO A TERCEROS / REFBNTC00500224 PAGO FACT 152
-// BMRCASH". Confirmado contra BD: "REFBNTC00500224" se repite idéntico en 13 combinaciones
-// auth+monto distintas de TRASPASO A TERCEROS / PAGO A TERCEROS / TRASPASO ENTRE CUENTAS
-// PROPIAS a facturas y destinatarios distintos — es la referencia fija del servicio de
-// banca en línea BMRCASH, no un folio por transacción. Sin este guard, Capa 1b del dedup
-// (banco+numeroAutorizacion+monto, sin ventana de fecha) perdería una transferencia real
-// el día que otra transferencia distinta, en otro mes, coincida en el monto exacto.
-const BBVA_PSEUDO_AUTH_RE = /^(BNET|REFBNTC\d*|COMPENSACION|\*+\d+)$/i;
-
-function isBBVAPseudoAuth(banco, auth) {
-  if (banco !== 'BBVA' || !auth) return false;
-  const trimmed = auth.trim();
-  if (BBVA_PSEUDO_AUTH_RE.test(trimmed)) return true;
-  // Validación positiva (2026-09-11, bug real: "COMP SPEI / COMP SPEI 085907..." y
-  // "COMPENSACION POR RETRASO / COMP SPEI" hacían que bank.parser.js#parseBBVA
-  // extrajera "COMP" — el primer token tras "/" — como numeroAutorizacion, al no ser
-  // puramente numérico y caer en el fallback `numeroAutorizacion = firstToken`. Ese
-  // token NO estaba cubierto por la lista de palabras clave de arriba, así que dos
-  // compensaciones DISTINTAS del mismo día con el mismo monto colisionaban en Capa A
-  // del dedup intra-lote (banco+auth+monto) — se perdían movimientos reales aunque
-  // tuvieran saldo distinto. Un numeroAutorizacion real de BBVA siempre trae al menos
-  // un dígito (folio/rastreo numérico o alfanumérico con dígitos); si el token no
-  // tiene NINGÚN dígito es una palabra del concepto, no una autorización, sin importar
-  // cuál sea exactamente — evita tener que seguir agregando casos sueltos a la lista
-  // de arriba cada vez que aparezca una palabra genérica nueva. `\*+\d+` (cuenta
-  // enmascarada) sí tiene dígitos y sigue cubierto solo por el regex explícito arriba.
-  return !/\d/.test(trimmed);
-}
-
-// Compara dos números de autorización ignorando ceros iniciales en los numéricos
-// y usando coincidencia exacta para los alfanuméricos.
-// Evita el bug de parseInt("ALPHA", 10) === NaN donde NaN !== NaN es siempre true,
-// lo que haría que auth alfanuméricos nunca matchearan en Capa 2.
-function authMatch(a, b) {
-  if (!a || !b) return false;
-  const aIsNum = /^\d+$/.test(a);
-  const bIsNum = /^\d+$/.test(b);
-  if (aIsNum && bIsNum) return parseInt(a, 10) === parseInt(b, 10);
-  return a === b; // alfanumérico: comparar como string (ya normalizados por normalizeAuthNum)
-}
-
-// Construye el objeto $set de enriquecimiento para un soft-dup:
-// solo propaga campos que el existente (cand) no tiene y el entrante (inc) sí.
-// No sobreescribe valores ya presentes — evita regresiones accidentales.
-function buildSoftEnrich(inc, cand) {
-  const enrich = {};
-  const existingAuthIsPseudo = isBBVAPseudoAuth(cand.banco, cand.numeroAutorizacion);
-  if (
-    inc.numeroAutorizacion &&
-    !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion) &&
-    (!cand.numeroAutorizacion || existingAuthIsPseudo)
-  ) {
-    enrich.numeroAutorizacion = inc.numeroAutorizacion;
-  }
-  if (inc.referenciaNumerica && !cand.referenciaNumerica) {
-    enrich.referenciaNumerica = inc.referenciaNumerica;
-  }
-  return Object.keys(enrich).length > 0 ? enrich : null;
-}
+// Predicados de match de la cascada de dedup (Capas 1a-1e de importFile()) y
+// el helper de cuadre ERP: extraídos a módulos puros en la Fase 1 del refactor
+// de "Conciliación Bancaria contra Estado de Cuenta Real" (sin cambio de
+// comportamiento — ver bank-match.predicates.js / erp-cuadre.util.js).
+const {
+  isBBVAPseudoAuth,
+  tieneAuthReal,
+  buildSoftEnrich,
+  matchPorAuth,
+  matchPorReferencia,
+  matchSoft,
+  matchCrossDate,
+  CROSS_DATE_WINDOW_MS,
+} = require('./bank-match.predicates');
+const { ERP_TOLERANCE, erpDiferencia, ERP_DIFERENCIA_AGG_EXPR } = require('./erp-cuadre.util');
 
 function generarFolio(seq) {
   const longitudBase = 6;
@@ -688,21 +631,12 @@ async function listMovements(filters) {
     }
 
     // ── Campo calculado para ordenar por diferencia ──────────────────────────
-    // Misma fórmula y gate que erpDiferencia() en el frontend: null si no hay
-    // saldoErp o no hay CxC vinculadas (en vez de tratarlos como 0, que antes
-    // producía una "diferencia" fantasma igual al depósito completo).
+    // ERP_DIFERENCIA_AGG_EXPR (erp-cuadre.util.js) — misma fórmula y gate que
+    // erpDiferencia() en el frontend: null si no hay saldoErp o no hay CxC
+    // vinculadas (en vez de tratarlos como 0, que antes producía una
+    // "diferencia" fantasma igual al depósito completo).
     if (rawSortBy === 'diferencia') {
-      pipeline.push({ $addFields: { _diferencia: { $cond: [
-        { $and: [
-          { $ne: ['$saldoErp', null] },
-          { $gt: [{ $size: { $ifNull: ['$erpLinks', []] } }, 0] },
-        ] },
-        { $subtract: [
-          { $ifNull: ['$deposito', { $ifNull: ['$retiro', 0] }] },
-          '$saldoErp',
-        ] },
-        null,
-      ] } } });
+      pipeline.push({ $addFields: { _diferencia: ERP_DIFERENCIA_AGG_EXPR } });
     }
 
     // ── Sort: primero por score (si hay búsqueda), luego por campo del usuario ─
@@ -847,8 +781,7 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     // y el reimport trae un valor real (no pseudo-auth BBVA).
     const existingAuthIsPseudo = isBBVAPseudoAuth(ex.banco, ex.numeroAutorizacion);
     if (
-      inc.numeroAutorizacion &&
-      !isBBVAPseudoAuth(inc.banco, inc.numeroAutorizacion) &&
+      tieneAuthReal(inc.banco, inc.numeroAutorizacion) &&
       (!ex.numeroAutorizacion || existingAuthIsPseudo)
     ) {
       enrich.numeroAutorizacion = inc.numeroAutorizacion;
@@ -902,19 +835,13 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     for (const existing of existByAuth) {
       // authMatch compara numérico (entero, ignora ceros iniciales) o alfanumérico
       // (string exacto). parseInt fallback generaba NaN !== NaN → match imposible.
-      const incoming = authMovs.find((m) => {
-        if (m.banco !== existing.banco) return false;
-        if (!authMatch(m.numeroAutorizacion, existing.numeroAutorizacion)) return false;
-        const montoOk =
-          (m.deposito != null && existing.deposito != null && Math.abs(m.deposito - existing.deposito) < 0.01) ||
-          (m.retiro   != null && existing.retiro   != null && Math.abs(m.retiro   - existing.retiro  ) < 0.01) ||
-          // El registro existente no tiene importe (bug de parseo de DEP EN EFECTIVO de
-          // Banamex: el monto estaba en sub-fila "Referencia alfanumérica" y no se extraía).
-          // Con el auth coincidente y el existing sin monto, se acepta el match y se
-          // enriquece el registro con el importe que trae el reimport.
-          (existing.deposito == null && existing.retiro == null && (m.deposito != null || m.retiro != null));
-        return montoOk;
-      });
+      // matchPorAuth (bank-match.predicates.js, Capa 1b) encapsula: banco igual +
+      // authMatch + montoIgual (con la excepción de existente sin importe — bug de
+      // parseo de DEP EN EFECTIVO de Banamex: el monto estaba en sub-fila
+      // "Referencia alfanumérica" y no se extraía; con el auth coincidente y el
+      // existing sin monto, se acepta el match y se enriquece el registro con el
+      // importe que trae el reimport).
+      const incoming = authMovs.find((m) => matchPorAuth(m, existing));
       if (!incoming) continue;
       // Layer 1b NO actualiza fecha: su propósito es enriquecer campos faltantes
       // (referenciaNumerica, deposito/retiro).  Los cambios de fecha por distinto
@@ -973,29 +900,16 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
 
     for (const existing of existByRef) {
       if (!existing.referenciaNumerica) continue;
-      const incoming = refNumMovs.find((m) => {
-        if (m.banco !== existing.banco) return false;
-        if (!authMatch(m.referenciaNumerica, existing.referenciaNumerica)) return false;
-        const montoOk =
-          (m.deposito != null && existing.deposito != null && Math.abs(m.deposito - existing.deposito) < 0.01) ||
-          (m.retiro   != null && existing.retiro   != null && Math.abs(m.retiro   - existing.retiro  ) < 0.01);
-        if (!montoOk) return false;
-        // referenciaNumerica puede ser código de sucursal/ruta (no ID de transacción).
-        // Si ambos lados tienen numeroAutorizacion real, debe coincidir; de lo contrario
-        // dos transacciones distintas con misma ref+monto serían tratadas como duplicado.
-        const incomingHasAuth = m.numeroAutorizacion && !isBBVAPseudoAuth(m.banco, m.numeroAutorizacion);
-        const existingHasAuth = existing.numeroAutorizacion && !isBBVAPseudoAuth(existing.banco, existing.numeroAutorizacion);
-        if (incomingHasAuth && existingHasAuth) {
-          return authMatch(m.numeroAutorizacion, existing.numeroAutorizacion);
-        }
-        return true;
-      });
+      // matchPorReferencia (bank-match.predicates.js, Capa 1c) encapsula: banco
+      // igual + authMatch sobre referenciaNumerica + montoIgual + el guard de
+      // numeroAutorizacion (referenciaNumerica puede ser código de sucursal/ruta,
+      // no ID de transacción — si ambos lados tienen auth real debe coincidir).
+      const incoming = refNumMovs.find((m) => matchPorReferencia(m, existing));
       if (!incoming) continue;
       // Enriquecer numeroAutorizacion si el reimport la trae y el existente no la tiene
       const existingAuthIsPseudo = isBBVAPseudoAuth(existing.banco, existing.numeroAutorizacion);
       if (
-        incoming.numeroAutorizacion &&
-        !isBBVAPseudoAuth(incoming.banco, incoming.numeroAutorizacion) &&
+        tieneAuthReal(incoming.banco, incoming.numeroAutorizacion) &&
         (!existing.numeroAutorizacion || existingAuthIsPseudo)
       ) {
         enrichmentUpdates.push({ _id: existing._id, $set: { numeroAutorizacion: incoming.numeroAutorizacion }, via: 'capa1c' });
@@ -1047,119 +961,20 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
         const key = `${m.banco}|${new Date(m.fecha).toISOString().slice(0, 10)}`;
         const cands = candsByKey.get(key) || [];
         for (const cand of cands) {
-          // 1. El importe debe coincidir exactamente (±0.01)
-          const amountOk =
-            (m.deposito != null && cand.deposito != null && Math.abs(m.deposito - cand.deposito) < 0.01) ||
-            (m.retiro   != null && cand.retiro   != null && Math.abs(m.retiro   - cand.retiro  ) < 0.01);
-          if (!amountOk) continue;
-
-          // 2a. BBVA: comparar número BNET incrustado en el concepto.
-          // BBVA exporta transferencias SPEI con el número de trazabilidad BNET
-          // dentro del concepto (ej. "PAGO / BNET 0476156782 ...").  El mismo
-          // movimiento puede aparecer con o sin el número de autorización antes
-          // del token BNET, y con saldos distintos si proviene de extractos de
-          // distintos períodos.  El número BNET es único por transferencia y es
-          // el identificador estable para este caso.
-          if (m.banco === 'BBVA') {
-            const BNET_RE = /\bBNET\s+0*(\d+)/i;
-            const bnetInc = ((m.concepto    || '').match(BNET_RE) || [])[1];
-            const bnetCnd = ((cand.concepto || '').match(BNET_RE) || [])[1];
-            if (bnetInc && bnetCnd && bnetInc === bnetCnd) {
-              // Guard: en formato "PAGO CUENTA DE TERCERO / {authNum} BNET {accountNum}",
-              // el token tras BNET es el número de cuenta destino del beneficiario —
-              // compartido entre múltiples pagos al mismo destinatario, NO un ID único
-              // de transacción.  Si ambos lados tienen auth real y distinto, el BNET
-              // es cuenta destino; dejar pasar al chequeo de saldo que los distinguirá.
-              const incRealAuth = m.numeroAutorizacion && !isBBVAPseudoAuth(m.banco, m.numeroAutorizacion);
-              const cndRealAuth = cand.numeroAutorizacion && !isBBVAPseudoAuth(cand.banco, cand.numeroAutorizacion);
-              const authsDiffer = incRealAuth && cndRealAuth && !authMatch(m.numeroAutorizacion, cand.numeroAutorizacion);
-              if (!authsDiffer) {
-                hashesExistentes.add(m.hash);
-                softDuplicados++;
-                // Enriquecer si el reimport trae datos que el existente no tiene
-                const enrichBnet = buildSoftEnrich(m, cand);
-                if (enrichBnet) enrichmentUpdates.push({ _id: cand._id, $set: enrichBnet, via: 'capa1d' });
-                break;
-              }
-              // authsDiffer=true → BNET es cuenta destino, no ID de transacción.
-              // Continuar al chequeo de saldo.
-            }
-            // Si ninguno tiene número BNET, seguir con el check de saldo+concepto.
-          }
-
-          // 2b-bis. Banamex + saldo=null: deduplicar por auth+monto cuando el entrante
-          // no trae saldo (archivos de terceros o re-exportaciones sin columna de saldo).
-          // Ocurre cuando la tercera variante de un DEP MIXTO se importa con auth real
-          // pero sin balance de cuenta → Capa 1b la atrapa si el existente ya tiene auth;
-          // si el existente aún tiene auth=null, cae aquí para deduplicar por auth del
-          // entrante contra el mismo candidato con auth no nulo.
-          if (m.banco === 'Banamex' && m.saldo == null) {
-            if (
-              m.numeroAutorizacion &&
-              !isBBVAPseudoAuth(m.banco, m.numeroAutorizacion) &&
-              cand.numeroAutorizacion &&
-              authMatch(m.numeroAutorizacion, cand.numeroAutorizacion)
-            ) {
-              hashesExistentes.add(m.hash);
-              softDuplicados++;
-              const enrichBnmx = buildSoftEnrich(m, cand);
-              if (enrichBnmx) enrichmentUpdates.push({ _id: cand._id, $set: enrichBnmx, via: 'capa1d' });
-              break;
-            }
-            // saldo=null sin auth coincidente → no es posible determinar duplicado
-            // por saldo; saltar al siguiente candidato sin ejecutar la comprobación
-            // de saldo que siempre fallará (evita conceptMatch falso con null-saldo).
-            continue;
-          }
-
-          // 2b. El saldo debe coincidir exactamente (±0.01).
-          // El saldo es el balance acumulado de la cuenta: dos movimientos distintos
-          // en la misma cuenta nunca comparten el mismo saldo, por lo que este
-          // criterio descarta falsos positivos de forma prácticamente infalible.
-          const saldoOk = m.saldo != null && cand.saldo != null && Math.abs(m.saldo - cand.saldo) < 0.01;
-          if (!saldoOk) continue;
-
-          // BBVA: banco+fecha+monto+saldo iguales → mismo movimiento, sin verificar
-          // concepto.  BBVA exporta la misma transacción con textos completamente
-          // distintos según el tipo de estado de cuenta descargado:
-          //   "DEPOSITO CHEQUE BBVA"       ↔  "BBV0002829120109031014"
-          //   "MORA SPEI NORMABANXICO / …" ↔  "COMP SPEI / …"   (red de seguridad;
-          //                                      Capa 1c es la vía primaria)
-          // El saldo acumulado es único dentro de una misma cuenta → el triplete
-          // banco+fecha+saldo no puede coincidir por azar en transacciones distintas
-          // de la misma cuenta.  Riesgo teórico: dos cuentas BBVA distintas con el
-          // mismo saldo y el mismo monto en la misma fecha (prácticamente imposible).
-          if (m.banco === 'BBVA') {
-            hashesExistentes.add(m.hash);
-            softDuplicados++;
-            const enrichSoft = buildSoftEnrich(m, cand);
-            if (enrichSoft) enrichmentUpdates.push({ _id: cand._id, $set: enrichSoft, via: 'capa1d' });
-            break;
-          }
-
-          // 3. El concepto debe compartir texto significativo (mín. 20 chars).
-          // Dos variantes cubiertas:
-          //   a) Prefijo común: un import trae el número de autorización incrustado
-          //      y el otro no (ej. Banamex con/sin sub-filas).
-          //   b) Sufijo común: BBVA exporta el mismo movimiento en formato largo
-          //      "DEPOSITO EFECTIVO PRACTIC / ******1014 …" y formato corto
-          //      "******1014 …". El corto es exactamente el sufijo del largo tras
-          //      el separador " / ", por lo que no comparten prefijo pero sí sufijo.
-          const cA = (m.concepto   || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          const cB = (cand.concepto || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          const minL = Math.min(cA.length, cB.length);
-          const conceptMatch = minL >= 20 && (
-            cA.substring(0, minL) === cB.substring(0, minL) ||  // (a) prefijo
-            cA.endsWith(cB) || cB.endsWith(cA)                   // (b) sufijo
-          );
-          if (conceptMatch) {
-            hashesExistentes.add(m.hash);
-            softDuplicados++;
-            // Enriquecer si el reimport trae datos que el existente no tiene
-            const enrichSoft = buildSoftEnrich(m, cand);
-            if (enrichSoft) enrichmentUpdates.push({ _id: cand._id, $set: enrichSoft, via: 'capa1d' });
-            break;
-          }
+          // matchSoft (bank-match.predicates.js, Capa 1d) encapsula el cascade
+          // completo: 1. importe (±0.01) · 2a. BNET de BBVA (con guard de auth
+          // real distinto) · 2b-bis. Banamex+saldo=null por auth · 2b. saldo
+          // (±0.01) · BBVA sin concepto · 3. concepto (prefijo/sufijo, min 20).
+          // Retorna la variante que matcheó o null — el efecto (marcar
+          // duplicado + enriquecer + romper el loop de candidatos) es idéntico
+          // sin importar cuál capa de la cascada haya matcheado.
+          const variante = matchSoft(m, cand);
+          if (!variante) continue;
+          hashesExistentes.add(m.hash);
+          softDuplicados++;
+          const enrichSoft = buildSoftEnrich(m, cand);
+          if (enrichSoft) enrichmentUpdates.push({ _id: cand._id, $set: enrichSoft, via: 'capa1d' });
+          break;
         }
       }
     }
@@ -1185,10 +1000,11 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
   );
 
   if (sinIdentificador.length > 0) {
-    // Ventana máxima entre fecha de operación y fecha de valor en extractos bancarios.
-    // BBVA puede diferir 1-3 días hábiles; 7 días cubre cualquier caso real y evita
-    // que un movimiento del mismo saldo+monto en un período distinto se tome como dup.
-    const CROSS_DATE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+    // CROSS_DATE_WINDOW_MS (ventana máxima entre fecha de operación y fecha de
+    // valor en extractos bancarios) importada de bank-match.predicates.js —
+    // BBVA puede diferir 1-3 días hábiles; 7 días cubre cualquier caso real y
+    // evita que un movimiento del mismo saldo+monto en un período distinto se
+    // tome como dup.
 
     // Una condición por movimiento: banco + fecha ±7d + saldo ±0.01 + importe ±0.01
     const saldoConds = sinIdentificador.map(m => {
@@ -1212,28 +1028,14 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     ).lean();
 
     for (const existing of existBySaldo) {
+      // matchCrossDate (bank-match.predicates.js, Capa 1e) encapsula: banco
+      // igual + saldo (±0.01) + montoIgual + BBVA sin concepto + concepto
+      // (prefijo/sufijo, min 10). El check de `hashesExistentes` es estado de
+      // la sesión de importFile() (qué ya se marcó en una iteración previa),
+      // no parte del predicado puro — se mantiene en el caller.
       const incoming = sinIdentificador.find(m => {
-        if (m.banco !== existing.banco) return false;
         if (hashesExistentes.has(m.hash)) return false; // ya marcado en iteración previa
-        const saldoMatch =
-          Math.abs(m.saldo - existing.saldo) < 0.01;
-        const montoMatch =
-          (m.deposito != null && existing.deposito != null && Math.abs(m.deposito - existing.deposito) < 0.01) ||
-          (m.retiro   != null && existing.retiro   != null && Math.abs(m.retiro   - existing.retiro  ) < 0.01);
-        if (!saldoMatch || !montoMatch) return false;
-        // Concepto: prefijo o sufijo común (mín. 10 chars).
-        // Umbral menor que Capa 1d (20) para cubrir conceptos cortos pero
-        // descriptivos como "DEPOSITO EN EFECTIVO" (20 chars exactos).
-        const cA = (m.concepto        || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        const cB = (existing.concepto || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        const minL = Math.min(cA.length, cB.length);
-        // BBVA cross-date: saldo+monto suficiente sin verificar concepto
-        // (misma lógica que Capa 1d — BBVA usa formatos de texto incompatibles).
-        if (m.banco === 'BBVA') return true;
-        return minL >= 10 && (
-          cA.substring(0, minL) === cB.substring(0, minL) ||
-          cA.endsWith(cB) || cB.endsWith(cA)
-        );
+        return matchCrossDate(m, existing);
       });
       if (!incoming) continue;
 
@@ -1325,30 +1127,12 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
     const ops = batch.map((m) => ({
       updateOne: {
         filter: { hash: m.hash },
-        // `status` explícito (bug real 2026-12-01) — este bulkWrite es una operación
-        // nativa de Mongo, NO pasa por los defaults del schema de Mongoose. Sin esto, el
-        // documento se insertaba SIN el campo `status` (no con ningún valor), y cualquier
-        // filtro status:'nuevo' (listMovements, dashboard, etc.) no lo encontraba porque
-        // el campo no existía, no porque valiera otra cosa.
-        //
-        // BUG REAL 2026-12-07 (reportado por el usuario): el fix de arriba ponía un literal
-        // fijo `status: 'nuevo'` DESPUÉS de `...m` en el mismo objeto — en JS, la clave que
-        // aparece después siempre gana, así que pisaba el `status: 'otros'` que el parser
-        // (bank.parser.js#isOtros/BBVA_OTROS/BANAMEX_OTROS) ya había resuelto por patrones
-        // propios de concepto (ej. BBVA: `/\bSQ\b/i`), totalmente independientes de
-        // bank_rules. Un movimiento BBVA con "SQ" en el concepto (SPEI entre bancos, ruido
-        // de compensación) quedaba en 'nuevo' en vez de 'otros' — y el cron tampoco lo
-        // corregía después, porque hoy no hay ninguna regla `cambiar_estado` configurada que
-        // lo reclasifique. Fix: respetar `m.status` cuando el parser YA resolvió 'otros'
-        // (mismo criterio que el resto de esta feature: solo 'otros' se aplica de
-        // inmediato), 'nuevo' en cualquier otro caso — sin depender de bank_rules.
         update: {
           $setOnInsert: {
             ...m,
             categoria:  null,
             uploadedBy: userId,
             isActive:   true,
-            status:     m.status === 'otros' ? 'otros' : 'nuevo',
           },
         },
         upsert: true,
@@ -1491,10 +1275,7 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
               if (matchRegla(mov, rule)) { estadoDestino = rule.estadoDestino; break; }
             }
           }
-          // Conciliación Bancaria fase 1 (2026-12-01): solo 'otros' se aplica de inmediato al
-          // importar — 'no_identificado'/'reclasificado' (o ningún match) quedan en 'nuevo' (el
-          // default del schema) hasta que el cron de reclasificación los resuelva.
-          if (estadoDestino === 'otros') $set.status = 'otros';
+          if (estadoDestino) $set.status = estadoDestino;
           if (Object.keys($set).length > 0) {
             ops.push({ updateOne: { filter: { _id: mov._id }, update: { $set } } });
           }
@@ -1605,10 +1386,8 @@ async function importIndividual(mov, banco, userId, { auth0Sub } = {}) {
         if (matchRegla(nuevo, rule)) { estadoDestino = rule.estadoDestino; break; }
       }
     }
-    // Conciliación Bancaria fase 1 (2026-12-01): mismo criterio que importFile() arriba —
-    // solo 'otros' se aplica de inmediato, el resto queda en 'nuevo' (default del schema).
-    const estadoCambiado = estadoDestino === 'otros';
-    if (estadoCambiado) nuevo.status = 'otros';
+    const estadoCambiado = !!estadoDestino;
+    if (estadoCambiado) nuevo.status = estadoDestino;
     if (categorizado || nuevo.oculto || estadoCambiado) await nuevo.save();
   }
 
@@ -1629,7 +1408,8 @@ async function importIndividual(mov, banco, userId, { auth0Sub } = {}) {
   };
 }
 
-const ERP_TOLERANCE = 1.00; // $1 MXN de tolerancia para cuadre
+// ERP_TOLERANCE importada de erp-cuadre.util.js (misma constante $1 MXN que
+// antes se declaraba acá inline — ver import al inicio del archivo).
 
 // Calcula saldoErp, uuidXML y status a partir de erpLinks del movimiento.
 // Para cada link:
@@ -1679,57 +1459,6 @@ function aplicarLogicaErp(mov) {
     status = 'identificado';
   }
   return { saldoErp, uuidXML, status };
-}
-
-// ── Restaurar 'nuevo' dentro de la ventana de gracia ─────────────────────────────────
-// Bug real reportado 2026-12-08: aplicarLogicaErp() se escribió antes de que existiera el
-// status 'nuevo' (Conciliación Bancaria Fase 1) y nunca supo de él — siempre resuelve
-// 'no_identificado' cuando los erpLinks no cubren el depósito, sin importar si el
-// movimiento seguía dentro de DIAS_GRACIA_NUEVO. Afecta a cualquier operación que quita lo
-// que tenía identificado a un movimiento (desvincular una CxC, quitar la ficha): un
-// movimiento 'nuevo' que se identificó y luego se desidentifica caía directo a
-// 'no_identificado', saltándose la gracia que bankNuevoReclasificacionCron.js sí respeta.
-//
-// Se basa SOLO en `createdAt` (nunca en el status que tenía el documento en memoria antes
-// de esta llamada) porque para cuando esto corre ese status previo ya puede ser
-// 'identificado' (el ciclo real es nuevo→identificado→[esta llamada]) — la fecha de
-// creación es el único rastro que sobrevive a ese ciclo.
-//
-// Mismo criterio que el cron: si `createdAt` sigue dentro de la ventana, 'nuevo'; si ya
-// venció, se evalúan las reglas vigentes del banco con la MISMA prioridad que
-// applyRules()/bank-rules.service.js (categorizar primero, luego cambiar_estado) y solo si
-// ninguna aplica cae a 'no_identificado'.
-async function _resolverStatusGraciaNuevo(mov, statusNatural) {
-  if (statusNatural !== 'no_identificado') return statusNatural;
-
-  const diasGracia = Number(await getValue('bancos', 'DIAS_GRACIA_NUEVO'));
-  if (!Number.isFinite(diasGracia) || diasGracia < 0) {
-    logger.warn(`[BankService] DIAS_GRACIA_NUEVO invalido al resolver status de ${mov._id} — se conserva 'no_identificado'.`);
-    return statusNatural;
-  }
-
-  const ahora     = new Date();
-  const inicioHoy = new Date(ahora.getFullYear(), ahora.getMonth(), ahora.getDate());
-  const corte     = new Date(inicioHoy.getTime() - diasGracia * 24 * 60 * 60 * 1000);
-  if (mov.createdAt >= corte) return 'nuevo'; // sigue dentro de la ventana de gracia
-
-  // Ya venció la gracia: mismo criterio que bankNuevoReclasificacionCron.js#reclasificarNuevos
-  // — se evalúan las reglas vigentes del banco (categorizar primero, luego cambiar_estado,
-  // misma prioridad que applyRules()) y solo si ninguna aplica cae a 'no_identificado'.
-  const [catRules, cambiarEstadoRules] = await Promise.all([
-    bankRuleRepo.listByBanco(mov.banco, { accion: 'categorizar' }),
-    bankRuleRepo.listByBanco(mov.banco, { accion: 'cambiar_estado' }),
-  ]);
-  let matchedEstado = null;
-  for (const rule of catRules) {
-    if (matchRegla(mov, rule)) { matchedEstado = rule.estadoDestino ?? null; break; }
-  }
-  if (!matchedEstado) {
-    for (const rule of cambiarEstadoRules) {
-      if (matchRegla(mov, rule)) { matchedEstado = rule.estadoDestino; break; }
-    }
-  }
-  return matchedEstado ?? 'no_identificado';
 }
 
 async function updateStatus(id, status, user) {
@@ -1967,8 +1696,7 @@ async function updateErpIds(id, action, erpId, user) {
     mov.identificadoPor = (mov.identificadoPor || []).filter(e => e.erpId !== cleanId);
   }
 
-  const { saldoErp, uuidXML, status: statusNatural } = aplicarLogicaErp(mov);
-  const status = await _resolverStatusGraciaNuevo(mov, statusNatural);
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
   mov.saldoErp = saldoErp;
   mov.uuidXML  = uuidXML;
   mov.status   = status;
@@ -2211,8 +1939,7 @@ async function setErpIds(id, erpLinks, user, opts = {}) {
     mov.historialVinculacion = [...(mov.historialVinculacion || []), ...nuevasEntradasHistorial];
   }
 
-  const { saldoErp, uuidXML, status: statusNatural } = aplicarLogicaErp(mov);
-  const status = await _resolverStatusGraciaNuevo(mov, statusNatural);
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
   mov.saldoErp = saldoErp;
   mov.uuidXML  = uuidXML;
   mov.status   = status;
@@ -2501,21 +2228,11 @@ async function exportMovements(filters) {
 
   let movements;
   if (rawSortBy === 'diferencia') {
-    // Misma fórmula y gate que erpDiferencia() en el frontend (ver pipeline
-    // análogo más arriba, en la función de listado paginado).
+    // ERP_DIFERENCIA_AGG_EXPR (erp-cuadre.util.js) — mismo pipeline análogo
+    // que el del listado paginado más arriba.
     movements = await BankMovement.aggregate([
       { $match: filter },
-      { $addFields: { _diferencia: { $cond: [
-        { $and: [
-          { $ne: ['$saldoErp', null] },
-          { $gt: [{ $size: { $ifNull: ['$erpLinks', []] } }, 0] },
-        ] },
-        { $subtract: [
-          { $ifNull: ['$deposito', { $ifNull: ['$retiro', 0] }] },
-          '$saldoErp',
-        ] },
-        null,
-      ] } } },
+      { $addFields: { _diferencia: ERP_DIFERENCIA_AGG_EXPR } },
       { $sort: { _diferencia: sortOrder, _id: 1 } },
     ]);
   } else {
@@ -2574,7 +2291,6 @@ async function exportMovements(filters) {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
   const STATUS_LABELS = {
-    nuevo:           'Nuevo',
     no_identificado: 'No identificado',
     identificado:    'Identificado',
     otros:           'Otros',
@@ -2609,11 +2325,11 @@ async function exportMovements(filters) {
 
   // ── Filas ────────────────────────────────────────────────────────────────
   for (const m of movements) {
-    // Misma fórmula y gate que erpDiferencia() en el frontend.
-    const bankAmount = m.deposito ?? m.retiro ?? 0;
-    const diferencia = (m.saldoErp != null && (m.erpLinks || []).length > 0)
-      ? Math.abs(bankAmount - m.saldoErp)
-      : null;
+    // erpDiferencia() (erp-cuadre.util.js) — misma fórmula y gate que el
+    // frontend; Math.abs() porque la columna de Excel muestra la magnitud,
+    // no el signo (a diferencia del sort por diferencia, que sí lo usa).
+    const _dif = erpDiferencia(m);
+    const diferencia = _dif == null ? null : Math.abs(_dif);
 
     const fechasAplicacion = [
       ...(m.identificadoPor || []).map(e => e.fechaId ? new Date(e.fechaId).getTime() : null),
@@ -3019,17 +2735,14 @@ async function deleteFicha(id, user) {
   mov.fichaAt     = null;
 
   // Recalcular status sin la ficha
-  const { saldoErp, uuidXML, status: statusNatural } = aplicarLogicaErp(mov);
-  const status = await _resolverStatusGraciaNuevo(mov, statusNatural);
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
   mov.saldoErp = saldoErp;
   mov.uuidXML  = uuidXML;
   mov.status   = status;
 
-  // Normalmente no-op salvo que el movimiento siga dentro de la ventana de gracia de
-  // 'nuevo' (ver _resolverStatusGraciaNuevo) — fuera de ese caso, el status suele volver a
-  // 'no_identificado' al quitar la ficha, así que resolvePrimeraIdentificacion no encuentra
-  // un nuevo 'identificado' que setear. Se llama igual para respetar la regla de
-  // inmutabilidad (si ya había valor, se conserva).
+  // Normalmente no-op: el status suele volver a 'no_identificado' al quitar la ficha, así
+  // que resolvePrimeraIdentificacion no encuentra un nuevo 'identificado' que setear. Se
+  // llama igual para respetar la regla de inmutabilidad (si ya había valor, se conserva).
   const primeraId = resolvePrimeraIdentificacion(
     mov.status,
     { primeraIdentificacionAt: mov.primeraIdentificacionAt, primeraIdentificacionPor: mov.primeraIdentificacionPor },

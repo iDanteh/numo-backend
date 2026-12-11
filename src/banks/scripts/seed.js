@@ -52,6 +52,7 @@ const PERM_META = {
   'banks:erp:reversiones': { label: 'Ver bandeja de reversiones de CxC (Kore)', module: 'Bancos' },
   'banks:transferencias-caja': { label: 'Transferencias entre cajas (matching de depósitos)', module: 'Bancos' },
   'banks:netpay':        { label: 'Consultar transacciones Netpay',      module: 'Bancos' },
+  'banks:shopify':       { label: 'Conciliación de payouts de Shopify Payments', module: 'Bancos' },
   'banks:cobranza:all':  { label: 'Ver métricas de todo el equipo (dashboard Cobranza)', module: 'Bancos' },
   // Separado a propósito de banks:cobranza:all (2026-09-30, pedido explícito del usuario:
   // "todo debe estar descentralizado") — ese controla el dashboard de indicadores, este la
@@ -75,6 +76,7 @@ const PERM_META = {
   'visor:reports':      { label: 'Reportes CFDI',                   module: 'Visor' },
   'reportes:por-facturar': { label: 'Reporte Por facturar (ver, generar y eliminar)', module: 'Visor' },
   'reportes:fichas-efectivo': { label: 'Fichas de efectivo (solo el administrador puede asignarlo)', module: 'Visor' },
+  'reportes:cuentas-clientes': { label: 'Cuentas y clientes (rastro cuenta → cliente y sugerencias de no identificados)', module: 'Visor' },
   'reportes:fichas-efectivo:anexo': { label: 'Fichas de efectivo: ver el anexo de ventas (solo el administrador puede asignarlo)', module: 'Visor' },
   'visor:cierre-mes:revertir': { label: 'Revertir cierre de mes',   module: 'Visor' },
   'drive:read':         { label: 'Google Drive (leer)',             module: 'Drive' },

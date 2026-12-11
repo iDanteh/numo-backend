@@ -196,3 +196,35 @@ describe('parseBankFile — status \'otros\' migrado de bank_rules', () => {
     expect(movements[0].status).toBe('no_identificado');
   });
 });
+
+// Movidos desde bank.parser.estado-cuenta-real.test.js (Fase 3, PR3a — el parser
+// Excel de estado de cuenta real se eliminó; decisión de diseño documentada en
+// Engram, topic sdd/conciliacion-bancaria-estado-cuenta-real/design, sección
+// Fase 3: "Excel `parseEstadoCuentaReal` (commit 0b12f429)": REPLACE).
+// parseBankFile (plantilla oficial) es independiente de ese parser eliminado
+// y debe seguir exigiendo la hoja de firma sin cambios.
+describe('regresión: parseBankFile (plantilla oficial) no depende del parser de estado de cuenta real', () => {
+  test('parseBankFile sigue exigiendo la hoja de firma y rechaza un archivo sin ella', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('BBVA');
+    ws.addRow([new Date('2026-10-01T00:00:00.000Z'), 'X', null, 100, 100]);
+    const buffer = await wb.xlsx.writeBuffer();
+
+    await expect(parseBankFile(buffer, 'BBVA')).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'INVALID_TEMPLATE',
+    });
+  });
+
+  test('parseBankFile sigue funcionando con la hoja de firma presente', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('BBVA');
+    ws.addRow([new Date('2026-10-01T00:00:00.000Z'), 'X', null, 100, 100]);
+    const sig = wb.addWorksheet(TEMPLATE_SIGNATURE_SHEET);
+    sig.getCell('A1').value = TEMPLATE_SIGNATURE_VALUE;
+    const buffer = await wb.xlsx.writeBuffer();
+
+    const { movements } = await parseBankFile(buffer, 'BBVA');
+    expect(movements).toHaveLength(1);
+  });
+});

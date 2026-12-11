@@ -1,0 +1,595 @@
+'use strict';
+
+/**
+ * cuentas-clientes.service.js — Reportes › Cuentas y clientes (2026-12-10, pedido del usuario)
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 1) reconstruir(): rastro cuenta → cliente con TODOS los depósitos ya ligados a
+ *    facturas (erpLinks[].folioFiscal → receptor de la factura). Upsert, nunca borra.
+ * 2) listar(): cuentas / CLABEs / emisores y los clientes que han pagado desde ahí.
+ * 3) sugerencias(): depósitos NO identificados cuya huella ya pagó a algún cliente.
+ * 4) pendientesCliente(): cuentas por cobrar con saldo en Kore de ese cliente
+ *    (decisión del usuario: "Kore (saldo real)"). Solo sugiere — la liga se sigue
+ *    haciendo en Bancos.
+ */
+
+const OrdenanteCliente = require('./OrdenanteCliente.model');
+const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
+const { BadRequestError } = require('../../shared/errors/AppError');
+
+const RFC_PUBLICO_GENERAL = 'XAXX010101000';
+const MAX_FACTURAS = 30;
+const _r2 = n => Math.round((Number(n) || 0) * 100) / 100;
+
+let _reconstruyendo = null;
+
+/** Rastro completo desde los depósitos ligados. Una sola corrida a la vez. */
+function reconstruir() {
+  if (!_reconstruyendo) _reconstruyendo = _reconstruir().finally(() => { _reconstruyendo = null; });
+  return _reconstruyendo;
+}
+
+async function _reconstruir() {
+  const BankMovement = require('../banks/BankMovement.model');
+  const CFDI = require('../../../visor/models/CFDI');
+  const inicio = Date.now();
+
+  // clave → { huella, banco, porUuid: Map(uuid → [{ movId, fecha, deposito, factura }]) }
+  const porClave = new Map();
+  let movimientos = 0;
+  const cursor = BankMovement.find(
+    { deposito: { $gt: 0 }, 'erpLinks.folioFiscal': { $nin: [null, ''] } },
+    { banco: 1, concepto: 1, fecha: 1, deposito: 1, 'erpLinks.folioFiscal': 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 },
+  ).lean().cursor();
+  for await (const m of cursor) {
+    const h = extraerHuella(m.banco, m.concepto);
+    if (!h) continue;
+    movimientos++;
+    if (!porClave.has(h.clave)) porClave.set(h.clave, { huella: h, banco: m.banco, links: [] });
+    const g = porClave.get(h.clave);
+    for (const l of m.erpLinks ?? []) {
+      if (!l.folioFiscal) continue;
+      g.links.push({ uuid: String(l.folioFiscal).toUpperCase(), movId: String(m._id), fecha: m.fecha, deposito: Number(m.deposito) || 0,
+        factura: l.serie && l.folioExterno ? `${l.serie}-${l.folioExterno}` : null });
+    }
+  }
+
+  // Receptor de cada factura (vigente o no: el rastro es de quién pagó).
+  const uuids = [...new Set([...porClave.values()].flatMap(g => g.links.map(l => l.uuid)))];
+  const receptor = new Map();
+  for (let i = 0; i < uuids.length; i += 2000) {
+    const lote = uuids.slice(i, i + 2000);
+    const docs = await CFDI.find({ uuid: { $in: [...lote, ...lote.map(u => u.toLowerCase())] }, tipoDeComprobante: 'I' })
+      .select('uuid serie folio receptor.rfc receptor.nombre').lean();
+    for (const c of docs) {
+      const rfc = String(c.receptor?.rfc ?? '').trim().toUpperCase();
+      if (!rfc || rfc === RFC_PUBLICO_GENERAL) continue;
+      receptor.set(String(c.uuid).toUpperCase(), { rfc, nombre: c.receptor?.nombre ?? null, factura: c.serie && c.folio ? `${c.serie}-${c.folio}` : null });
+    }
+  }
+
+  const ahora = new Date();
+  const ops = [];
+  for (const [clave, g] of porClave) {
+    const porRfc = new Map();
+    for (const l of g.links) {
+      const r = receptor.get(l.uuid);
+      if (!r) continue;
+      if (!porRfc.has(r.rfc)) porRfc.set(r.rfc, { nombre: r.nombre, movs: new Map(), facturas: new Map() });
+      const x = porRfc.get(r.rfc);
+      x.movs.set(l.movId, { fecha: l.fecha, deposito: l.deposito });
+      const f = r.factura || l.factura;
+      if (f) x.facturas.set(f, l.fecha);
+    }
+    for (const [rfc, x] of porRfc) {
+      const movs = [...x.movs.values()];
+      const fechas = movs.map(m => new Date(m.fecha).getTime()).filter(Number.isFinite);
+      ops.push({ updateOne: {
+        filter: { clave, rfc },
+        update: { $set: {
+          tipo: g.huella.tipo, valor: g.huella.valor, banco: g.banco, nombre: x.nombre,
+          depositos: movs.length, total: _r2(movs.reduce((s, m) => s + m.deposito, 0)),
+          primerPago: fechas.length ? new Date(Math.min(...fechas)) : null,
+          ultimoPago: fechas.length ? new Date(Math.max(...fechas)) : null,
+          facturas: [...x.facturas.entries()].sort((a, b) => new Date(b[1]) - new Date(a[1])).slice(0, MAX_FACTURAS).map(([f]) => f),
+          actualizadoEn: ahora,
+        } },
+        upsert: true,
+      } });
+    }
+  }
+  for (let i = 0; i < ops.length; i += 1000) await OrdenanteCliente.bulkWrite(ops.slice(i, i + 1000), { ordered: false });
+  return { movimientos, huellas: porClave.size, relaciones: ops.length, segundos: Math.round((Date.now() - inicio) / 1000), actualizadoEn: ahora };
+}
+
+/** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre o RFC. */
+async function listar({ q, tipo, limite = 200 } = {}) {
+  const filtro = {};
+  if (tipo) filtro.tipo = tipo;
+  const texto = String(q ?? '').trim();
+  if (texto) {
+    const re = new RegExp(texto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    filtro.$or = [{ valor: re }, { nombre: re }, { rfc: re }];
+  }
+  const docs = await OrdenanteCliente.find(filtro).sort({ ultimoPago: -1 }).limit(50000).lean();
+  const grupos = new Map();
+  for (const d of docs) {
+    if (!grupos.has(d.clave)) grupos.set(d.clave, { clave: d.clave, tipo: d.tipo, valor: d.valor, banco: d.banco, ultimoPago: d.ultimoPago, clientes: [] });
+    const g = grupos.get(d.clave);
+    g.clientes.push({ rfc: d.rfc, nombre: d.nombre, depositos: d.depositos, total: d.total, primerPago: d.primerPago, ultimoPago: d.ultimoPago, facturas: d.facturas });
+    if (d.ultimoPago && (!g.ultimoPago || d.ultimoPago > g.ultimoPago)) g.ultimoPago = d.ultimoPago;
+  }
+  const lista = [...grupos.values()];
+  for (const g of lista) _marcarParticipacion(g.clientes);
+  const tope = limite === Infinity ? lista.length : Math.min(Number(limite) || 200, 1000);
+  const ultima = await OrdenanteCliente.findOne().sort({ actualizadoEn: -1 }).select('actualizadoEn').lean();
+  return { total: lista.length, cuentas: lista.slice(0, tope), actualizadoEn: ultima?.actualizadoEn ?? null };
+}
+
+/**
+ * Ordena los clientes de una cuenta por depósitos y marca qué parte de los pagos
+ * de esa cuenta fueron para cada uno. Cuando una cuenta paga a varios clientes,
+ * el `principal` es el que tiene ≥ 80 % de los depósitos (los demás son pagos
+ * ocasionales: un familiar, otra empresa del mismo dueño, o una liga equivocada).
+ */
+function _marcarParticipacion(clientes) {
+  clientes.sort((a, b) => b.depositos - a.depositos);
+  const total = clientes.reduce((s, c) => s + (c.depositos || 0), 0) || 1;
+  for (const c of clientes) {
+    c.participacion = Math.round((c.depositos || 0) * 1000 / total) / 10;
+    c.principal = clientes.length === 1 || c.participacion >= 80;
+  }
+  return clientes;
+}
+
+/**
+ * Lo que el depósito ya tiene ligado en Bancos aunque siga "no identificado"
+ * (p. ej. 057614: $19,989.58 ligado a una factura de $19,982.62, sobran $6.96).
+ */
+// Sobrante chico de un depósito ya ligado = "con variación" (centavos/redondeos/comisiones),
+// no algo por aplicar (pedido 2026-12-10: autorización 558894 sobran $3.31).
+const VARIACION_MAX = 50;
+
+function _yaLigado(m) {
+  const ls = (m.erpLinks ?? []).filter(l => l.serie || l.folioExterno);
+  if (!ls.length) return null;
+  const aplicado = _r2(ls.reduce((s, l) => s + (Number(l.saldoPagado ?? l.total) || 0), 0));
+  const resta = _r2(Math.max(0, (m.deposito || 0) - aplicado));
+  return {
+    facturas: ls.map(l => `${l.serie ?? ''}-${l.folioExterno ?? ''}`),
+    // "Liquida con": con cuánto se liquidó cada factura contra su total (menos = descuento o abono).
+    detalle: ls.map(l => ({ remision: `${l.serie ?? ''}-${l.folioExterno ?? ''}`, total: l.total != null ? _r2(l.total) : null,
+      liquidaCon: _r2(l.saldoPagado ?? l.total) })),
+    aplicado, resta,
+    variacion: resta > TOL && resta <= VARIACION_MAX,
+  };
+}
+
+/** Importe que falta aplicar del depósito (todo, si no tiene ligas). */
+function _montoPorAplicar(m) {
+  const y = m.yaLigado !== undefined ? m.yaLigado : _yaLigado(m);
+  return y ? y.resta : m.deposito;
+}
+
+/**
+ * Depósitos no identificados cuya cuenta / CLABE / emisor ya pagó a algún cliente.
+ * Con `todos` también regresa los demás no identificados con su motivo:
+ * 'sin_dato' (el concepto no trae quién pagó) o 'sin_historial' (la cuenta nunca
+ * se ha ligado a una factura).
+ */
+async function sugerencias({ banco, todos = false } = {}) {
+  const BankMovement = require('../banks/BankMovement.model');
+  // 'nuevo' = recién cargado y aún sin identificar (2026-12-10: también se sugiere; son los más recientes).
+  const filtro = { status: { $in: ['no_identificado', 'nuevo'] }, deposito: { $gt: 0 }, isActive: { $ne: false } };
+  if (banco) filtro.banco = banco;
+  const movs = await BankMovement.find(filtro)
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
+    .sort({ fecha: -1 }).lean();
+  const conHuella = [];
+  const sinDato = [];
+  for (const m of movs) {
+    const h = extraerHuella(m.banco, m.concepto);
+    if (h) conHuella.push({ m, h }); else sinDato.push(m);
+  }
+  const claves = [...new Set(conHuella.map(x => x.h.clave))];
+  const rel = claves.length ? await OrdenanteCliente.find({ clave: { $in: claves } }).lean() : [];
+  const porClave = new Map();
+  for (const r of rel) {
+    if (!porClave.has(r.clave)) porClave.set(r.clave, []);
+    porClave.get(r.clave).push({ rfc: r.rfc, nombre: r.nombre, depositos: r.depositos, total: r.total, primerPago: r.primerPago, ultimoPago: r.ultimoPago, facturas: r.facturas.slice(0, 10) });
+  }
+  const VentaSugerida = require('./VentaSugerida.model');
+  const ventas = new Map((await VentaSugerida.find({ movId: { $in: conHuella.map(x => String(x.m._id)) } }).lean()).map(v => [v.movId, v]));
+  const lista = [];
+  const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
+    folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m),
+    bancoOrigen: bancoOrigen(m.banco, m.concepto) });
+  const otros = [];
+  for (const { m, h } of conHuella) {
+    const candidatos = porClave.get(h.clave);
+    if (!candidatos?.length) {
+      if (todos) otros.push({ ..._base(m), huella: { tipo: h.tipo, valor: h.valor }, candidatos: [], ventaSugerida: null, motivo: 'sin_historial' });
+      continue;
+    }
+    _marcarParticipacion(candidatos);
+    lista.push({
+      id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
+      folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
+      yaLigado: _yaLigado(m), bancoOrigen: bancoOrigen(m.banco, m.concepto),
+      huella: { tipo: h.tipo, valor: h.valor }, candidatos,
+      ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
+    });
+  }
+  return {
+    resumen: {
+      noIdentificados: movs.length,
+      conHuella: conHuella.length,
+      conSugerencia: lista.length,
+      montoConSugerencia: _r2(lista.reduce((s, x) => s + x.deposito, 0)),
+      conVenta: lista.filter(x => x.ventaSugerida?.tipo).length,
+      ventasCalculadasEn: lista.map(x => x.ventaSugerida?.calculadoEn).filter(Boolean).sort().pop() ?? null,
+    },
+    depositos: todos
+      ? [...lista, ...otros, ...sinDato.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))]
+        .sort((a, b) => new Date(b.fecha) - new Date(a.fecha))
+      : lista,
+  };
+}
+
+/** Regex tolerante a acentos para una palabra ya normalizada (sin acentos, mayúsculas). */
+function _reSinAcentos(palabra) {
+  const m = { A: '[AÁÀ]', E: '[EÉÈ]', I: '[IÍÌ]', O: '[OÓÒ]', U: '[UÚÜÙ]', N: '[NÑ]' };
+  return palabra.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[AEIOUN]/g, ch => m[ch]);
+}
+
+const MAX_HISTORIAL = 300;
+
+/**
+ * Historial de una cuenta / CLABE / emisor: TODOS sus depósitos (ligados o no),
+ * con la factura y el cliente a los que se ligó cada uno. Se busca en vivo en
+ * Bancos (solo lectura), así que también salen los no identificados.
+ */
+async function historial({ clave }) {
+  const k = String(clave ?? '').trim();
+  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR):(.+)$/) ?? [];
+  if (!valor) throw new BadRequestError('Clave de cuenta no válida');
+  const BankMovement = require('../banks/BankMovement.model');
+  const CFDI = require('../../../visor/models/CFDI');
+
+  const filtro = { deposito: { $gt: 0 }, isActive: { $ne: false } };
+  if (tipoClave === 'BBVA-CTA') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`BNET\\s+${valor}`); }
+  else if (tipoClave === 'CLABE') { filtro.banco = 'Santander'; filtro.concepto = new RegExp(`${valor}\\s*$`); }
+  else {
+    filtro.banco = 'Banamex';
+    const larga = valor.split(' ').sort((a, b) => b.length - a.length)[0];
+    filtro.concepto = new RegExp(`Emisor:[^|]*${_reSinAcentos(larga)}`, 'i');
+  }
+  const movs = (await BankMovement.find(filtro)
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
+    .sort({ fecha: -1 }).limit(MAX_HISTORIAL * 3).lean())
+    .filter(m => extraerHuella(m.banco, m.concepto)?.clave === k)
+    .slice(0, MAX_HISTORIAL);
+
+  const uuids = [...new Set(movs.flatMap(m => (m.erpLinks ?? []).map(l => l.folioFiscal).filter(Boolean)))];
+  const receptor = new Map();
+  if (uuids.length) {
+    const docs = await CFDI.find({ uuid: { $in: [...uuids, ...uuids.map(u => u.toLowerCase()), ...uuids.map(u => u.toUpperCase())] } })
+      .select('uuid serie folio receptor.rfc receptor.nombre').lean();
+    for (const c of docs) receptor.set(String(c.uuid).toUpperCase(), c);
+  }
+  const depositos = movs.map(m => ({
+    id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, folio: m.folio ?? null,
+    numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
+    ligas: (m.erpLinks ?? []).map(l => {
+      const c = l.folioFiscal ? receptor.get(String(l.folioFiscal).toUpperCase()) : null;
+      return {
+        factura: c?.serie && c?.folio ? `${c.serie}-${c.folio}` : (l.serie && l.folioExterno ? `${l.serie}-${l.folioExterno}` : null),
+        rfc: c?.receptor?.rfc ?? null, cliente: c?.receptor?.nombre ?? null,
+        monto: l.saldoPagado != null ? _r2(l.saldoPagado) : null,
+        total: l.total != null ? _r2(l.total) : null,
+      };
+    }),
+  }));
+  return {
+    clave: k, depositos,
+    ligados: depositos.filter(d => d.ligas.length).length,
+    sinLigar: depositos.filter(d => !d.ligas.length).length,
+    total: _r2(depositos.reduce((s, d) => s + d.deposito, 0)),
+    truncado: movs.length >= MAX_HISTORIAL,
+  };
+}
+
+/**
+ * A cada cuenta por cobrar de Kore le pega los depósitos de Bancos que ya están
+ * ligados a ella (por id de la cuenta Kore o por el UUID de su factura).
+ */
+async function _pegarDepositosLigados(cuentas) {
+  if (!cuentas.length) return;
+  const BankMovement = require('../banks/BankMovement.model');
+  const ids = cuentas.map(c => String(c.id));
+  const uuids = cuentas.map(c => c.folioFiscal).filter(Boolean);
+  const movs = await BankMovement.find({
+    isActive: { $ne: false },
+    $or: [{ erpIds: { $in: ids } }, ...(uuids.length ? [{ 'erpLinks.folioFiscal': { $in: [...uuids, ...uuids.map(u => u.toUpperCase()), ...uuids.map(u => u.toLowerCase())] } }] : [])],
+  }).select('banco fecha deposito folio erpLinks.erpId erpLinks.folioFiscal erpLinks.saldoPagado').lean();
+  for (const c of cuentas) {
+    const uuid = c.folioFiscal ? c.folioFiscal.toUpperCase() : null;
+    c.depositosLigados = [];
+    for (const m of movs) {
+      const l = (m.erpLinks ?? []).find(x => String(x.erpId) === String(c.id) || (uuid && String(x.folioFiscal ?? '').toUpperCase() === uuid));
+      if (l) c.depositosLigados.push({ banco: m.banco, fecha: m.fecha, folio: m.folio ?? null, deposito: m.deposito, aplicado: l.saldoPagado != null ? _r2(l.saldoPagado) : null });
+    }
+  }
+}
+
+const TOL = 0.05;
+
+/**
+ * Combinaciones de 2 a 4 cuentas cuyos saldos suman el monto (±5 centavos).
+ * Se corta en `max` resultados; con más de 25 cuentas solo se usan las 25 más
+ * recientes (evita explosión combinatoria).
+ */
+function _combinaciones(cuentas, monto, max = 5) {
+  const xs = cuentas.filter(c => c.saldo > 0 && c.saldo < monto + TOL).slice(0, 25);
+  const res = [];
+  const rec = (inicio, elegidas, suma) => {
+    if (res.length >= max) return;
+    if (elegidas.length >= 2 && Math.abs(suma - monto) <= TOL) { res.push([...elegidas]); return; }
+    if (elegidas.length === 4) return;
+    for (let i = inicio; i < xs.length; i++) {
+      if (suma + xs[i].saldo > monto + TOL) continue;
+      elegidas.push(xs[i]); rec(i + 1, elegidas, suma + xs[i].saldo); elegidas.pop();
+    }
+  };
+  rec(0, [], 0);
+  return res;
+}
+
+// Aproximadas (pedido del usuario 2026-12-10): sin coincidencia exacta, las cuentas cuyo saldo
+// queda a ≤ 10 % del depósito y a no más de $2,000; las 3 más cercanas.
+const APROX_PCT = 0.10;
+const APROX_MAX = 2000;
+const APROX_CUANTAS = 3;
+
+function _aproximadas(cuentas, monto) {
+  const tope = Math.min(monto * APROX_PCT, APROX_MAX);
+  return cuentas
+    .filter(c => c.saldo > 0 && Math.abs(c.saldo - monto) > TOL && Math.abs(c.saldo - monto) <= tope)
+    .map(c => ({ cuenta: c, dif: _r2(monto - c.saldo) }))
+    .sort((a, b) => Math.abs(a.dif) - Math.abs(b.dif))
+    .slice(0, APROX_CUANTAS);
+}
+
+/** Mejor coincidencia entre un depósito y las cuentas con saldo de un cliente. */
+function _mejorCoincidencia(cuentas, monto) {
+  const porSaldo = cuentas.filter(c => Math.abs(c.saldo - monto) <= TOL);
+  if (porSaldo.length) return { tipo: 'saldo', cuentas: [porSaldo[0]], alternativas: porSaldo.length - 1 };
+  const porTotal = cuentas.filter(c => Math.abs(c.total - monto) <= TOL);
+  if (porTotal.length) return { tipo: 'total', cuentas: [porTotal[0]], alternativas: porTotal.length - 1 };
+  const combos = _combinaciones(cuentas, monto);
+  if (combos.length) {
+    combos.sort((a, b) => a.length - b.length);
+    return { tipo: 'suma', cuentas: combos[0], alternativas: combos.length - 1 };
+  }
+  return { tipo: null, cuentas: [], alternativas: 0, aproximadas: _aproximadas(cuentas, monto) };
+}
+
+function _ventaParaPantalla(v, deposito) {
+  if (!v) return null;
+  if (Math.abs((v.deposito ?? 0) - deposito) > TOL) return null; // el depósito cambió: recalcular
+  return { tipo: v.tipo, rfc: v.rfc, nombre: v.nombre, cuentas: v.cuentas ?? [], alternativas: v.alternativas ?? 0,
+    aproximadas: v.aproximadas ?? [],
+    advertencia: v.advertencia ?? null, calculadoEn: v.calculadoEn };
+}
+
+let _calculandoVentas = null;
+
+/**
+ * Precalcula la venta sugerida de cada depósito no identificado con cliente
+ * probable: busca en las cuentas con saldo en Kore de sus clientes probables
+ * (el habitual primero). Una corrida a la vez.
+ *
+ * Para no cargar Kore (~6 consultas por cliente): `soloNuevos` (de día, cada 2 h
+ * y al recalcular) calcula únicamente los depósitos que aún no tienen cálculo o
+ * cuyo importe cambió; el recálculo completo es de noche.
+ */
+function calcularVentasSugeridas({ soloNuevos = false } = {}) {
+  if (!_calculandoVentas) _calculandoVentas = _calcularVentas({ soloNuevos }).finally(() => { _calculandoVentas = null; });
+  return _calculandoVentas;
+}
+
+async function _calcularVentas({ soloNuevos }) {
+  const VentaSugerida = require('./VentaSugerida.model');
+  const inicio = Date.now();
+  let { depositos } = await sugerencias({});
+  if (soloNuevos) depositos = depositos.filter(d => !d.ventaSugerida);
+  const porCliente = new Map(); // nombre → pendientes (una consulta a Kore por cliente)
+  const ops = [];
+  let conVenta = 0;
+  for (const d of depositos) {
+    const { op, elegido } = await _opVenta(d, porCliente);
+    if (elegido) conVenta++;
+    ops.push(op);
+  }
+  if (ops.length) await VentaSugerida.bulkWrite(ops, { ordered: false });
+  return { depositos: depositos.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
+}
+
+/**
+ * Recalcula en vivo la venta sugerida de UN depósito (al abrirlo en la pantalla) y la guarda.
+ * Usa la caché de 10 min de Kore por cliente.
+ */
+async function recalcularVentaDeposito(id) {
+  const VentaSugerida = require('./VentaSugerida.model');
+  const { depositos } = await sugerencias({});
+  const d = depositos.find(x => x.id === String(id));
+  if (!d) return null; // ya se identificó o no tiene cliente probable
+  const { op } = await _opVenta(d, new Map());
+  await VentaSugerida.bulkWrite([op]);
+  const v = await VentaSugerida.findOne({ movId: d.id }).lean();
+  return _ventaParaPantalla(v, _montoPorAplicar(d));
+}
+
+async function _opVenta(d, porCliente) {
+    const monto = _montoPorAplicar(d);
+    let elegido = null;
+    let advertencia = null;
+    let aprox = null; // primer cliente con cuentas que se acercan (si nadie cuadra exacto)
+    for (const c of d.candidatos.slice(0, 3)) {
+      if (!c.nombre) continue;
+      if (!porCliente.has(c.nombre)) {
+        try { porCliente.set(c.nombre, await pendientesCliente({ nombre: c.nombre })); }
+        catch (err) { porCliente.set(c.nombre, { cuentas: [], advertencia: `Kore no respondió: ${err.message}` }); }
+      }
+      const p = porCliente.get(c.nombre);
+      if (p.advertencia) advertencia = p.advertencia;
+      // Las cuentas a las que el depósito ya está ligado no se vuelven a sugerir.
+      const yaFacturas = new Set(d.yaLigado?.facturas ?? []);
+      const m = _mejorCoincidencia(p.cuentas.filter(k => !yaFacturas.has(k.remision)), monto);
+      if (m.tipo) { elegido = { ...m, rfc: c.rfc, nombre: c.nombre }; break; }
+      if (!aprox && m.aproximadas.length) aprox = { rfc: c.rfc, nombre: c.nombre, aproximadas: m.aproximadas };
+    }
+    const limpia = x => ({ id: String(x.id), remision: x.remision, factura: x.factura, fecha: x.fecha ? String(x.fecha) : null,
+      total: x.total, saldo: x.saldo, almacen: x.almacen });
+    const op = { updateOne: {
+      filter: { movId: d.id },
+      update: { $set: {
+        deposito: monto, rfc: elegido?.rfc ?? aprox?.rfc ?? null, nombre: elegido?.nombre ?? aprox?.nombre ?? null,
+        tipo: elegido?.tipo ?? null,
+        cuentas: (elegido?.cuentas ?? []).map(limpia), alternativas: elegido?.alternativas ?? 0,
+        aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif })),
+        advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
+      } },
+      upsert: true,
+    } };
+    return { op, elegido };
+}
+
+const MESES_PENDIENTES = 6;
+const VENTANA_DIAS = 30; // Kore no acepta rangos de más de 31 días
+const _cachePendientes = new Map(); // nombre normalizado → { en, r }
+const TTL_PENDIENTES = 10 * 60 * 1000;
+
+/**
+ * Cuentas por cobrar con saldo del cliente en Kore (últimos 6 meses, ventanas de
+ * 30 días). Kore filtra por palabra del nombre, así que se pide la palabra más
+ * distintiva y se quedan solo las del mismo cliente (todas las palabras).
+ */
+async function pendientesCliente({ nombre, meses = MESES_PENDIENTES }) {
+  const n = String(nombre ?? '').trim();
+  if (!n) throw new BadRequestError('Falta el nombre del cliente');
+  const clave = `${n.toUpperCase()}|${meses}`;
+  const c = _cachePendientes.get(clave);
+  if (c && Date.now() - c.en < TTL_PENDIENTES) return c.r;
+
+  const { sincronizarCuentasPendientes } = require('../erp/erp-sync.service');
+  const palabra = palabraBusqueda(n);
+  const hoy = new Date();
+  const ventanas = [];
+  const totalDias = Math.min(Number(meses) || MESES_PENDIENTES, 12) * 30;
+  for (let fin = 0; fin < totalDias; fin += VENTANA_DIAS) {
+    const hasta = new Date(hoy.getTime() - fin * 86400000);
+    const desde = new Date(hasta.getTime() - (VENTANA_DIAS - 1) * 86400000);
+    ventanas.push([desde.toISOString().slice(0, 10), hasta.toISOString().slice(0, 10)]);
+  }
+  const vistas = new Map();
+  let fallidas = 0;
+  for (let i = 0; i < ventanas.length; i += 2) {
+    const resp = await Promise.all(ventanas.slice(i, i + 2).map(([d, h]) =>
+      sincronizarCuentasPendientes({ fechaDesde: `${d}T00:00:00-06:00`, fechaHasta: `${h}T23:59:59-06:00`, estadoCobro: 'pendiente', nombrePersona: palabra })
+        .catch(() => { fallidas++; return { raw: [] }; })));
+    for (const { raw } of resp) {
+      for (const cta of raw ?? []) {
+        if (!(Number(cta.saldoActual) > 0.009) || !mismoCliente(cta.nombrePersona, n)) continue;
+        const id = cta.id ?? `${cta.serieExterna}-${cta.folioExterno}`;
+        vistas.set(id, {
+          id, remision: cta.serieExterna && cta.folioExterno ? `${cta.serieExterna}-${cta.folioExterno}` : null,
+          factura: cta.serieFactura && cta.folioFactura ? `${cta.serieFactura}-${cta.folioFactura}` : null,
+          folioFiscal: cta.folioFiscal || null, fecha: cta.fechaCreacion ?? null,
+          total: _r2(cta.total), saldo: _r2(cta.saldoActual), tipoPago: cta.tipoPago ?? null,
+          almacen: cta.almacen ?? null, cliente: String(cta.nombrePersona ?? '').trim(),
+        });
+      }
+    }
+  }
+  const cuentas = [...vistas.values()].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+  await _pegarDepositosLigados(cuentas);
+  const r = { nombre: n, palabra, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
+    advertencia: fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null };
+  if (!fallidas) _cachePendientes.set(clave, { en: Date.now(), r });
+  return r;
+}
+
+/** Excel: hoja de cuentas → clientes (con los filtros de la pantalla) y hoja de no identificados con sugerencia. */
+async function excel({ q, tipo, banco } = {}) {
+  const ExcelJS = require('exceljs');
+  const [ctas, sug] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco })]);
+  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)' };
+  const wb = new ExcelJS.Workbook();
+  const MONEDA = '"$"#,##0.00';
+  const FECHA = 'dd/mm/yyyy';
+  const _f = d => (d ? new Date(d) : null);
+  const _encabezado = ws => {
+    const r = ws.getRow(1);
+    r.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    r.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1D4ED8' } };
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: ws.columns.length } };
+  };
+
+  const ws1 = wb.addWorksheet('Cuentas y clientes');
+  ws1.columns = [
+    { header: 'Tipo', key: 'tipo', width: 16 }, { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 32 },
+    { header: 'Banco', key: 'banco', width: 11 }, { header: 'Clientes de la cuenta', key: 'nCli', width: 10 },
+    { header: 'Cliente', key: 'nombre', width: 42 }, { header: 'RFC', key: 'rfc', width: 15 },
+    { header: 'Principal', key: 'principal', width: 10 }, { header: '% de los pagos', key: 'part', width: 10 },
+    { header: 'Depósitos', key: 'dep', width: 10 }, { header: 'Total', key: 'total', width: 15, style: { numFmt: MONEDA } },
+    { header: 'Primer pago', key: 'primer', width: 12, style: { numFmt: FECHA } }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
+    { header: 'Facturas (últimas 30)', key: 'facturas', width: 60 },
+  ];
+  for (const c of ctas.cuentas) {
+    for (const cl of c.clientes) {
+      const row = ws1.addRow({ tipo: ETQ[c.tipo] ?? c.tipo, valor: c.valor, banco: c.banco, nCli: c.clientes.length, nombre: cl.nombre, rfc: cl.rfc,
+        principal: c.clientes.length > 1 ? (cl.principal ? 'Sí' : 'Ocasional') : '', part: cl.participacion / 100,
+        dep: cl.depositos, total: cl.total, primer: _f(cl.primerPago), ultimo: _f(cl.ultimoPago), facturas: (cl.facturas ?? []).join(', ') });
+      row.getCell('part').numFmt = '0.0%';
+      if (c.clientes.length > 1) row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF7D6' } };
+    }
+  }
+  _encabezado(ws1);
+
+  const ws2 = wb.addWorksheet('No identificados sugeridos');
+  ws2.columns = [
+    { header: 'Fecha', key: 'fecha', width: 12, style: { numFmt: FECHA } }, { header: 'Banco', key: 'banco', width: 11 },
+    { header: 'Folio', key: 'folio', width: 14 }, { header: 'Autorización', key: 'aut', width: 14 },
+    { header: 'Depósito', key: 'dep', width: 14, style: { numFmt: MONEDA } }, { header: 'Tipo', key: 'tipo', width: 16 },
+    { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 30 }, { header: 'Cliente probable', key: 'nombre', width: 42 },
+    { header: 'RFC', key: 'rfc', width: 15 }, { header: '% de los pagos de la cuenta', key: 'part', width: 12 },
+    { header: 'Pagos desde la cuenta', key: 'pagos', width: 10 }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
+    { header: 'Venta sugerida', key: 'venta', width: 40 },
+    { header: 'Cómo cuadra', key: 'como', width: 16 },
+    { header: 'Concepto', key: 'concepto', width: 70 },
+  ];
+  const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos' };
+  for (const d of sug.depositos) {
+    const v = d.ventaSugerida;
+    for (const cl of d.candidatos) {
+      const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito,
+        tipo: ETQ[d.huella.tipo] ?? d.huella.tipo, valor: d.huella.valor, nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion / 100,
+        pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
+        venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')
+          : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `≈ ${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ') : ''),
+        como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : (v?.aproximadas?.length && v.rfc === cl.rfc ? 'Aproximada' : '') });
+      row.getCell('part').numFmt = '0.0%';
+      if (v?.tipo && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; }
+      else if (v?.aproximadas?.length && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; }
+      if (cl.principal) row.getCell('nombre').font = { bold: true };
+    }
+  }
+  _encabezado(ws2);
+
+  const hoy = new Date().toISOString().slice(0, 10);
+  return { buffer: await wb.xlsx.writeBuffer(), filename: `cuentas-y-clientes-${hoy}.xlsx` };
+}
+
+module.exports = { reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
+  _marcarParticipacion, _mejorCoincidencia, _yaLigado, APROX_PCT, APROX_MAX };

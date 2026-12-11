@@ -51,6 +51,7 @@
 
 const ExcelJS = require('exceljs');
 const crypto  = require('crypto');
+const { derivarIdsBBVA, normalizeAuthNum } = require('./bank-ids');
 
 // ── Tipos de celda ExcelJS (ValueType) ────────────────────────────────────────
 const CELL_TYPE = {
@@ -216,18 +217,6 @@ function clasificar(concepto) {
     if (re.test(concepto)) return label;
   }
   return null;
-}
-
-// ── Normalización de número de autorización ───────────────────────────────────
-// Elimina ceros a la izquierda para que "00199480" y "199480" sean equivalentes.
-// Se aplica en todos los parsers al asignar numeroAutorizacion.
-function normalizeAuthNum(val) {
-  if (!val) return null;
-  // Strip apóstrofes iniciales (prefijo de texto de Excel: "'000000337041" → "000000337041")
-  const s = String(val).trim().replace(/^'+/, '');
-  if (!s) return null;
-  // Strip ceros iniciales: "00199480" → "199480"
-  return s.replace(/^0+(?=\d)/, '') || s;
 }
 
 // ── Helpers de conversión ─────────────────────────────────────────────────────
@@ -804,119 +793,10 @@ function parseBBVA(sheet) {
     // Descartar filas completamente vacías (sin fecha ni concepto ni saldo)
     if (!fechaDate && !concepto && toNumber(col5) === null) return;
 
-    // Extraer autorización: primer bloque numérico después del '/'
-    // Se toma solo la parte numérica inicial del token para evitar que
-    // valores como "04711358/7607235" (sin espacio) se almacenen como
-    // un único token compuesto que nunca coincide al normalizar.
-    let numeroAutorizacion = null;
-    const slashIdx = concepto.indexOf('/');
-    if (slashIdx !== -1) {
-      const afterSlash = concepto.substring(slashIdx + 1).trim();
-      const firstToken = afterSlash.split(/\s+/)[0];
-      if (firstToken) {
-        const numMatch = firstToken.match(/^(\d+)/);
-        numeroAutorizacion = numMatch ? numMatch[1] : firstToken;
-      }
-    }
-
-    // Fallback: "CH-{número}" → cheques pagados en extracto resumido BBVA.
-    // "CH-0003264 0109031014" no contiene '/' por lo que el bloque anterior
-    // no extrae nada.  Extraer el número del prefijo "CH-" produce auth "3264",
-    // que coincide con el auth "3264" de "CHEQUE PAGADO NO. . / 0003264 ..."
-    // y permite que Capa 1b los deduplique correctamente.
-    if (!numeroAutorizacion) {
-      const chMatch = concepto.match(/\bCH-0*(\d+)/i);
-      if (chMatch) numeroAutorizacion = chMatch[1];
-    }
-
-    // Caso real 2026-07-30: "DEPOSITO EFECTIVO PRACTIC / ******1014 MATELECTRICO 4908
-    // FOLIO:0097" — el bloque justo después del '/' NO es una autorización bancaria, es el
-    // número de cuenta/terminal ENMASCARADO (identifica la caja donde se hizo el depósito en
-    // efectivo, no la transacción — se repite igual en TODOS los depósitos de esa terminal,
-    // aunque sean de folios distintos). El fallback de arriba (^(\d+)) nunca matcheaba esto
-    // porque el token empieza con '*', así que quedaba el token completo con asteriscos. Sin
-    // este guard, 8 depósitos reales del mismo día con el mismo monto colisionaban en el
-    // dedup intra-lote (Capa A: banco+auth+monto, ver bank.service.js) porque compartían el
-    // mismo "auth" falso — se perdían 6 de 8 depósitos genuinos. No hay autorización bancaria
-    // real en un depósito en efectivo, así que null es más honesto que guardar la cuenta
-    // enmascarada como si fuera una.
-    if (numeroAutorizacion && /^\*+\d+$/.test(numeroAutorizacion)) {
-      numeroAutorizacion = null;
-    }
-
-    // Caso real 2026-10-02: "FUNDACION BBVA MEXIC08323 / FBB921214 9F3 0000034984..."
-    // — débito periódico (programa de redondeo/donación de BBVA). El token tras '/'
-    // ("FBB921214") NO es un identificador de transacción: es un código de programa
-    // FIJO que se repite IDÉNTICO en cada cargo recurrente (confirmado: mismo token en
-    // cargos de marzo y 3 cargos distintos el mismo día de junio, con montos y saldos
-    // distintos). Sin este guard, Capa 1b del dedup (bank.service.js, por
-    // numeroAutorizacion+monto, SIN ventana de fecha) trataba cada cargo nuevo como
-    // reimport de uno viejo con el mismo monto — se perdió un retiro real de $4000 el
-    // 2026-10-01 porque ya existía un cargo de $4000 con el mismo token en junio. Mismo
-    // guard que el de cuenta enmascarada de arriba: null es más honesto que un "auth"
-    // que en realidad es un código de programa compartido entre transacciones distintas.
-    if (/\bFUNDACION\s+BBVA\s+MEXIC/i.test(concepto)) {
-      numeroAutorizacion = null;
-    }
-
-    // Caso real 2026-10-19: "APLI TASA DE DES CREDITO / 175092781 TERMINALES PUNTO DE
-    // VENTA" e "IVA TASA DE DESC CREDITO / 175092773 TERMINALES PUNTO DE VENTA" — comisiones,
-    // IVA y ventas de terminal punto de venta (TPV). El token tras '/' NO es un folio de
-    // transacción: es un número de terminal/lote que puede repetirse junto con el mismo monto
-    // en registros de otras fechas. Sin este guard, Capa 1b del dedup (bank.service.js, por
-    // numeroAutorizacion+monto, SIN ventana de fecha) reportó 6 movimientos reales de un mismo
-    // archivo como "ya existían" y ninguno se insertó, aunque no estaban en la base. Mismo
-    // guard que los de arriba: null es más honesto que un "auth" que en realidad identifica
-    // la terminal, no la transacción.
-    if (/\bTERMINALES\s+PUNTO\s+DE\s+VENTA\b/i.test(concepto)) {
-      numeroAutorizacion = null;
-    }
-
-    // Caso real 2026-12-02: "COM SERV BBVA NET CAS / 00500224 SICOCO NOV 2026" e
-    // "IVA COM SERVICIOS BNTC / 00500224 SICOCO NOV 2026" — comisiones mensuales del
-    // servicio SICOCO. El token tras '/' ("00500224") NO es un folio de transacción:
-    // es el número de contrato/cliente del servicio, FIJO para todos los cargos
-    // mensuales (confirmado contra BD: mismo token en cargos de dic-2025, mar, may,
-    // jun, jul, ago y sep 2026, con los dos cargos recurrentes de monto IDÉNTICO
-    // cada mes: $830 y $132.80). Sin este guard, Capa 1b del dedup (bank.service.js,
-    // por numeroAutorizacion+monto, SIN ventana de fecha) comparó el cargo de
-    // noviembre contra el de un mes anterior con el mismo monto y lo descartó como
-    // "ya existía" — se perdieron 2 movimientos reales. Mismo guard que los de
-    // arriba: null es más honesto que un "auth" que en realidad identifica el
-    // contrato, no la transacción.
-    if (/\bSICOCO\b/i.test(concepto)) {
-      numeroAutorizacion = null;
-    }
-
-    // Caso real 2026-12-02: "PENA BAJA FACTURACION / 005092781 TARJETAS BANCARIAS
-    // (TPV) MES ANTERIOR" y "CONTRATACI-AFI COMER FIS / 005092781 CONTRATO RECEPCION
-    // TARJETAS BANCARIAS" — comisiones del contrato de recepción de tarjetas (TPV).
-    // El token tras '/' ("005092781") es el número de contrato, no de transacción
-    // (confirmado contra BD: mismo token repetido en cargos del mismo contrato).
-    // Mismo riesgo de falso positivo en Capa 1b que el guard de SICOCO de arriba.
-    if (/\bTARJETAS\s+BANCARIAS\b|\bCONTRATO\s+RECEPCION\s+TARJETAS\b/i.test(concepto)) {
-      numeroAutorizacion = null;
-    }
-
-    // Extraer clave de rastreo SPEI para MORA SPEI NORMABANXICO.
-    // BBVA incrusta el ID único de la transacción tras "COMPENSACION DE ":
-    //   "MORA SPEI NORMABANXICO / COMPENSACION DE 8846APR1202605085280762645"
-    // Ese token (alfanumérico, ≥10 chars) es estable entre exportaciones y
-    // permite deduplicar en Layer 1c aunque el hash difiera por whitespace.
-    let referenciaNumerica = null;
-    const moraSpeiMatch = concepto.match(/\bCOMPENSACION\s+DE\s+([A-Z0-9]{10,})/i);
-    if (moraSpeiMatch) {
-      referenciaNumerica = moraSpeiMatch[1];
-    }
-
-    // Folio real del depósito en efectivo — "FOLIO:0097" en el mismo concepto de arriba. Es
-    // el identificador único de la transacción (a diferencia de la cuenta enmascarada del
-    // bloque anterior, que se repite entre depósitos distintos de la misma terminal). Mismo
-    // campo/patrón que usa moraSpeiMatch arriba, para no inventar uno nuevo.
-    if (!referenciaNumerica) {
-      const folioMatch = concepto.match(/\bFOLIO:\s*(\d+)/i);
-      if (folioMatch) referenciaNumerica = folioMatch[1];
-    }
+    // Extracción de No. de Autorización / Referencia numérica: movida a
+    // bank-ids.js#derivarIdsBBVA (Fase 3, PR3a, refactor puro — mismas
+    // guardas verbatim, ver ese archivo para el detalle de cada caso real).
+    const { numeroAutorizacion, referenciaNumerica } = derivarIdsBBVA(concepto);
 
     const cargoRaw = toNumber(col3);
     // El hash se calcula con fechaDate (null si el archivo no trae fecha).
@@ -1308,4 +1188,11 @@ async function parseBankFile(buffer, banco) {
   return { movements: validMovs, sinFecha: sinFechaMovs, sinImporte: sinImporteMovs, summary: summaryConFecha, errors };
 }
 
-module.exports = { parseBankFile, CATEGORIAS, clasificar, makeHash, TEMPLATE_SIGNATURE_SHEET, TEMPLATE_SIGNATURE_VALUE };
+module.exports = {
+  parseBankFile,
+  CATEGORIAS,
+  clasificar,
+  makeHash,
+  TEMPLATE_SIGNATURE_SHEET,
+  TEMPLATE_SIGNATURE_VALUE,
+};

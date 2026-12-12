@@ -246,6 +246,12 @@ async function sugerencias({ banco, todos = false } = {}) {
   const todosLos = [...lista, ...otros, ...sinDatoFinal.map(m => ({ ..._base(m), huella: null, candidatos: [], ventaSugerida: null, motivo: 'sin_dato' }))];
   // Clase (2026-12-11, sin tocar Bancos): con variación / efectivo / plataforma / otros / cliente.
   for (const d of todosLos) Object.assign(d, clasificar(d));
+  // Shopify / Stripe: la venta en línea que explica el depósito también se marca como venta sugerida.
+  for (const d of todosLos) {
+    if (!d.candidatos.length && d.clase === 'plataforma' && CLIENTE_PLATAFORMA[d.claseDetalle]) {
+      d.ventaSugerida = _ventaParaPantalla(ventas.get(d.id), _montoPorAplicar(d));
+    }
+  }
   await _pegarFichasEfectivo(todosLos.filter(d => d.clase === 'efectivo'));
   const porClase = {};
   for (const d of todosLos) {
@@ -262,9 +268,9 @@ async function sugerencias({ banco, todos = false } = {}) {
       conHuella: conHuella.length,
       conSugerencia: lista.length,
       montoConSugerencia: _r2(lista.reduce((s, x) => s + x.deposito, 0)),
-      conVenta: lista.filter(x => x.ventaSugerida?.tipo).length,
+      conVenta: todosLos.filter(x => x.ventaSugerida?.tipo).length,
       // Por número, no .sort() (ordenaba "Thu Dec 10…" después de "Fri Dec 11…" y daba una hora vieja).
-      ventasCalculadasEn: _masReciente(lista.map(x => x.ventaSugerida?.calculadoEn)),
+      ventasCalculadasEn: _masReciente(todosLos.map(x => x.ventaSugerida?.calculadoEn)),
       porClase,
     },
     depositos: visibles,
@@ -272,13 +278,14 @@ async function sugerencias({ banco, todos = false } = {}) {
 }
 
 const RE_EFECTIVO = /EFECTIVO|PRACTIC/i;
-const PLATAFORMAS = [['Shopify', /SHOPIFY/i], ['Stripe', /STRIPE/i], ['AMEX', /\bAMEX\b/i], ['Mercado Pago', /MERCADO\s*\*\s*PAGO/i]];
+// Solo Shopify y Stripe (2026-12-11: AMEX y Mercado Pago regresan a "de cliente", como antes).
+const PLATAFORMAS = [['Shopify', /SHOPIFY/i], ['Stripe', /STRIPE/i]];
 
 /**
  * Qué es el depósito, para no perseguir como "cliente" lo que no lo es (2026-12-11):
  * - variacion: ya ligado en Bancos y solo sobran ≤ $50 (centavos/redondeo).
  * - otros: intereses del banco, transferencias de prueba, centavos (< $1).
- * - plataforma: liquidación de Shopify / Stripe / AMEX / Mercado Pago (no es un cliente pagando).
+ * - plataforma: liquidación de Shopify / Stripe (no es un cliente pagando).
  * - efectivo: depósito en efectivo (ventanilla o practicaja), normalmente de una sucursal.
  * - cliente: lo demás.
  */
@@ -289,8 +296,7 @@ function clasificar(d) {
   if (/PRUEBA/i.test(t)) return { clase: 'otros', claseDetalle: 'Transferencia de prueba' };
   if ((d.deposito ?? 0) < 1) return { clase: 'otros', claseDetalle: 'Centavos' };
   const p = PLATAFORMAS.find(([, re]) => re.test(t));
-  // Mercado Pago como banco del cliente (Banamex "Institución Emisora: Mercado Pago" con nombre) sí es cliente.
-  if (p && !(p[0] === 'Mercado Pago' && /Nombre del Emisor/i.test(t))) return { clase: 'plataforma', claseDetalle: p[0] };
+  if (p) return { clase: 'plataforma', claseDetalle: p[0] };
   if (RE_EFECTIVO.test(t) && !d.candidatos?.length) return { clase: 'efectivo', claseDetalle: /PRACTIC/i.test(t) ? 'Practicaja' : 'Ventanilla' };
   return { clase: 'cliente', claseDetalle: null };
 }
@@ -316,8 +322,41 @@ const _cachePlataforma = new Map();
 async function ventasPlataforma(id) {
   const { depositos } = await sugerencias({ todos: true });
   const d = depositos.find(x => x.id === String(id));
-  const cfg = d && d.clase === 'plataforma' ? CLIENTE_PLATAFORMA[d.claseDetalle] : null;
+  const r = d ? await _calcPlataforma(d) : null;
+  if (!r) return null;
+  // Al abrirlo se guarda como venta sugerida (así sale en la tabla y en "Solo con venta sugerida").
+  const VentaSugerida = require('./VentaSugerida.model');
+  const op = _opPlataforma(d, r);
+  await VentaSugerida.bulkWrite([op]);
+  const v = await VentaSugerida.findOne({ movId: d.id }).lean();
+  return { ...r, ventaSugerida: _ventaParaPantalla(v, _montoPorAplicar(d)) };
+}
+
+/**
+ * Venta sugerida de un depósito de Shopify / Stripe: la mejor combinación de 1 a 3 ventas
+ * en línea (o, si no hay, el mejor tramo de días seguidos) menos la comisión.
+ */
+function _opPlataforma(d, r) {
+  const mejor = r.porVenta[0] ?? null;
+  const tramo = mejor ? null : (r.tramos[0] ?? null);
+  const set = {
+    deposito: _montoPorAplicar(d), rfc: null, nombre: r.clienteKore,
+    tipo: mejor || tramo ? 'plataforma' : null,
+    cuentas: (mejor?.ventas ?? []).map(v => ({ id: v.remision, remision: v.remision, factura: null, fecha: v.dia,
+      total: v.total, saldo: v.saldo, almacen: v.almacen, conDescuento: null })),
+    aproximadas: [],
+    alternativas: mejor ? Math.max(0, r.opcionesPorVenta - 1) : Math.max(0, r.tramos.length - 1),
+    plataforma: { procesador: r.procesador, total: (mejor ?? tramo)?.total ?? null, comision: (mejor ?? tramo)?.comision ?? null,
+      pct: (mejor ?? tramo)?.pct ?? null, tramo: tramo ? { desde: tramo.desde, hasta: tramo.hasta, ventas: tramo.ventas } : null },
+    advertencia: null, calculadoEn: new Date(),
+  };
+  return { updateOne: { filter: { movId: d.id }, update: { $set: set }, upsert: true } };
+}
+
+async function _calcPlataforma(d) {
+  const cfg = d.clase === 'plataforma' ? CLIENTE_PLATAFORMA[d.claseDetalle] : null;
   if (!cfg) return null;
+  const deposito = _montoPorAplicar(d);
   const dia = _dia(d.fecha);
   const desde = _sumaDias(dia, -DIAS_PLATAFORMA);
   const clave = `${cfg.palabra}|${desde}|${dia}`;
@@ -347,30 +386,30 @@ async function ventasPlataforma(id) {
     for (let j = i; j < dias.length && j < i + 5; j++) {
       suma = _r2(suma + dias[j].total); ventas += dias[j].ventas;
       if (dias[j].dia > dia) break;
-      const comision = suma > 0 ? (suma - d.deposito) / suma : null;
+      const comision = suma > 0 ? (suma - deposito) / suma : null;
       if (comision != null && comision >= -0.001 && comision <= COMISION_MAX) {
-        tramos.push({ desde: dias[i].dia, hasta: dias[j].dia, ventas, total: suma, comision: _r2(suma - d.deposito), pct: Math.round(comision * 10000) / 100 });
+        tramos.push({ desde: dias[i].dia, hasta: dias[j].dia, ventas, total: suma, comision: _r2(suma - deposito), pct: Math.round(comision * 10000) / 100 });
       }
     }
   }
   tramos.sort((a, b) => a.pct - b.pct);
   // Ventas sueltas (1 a 3) cuyo total menos la comisión da el depósito: la plataforma paga por
   // pedido, no el día completo (el cliente de Kore también tiene ventas con otras formas de pago).
-  const xs = ventas.filter(v => v.total >= d.deposito * 0.3 && v.total <= d.deposito / (1 - COMISION_MAX) + TOL)
+  const xs = ventas.filter(v => v.total >= deposito * 0.3 && v.total <= deposito / (1 - COMISION_MAX) + TOL)
     .sort((a, b) => b.dia.localeCompare(a.dia)).slice(0, 60);
   const combos = [];
   const prueba = sel => {
     const total = _r2(sel.reduce((s2, v) => s2 + v.total, 0));
-    const pct = total > 0 ? (total - d.deposito) / total : -1;
-    if (pct >= -0.0005 && pct <= COMISION_MAX) combos.push({ ventas: sel, total, comision: _r2(total - d.deposito), pct: Math.round(pct * 10000) / 100 });
+    const pct = total > 0 ? (total - deposito) / total : -1;
+    if (pct >= -0.0005 && pct <= COMISION_MAX) combos.push({ ventas: sel, total, comision: _r2(total - deposito), pct: Math.round(pct * 10000) / 100 });
   };
   for (let i = 0; i < xs.length; i++) {
     prueba([xs[i]]);
     for (let j = i + 1; j < xs.length; j++) {
-      if (xs[i].total + xs[j].total > d.deposito / (1 - COMISION_MAX) + TOL) continue;
+      if (xs[i].total + xs[j].total > deposito / (1 - COMISION_MAX) + TOL) continue;
       prueba([xs[i], xs[j]]);
       for (let k = j + 1; k < xs.length && combos.length < 400; k++) {
-        if (xs[i].total + xs[j].total + xs[k].total > d.deposito / (1 - COMISION_MAX) + TOL) continue;
+        if (xs[i].total + xs[j].total + xs[k].total > deposito / (1 - COMISION_MAX) + TOL) continue;
         prueba([xs[i], xs[j], xs[k]]);
       }
     }
@@ -593,7 +632,7 @@ function _ventaParaPantalla(v, deposito) {
   if (!v) return null;
   if (Math.abs((v.deposito ?? 0) - deposito) > TOL) return null; // el depósito cambió: recalcular
   return { tipo: v.tipo, rfc: v.rfc, nombre: v.nombre, cuentas: v.cuentas ?? [], alternativas: v.alternativas ?? 0,
-    aproximadas: v.aproximadas ?? [],
+    aproximadas: v.aproximadas ?? [], plataforma: v.plataforma ?? null,
     advertencia: v.advertencia ?? null, calculadoEn: v.calculadoEn };
 }
 
@@ -617,18 +656,28 @@ async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
   let { depositos } = await sugerencias({});
+  let plataformas = depositos.filter(d => !d.candidatos.length && d.clase === 'plataforma' && CLIENTE_PLATAFORMA[d.claseDetalle]);
   depositos = depositos.filter(d => d.candidatos.length);
-  if (soloNuevos) depositos = depositos.filter(d => !d.ventaSugerida);
+  if (soloNuevos) { depositos = depositos.filter(d => !d.ventaSugerida); plataformas = plataformas.filter(d => !d.ventaSugerida); }
   const porCliente = new Map(); // nombre → pendientes (una consulta a Kore por cliente)
   const ops = [];
   let conVenta = 0;
+  for (const d of plataformas) {
+    try {
+      const r = await _calcPlataforma(d);
+      if (!r) continue;
+      const op = _opPlataforma(d, r);
+      if (op.updateOne.update.$set.tipo) conVenta++;
+      ops.push(op);
+    } catch (_) { /* Kore no respondió: se queda el cálculo anterior */ }
+  }
   for (const d of depositos) {
     const { op, elegido } = await _opVenta(d, porCliente);
     if (elegido) conVenta++;
     ops.push(op);
   }
   if (ops.length) await VentaSugerida.bulkWrite(ops, { ordered: false });
-  return { depositos: depositos.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
+  return { depositos: depositos.length + plataformas.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
 }
 
 /**
@@ -870,6 +919,11 @@ async function excel({ q, tipo, banco } = {}) {
     { header: 'Concepto', key: 'concepto', width: 70 },
   ];
   const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago' };
+  const _textoPlataforma = v => {
+    const pl = v.plataforma ?? {};
+    const que = v.cuentas.length ? v.cuentas.map(k => k.remision).join(' + ') : (pl.tramo ? `ventas del ${pl.tramo.desde} al ${pl.tramo.hasta}` : '');
+    return `${que} (comisión ${pl.pct ?? '?'} %)${v.alternativas ? ` · ⚠ +${v.alternativas} opciones` : ''}`;
+  };
   const CLASE = { variacion: 'Con variación', efectivo: 'Efectivo', plataforma: 'Plataforma', otros: 'Otros (no es cliente)', cliente: 'Cliente' };
   for (const d of sug.depositos) {
     const v = d.ventaSugerida;
@@ -877,7 +931,8 @@ async function excel({ q, tipo, banco } = {}) {
     if (!d.candidatos.length) {
       ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
         tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : '', valor: d.huella?.valor ?? '', concepto: d.concepto,
-        venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}` : '') });
+        venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}`
+          : (v?.tipo === 'plataforma' ? _textoPlataforma(v) : '')) });
       continue;
     }
     for (const cl of d.candidatos) {
@@ -902,4 +957,4 @@ async function excel({ q, tipo, banco } = {}) {
 
 module.exports = {
   _masReciente, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
-  ventasPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };
+  ventasPlataforma, _calcPlataforma, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

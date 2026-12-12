@@ -24,13 +24,17 @@ const ventaSugeridaSchema = new mongoose.Schema({
   // 'saldo' = una cuenta cuyo saldo cuadra · 'total' = una cuyo total cuadra ·
   // 'suma' = varias cuentas cuyos saldos suman el depósito · 'descuento' = una cuyo saldo con
   // el descuento de pronto pago cuadra · null = ninguna cuadra
-  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', null], default: null },
+  // 'plataforma' = depósito de Shopify / Stripe: venta(s) en línea de Kore menos la comisión
+  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', 'plataforma', null], default: null },
   cuentas:   { type: [cuentaSchema], default: [] },
   // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (≤ 10 %, máx. $2,000),
   // de la más cercana a la más lejana, con la diferencia (depósito − saldo).
   aproximadas: { type: [new mongoose.Schema({ cuenta: cuentaSchema, dif: Number }, { _id: false })], default: [] },
   // Otras combinaciones que también cuadran (para avisar que hay más de una opción)
   alternativas: { type: Number, default: 0 },
+  // Solo tipo 'plataforma': procesador, total de las ventas, comisión ($ y %) y, si no hubo
+  // ventas sueltas que cuadren, el tramo de días seguidos.
+  plataforma: { type: mongoose.Schema.Types.Mixed, default: null },
   advertencia:  { type: String, default: null },
   calculadoEn:  { type: Date, default: null },
 }, { collection: 'cuentas_clientes_ventas_sugeridas' });

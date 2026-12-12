@@ -164,8 +164,10 @@ test('clase del no identificado: variación, otros, plataforma, efectivo, client
   expect(clasificar({ concepto: 'ABONO TRANSFERENCIA SPEI | PRUEBA', deposito: 0.01 }).clase).toBe('otros');
   expect(clasificar({ concepto: 'Envio', deposito: 0.16 }).claseDetalle).toBe('Centavos');
   expect(clasificar({ concepto: 'SPEI RECIBIDOCITI MEXICO / 0118820581 124 9520891SHOPIFY', deposito: 11785.82 })).toEqual({ clase: 'plataforma', claseDetalle: 'Shopify' });
-  expect(clasificar({ concepto: 'VENTA NAL. AMEX / 145092169 145092169', deposito: 2474.18 }).claseDetalle).toBe('AMEX');
-  expect(clasificar({ concepto: 'MERCADO*PAGO', deposito: 306.17 }).claseDetalle).toBe('Mercado Pago');
+  // AMEX y Mercado Pago regresan a "de cliente" (2026-12-11); solo Shopify / Stripe son plataforma.
+  expect(clasificar({ concepto: 'VENTA NAL. AMEX / 145092169 145092169', deposito: 2474.18 }).clase).toBe('cliente');
+  expect(clasificar({ concepto: 'MERCADO*PAGO', deposito: 306.17 }).clase).toBe('cliente');
+  expect(clasificar({ concepto: 'SPEI RECIBIDOSANTANDER / 0193484934 014 5011283STRIPE', deposito: 270.38 })).toEqual({ clase: 'plataforma', claseDetalle: 'Stripe' });
   expect(clasificar({ concepto: 'Abono | Nombre del Emisor: JUAN PEREZ | Institución Emisora: Mercado Pago W', deposito: 3681 }).clase).toBe('cliente');
   expect(clasificar({ concepto: 'Depósito de efectivo | Sucursal: 913', deposito: 50000, candidatos: [] })).toEqual({ clase: 'efectivo', claseDetalle: 'Ventanilla' });
   expect(clasificar({ concepto: 'SPEI RECIBIDOBANORTE / 0164678724 072 0261002pago', deposito: 11564.23 }).clase).toBe('cliente');

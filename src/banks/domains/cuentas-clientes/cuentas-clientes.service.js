@@ -772,30 +772,44 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES, guardado = 
   }
   const vistas = new Map();
   let fallidas = 0;
-  // 3 ventanas a la vez (6 meses = 2 vueltas, ~7 s); antes 2 (3 vueltas, ~11 s).
-  for (let i = 0; i < ventanas.length; i += 3) {
-    const resp = await Promise.all(ventanas.slice(i, i + 3).map(([d, h]) =>
-      sincronizarCuentasPendientes({ fechaDesde: `${d}T00:00:00-06:00`, fechaHasta: `${h}T23:59:59-06:00`, estadoCobro: 'pendiente', nombrePersona: palabra })
-        .catch(() => { fallidas++; return { raw: [] }; })));
-    for (const { raw } of resp) {
-      for (const cta of raw ?? []) {
-        if (!(Number(cta.saldoActual) > 0.009) || !mismoCliente(cta.nombrePersona, n)) continue;
-        const id = cta.id ?? `${cta.serieExterna}-${cta.folioExterno}`;
-        vistas.set(id, {
-          id, remision: cta.serieExterna && cta.folioExterno ? `${cta.serieExterna}-${cta.folioExterno}` : null,
-          factura: cta.serieFactura && cta.folioFactura ? `${cta.serieFactura}-${cta.folioFactura}` : null,
-          folioFiscal: cta.folioFiscal || null, fecha: cta.fechaCreacion ?? null,
-          total: _r2(cta.total), saldo: _r2(cta.saldoActual), tipoPago: cta.tipoPago ?? null,
-          almacen: cta.almacen ?? null, cliente: String(cta.nombrePersona ?? '').trim(),
-        });
+  const consultar = async (termino) => {
+    // 3 ventanas a la vez (6 meses = 2 vueltas, ~7 s); antes 2 (3 vueltas, ~11 s).
+    for (let i = 0; i < ventanas.length; i += 3) {
+      const resp = await Promise.all(ventanas.slice(i, i + 3).map(([d, h]) =>
+        sincronizarCuentasPendientes({ fechaDesde: `${d}T00:00:00-06:00`, fechaHasta: `${h}T23:59:59-06:00`, estadoCobro: 'pendiente', nombrePersona: termino })
+          .catch(() => { fallidas++; return { raw: [] }; })));
+      for (const { raw } of resp) {
+        for (const cta of raw ?? []) {
+          if (!(Number(cta.saldoActual) > 0.009) || !mismoCliente(cta.nombrePersona, n)) continue;
+          const id = cta.id ?? `${cta.serieExterna}-${cta.folioExterno}`;
+          vistas.set(id, {
+            id, remision: cta.serieExterna && cta.folioExterno ? `${cta.serieExterna}-${cta.folioExterno}` : null,
+            factura: cta.serieFactura && cta.folioFactura ? `${cta.serieFactura}-${cta.folioFactura}` : null,
+            folioFiscal: cta.folioFiscal || null, fecha: cta.fechaCreacion ?? null,
+            total: _r2(cta.total), saldo: _r2(cta.saldoActual), tipoPago: cta.tipoPago ?? null,
+            almacen: cta.almacen ?? null, cliente: String(cta.nombrePersona ?? '').trim(),
+          });
+        }
       }
     }
+  };
+  // Primero por el nombre completo: Kore no encuentra algunas palabras sueltas
+  // ("ALEJANDRO" da 0 y "EDGAR ALEJANDRO SUMANO" sí trae sus cuentas). Si con el
+  // nombre completo no sale nada (p. ej. está escrito distinto en Kore), se
+  // intenta con la palabra más distintiva.
+  const busquedas = [...new Set([n.replace(/\s+/g, ' ').toUpperCase(), palabra].filter(Boolean))];
+  let buscadoCon = busquedas[0];
+  for (const termino of busquedas) {
+    buscadoCon = termino;
+    fallidas = 0;
+    await consultar(termino);
+    if (vistas.size || fallidas) break;
   }
   const cuentas = [...vistas.values()].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
   await _pegarDepositosLigados(cuentas);
   const avisoDesc = await _pegarDescuentos(cuentas);
   const avisos = [fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null, avisoDesc].filter(Boolean);
-  const r = { nombre: n, palabra, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
+  const r = { nombre: n, palabra: buscadoCon, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
     advertencia: avisos.length ? avisos.join(' ') : null };
   if (!avisos.length) {
     _cachePendientes.set(clave, { en: Date.now(), r });

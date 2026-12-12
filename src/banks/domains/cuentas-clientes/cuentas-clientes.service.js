@@ -758,7 +758,7 @@ async function _opVenta(d, porCliente) {
     for (const c of d.candidatos.slice(0, 3)) {
       if (!c.nombre) continue;
       if (!porCliente.has(c.nombre)) {
-        try { porCliente.set(c.nombre, await pendientesCliente({ nombre: c.nombre })); }
+        try { porCliente.set(c.nombre, await pendientesCliente({ nombre: c.nombre, rfc: c.rfc })); }
         catch (err) { porCliente.set(c.nombre, { cuentas: [], advertencia: `Kore no respondió: ${err.message}` }); }
       }
       const p = porCliente.get(c.nombre);
@@ -791,11 +791,28 @@ const _cachePendientes = new Map(); // nombre normalizado → { en, r }
 const TTL_PENDIENTES = 10 * 60 * 1000;
 
 /**
- * Cuentas por cobrar con saldo del cliente en Kore (últimos 6 meses, ventanas de
- * 30 días). Kore filtra por palabra del nombre, así que se pide la palabra más
- * distintiva y se quedan solo las del mismo cliente (todas las palabras).
+ * Nombres con los que el cliente está en Kore, del catálogo (Excel "Clientes-ids") por RFC.
+ * Si hay varios (duplicados), primero el que se parece al nombre de las facturas; máx. 2.
  */
-async function pendientesCliente({ nombre, meses = MESES_PENDIENTES, guardado = false }) {
+async function _nombresKore(rfc, nombre) {
+  const r = String(rfc ?? '').trim().toUpperCase();
+  if (!r || /^X[AE]XX/.test(r)) return []; // RFC genérico: no identifica a un cliente
+  const { ClienteCatalogo } = require('./ClienteCatalogo.model');
+  const cat = await ClienteCatalogo.find({ rfc: r }).select('nombre').limit(20).lean().catch(() => []);
+  const ns = [...new Set(cat.map(c => String(c.nombre ?? '').trim().replace(/\s+/g, ' ').toUpperCase()).filter(Boolean))];
+  ns.sort((a, b) => Number(mismoCliente(b, nombre)) - Number(mismoCliente(a, nombre)));
+  return ns.slice(0, 2);
+}
+
+/**
+ * Cuentas por cobrar con saldo del cliente en Kore (últimos 6 meses, ventanas de 30 días).
+ * Kore filtra por texto del nombre (y no encuentra algunas palabras sueltas, p. ej.
+ * "ALEJANDRO"), así que (2026-12-11):
+ *  - con RFC en el catálogo: se busca con el nombre EXACTO de Kore (una sola búsqueda);
+ *  - sin él: el nombre de las facturas y, si no sale nada, la palabra más distintiva,
+ *    una ventana a la vez para no provocar el 429 (demasiadas consultas) de Kore.
+ */
+async function pendientesCliente({ nombre, rfc = null, meses = MESES_PENDIENTES, guardado = false }) {
   const n = String(nombre ?? '').trim();
   if (!n) throw new BadRequestError('Falta el nombre del cliente');
   const clave = `${n.toUpperCase()}|${meses}`;
@@ -811,6 +828,7 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES, guardado = 
 
   const { sincronizarCuentasPendientes } = require('../erp/erp-sync.service');
   const palabra = palabraBusqueda(n);
+  const deCatalogo = await _nombresKore(rfc, n);
   const hoy = new Date();
   const ventanas = [];
   const totalDias = Math.min(Number(meses) || MESES_PENDIENTES, 12) * 30;
@@ -821,15 +839,15 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES, guardado = 
   }
   const vistas = new Map();
   let fallidas = 0;
-  const consultar = async (termino) => {
-    // 3 ventanas a la vez (6 meses = 2 vueltas, ~7 s); antes 2 (3 vueltas, ~11 s).
-    for (let i = 0; i < ventanas.length; i += 3) {
-      const resp = await Promise.all(ventanas.slice(i, i + 3).map(([d, h]) =>
+  const consultar = async (termino, aLaVez) => {
+    for (let i = 0; i < ventanas.length; i += aLaVez) {
+      const resp = await Promise.all(ventanas.slice(i, i + aLaVez).map(([d, h]) =>
         sincronizarCuentasPendientes({ fechaDesde: `${d}T00:00:00-06:00`, fechaHasta: `${h}T23:59:59-06:00`, estadoCobro: 'pendiente', nombrePersona: termino })
           .catch(() => { fallidas++; return { raw: [] }; })));
       for (const { raw } of resp) {
         for (const cta of raw ?? []) {
-          if (!(Number(cta.saldoActual) > 0.009) || !mismoCliente(cta.nombrePersona, n)) continue;
+          if (!(Number(cta.saldoActual) > 0.009)) continue;
+          if (!(deCatalogo.length ? deCatalogo.some(k => mismoCliente(cta.nombrePersona, k)) : mismoCliente(cta.nombrePersona, n))) continue;
           const id = cta.id ?? `${cta.serieExterna}-${cta.folioExterno}`;
           vistas.set(id, {
             id, remision: cta.serieExterna && cta.folioExterno ? `${cta.serieExterna}-${cta.folioExterno}` : null,
@@ -842,23 +860,27 @@ async function pendientesCliente({ nombre, meses = MESES_PENDIENTES, guardado = 
       }
     }
   };
-  // Primero por el nombre completo: Kore no encuentra algunas palabras sueltas
-  // ("ALEJANDRO" da 0 y "EDGAR ALEJANDRO SUMANO" sí trae sus cuentas). Si con el
-  // nombre completo no sale nada (p. ej. está escrito distinto en Kore), se
-  // intenta con la palabra más distintiva.
-  const busquedas = [...new Set([n.replace(/\s+/g, ' ').toUpperCase(), palabra].filter(Boolean))];
-  let buscadoCon = busquedas[0];
-  for (const termino of busquedas) {
-    buscadoCon = termino;
-    fallidas = 0;
-    await consultar(termino);
-    if (vistas.size || fallidas) break;
+  let buscadoCon;
+  if (deCatalogo.length) {
+    // Nombre exacto de Kore: 3 ventanas a la vez (6 meses = 2 vueltas, ~7 s).
+    buscadoCon = deCatalogo.join(' / ');
+    for (const k of deCatalogo) await consultar(k, 3);
+  } else {
+    // Sin catálogo: nombre de las facturas y, si no sale nada, la palabra; una a la vez.
+    const busquedas = [...new Set([n.replace(/\s+/g, ' ').toUpperCase(), palabra].filter(Boolean))];
+    buscadoCon = busquedas[0];
+    for (const termino of busquedas) {
+      buscadoCon = termino;
+      fallidas = 0;
+      await consultar(termino, 1);
+      if (vistas.size || fallidas) break;
+    }
   }
   const cuentas = [...vistas.values()].sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
   await _pegarDepositosLigados(cuentas);
   const avisoDesc = await _pegarDescuentos(cuentas);
   const avisos = [fallidas ? `Kore no respondió ${fallidas} de ${ventanas.length} consultas; puede faltar alguna cuenta.` : null, avisoDesc].filter(Boolean);
-  const r = { nombre: n, palabra: buscadoCon, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
+  const r = { nombre: n, palabra: buscadoCon, nombreKore: deCatalogo[0] ?? null, meses: totalDias / 30, cuentas, saldoTotal: _r2(cuentas.reduce((s, x) => s + x.saldo, 0)),
     advertencia: avisos.length ? avisos.join(' ') : null };
   if (!avisos.length) {
     _cachePendientes.set(clave, { en: Date.now(), r });

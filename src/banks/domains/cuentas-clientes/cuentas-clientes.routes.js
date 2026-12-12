@@ -41,9 +41,9 @@ router.get('/sugerencias/:id/plataforma', authenticate, permit(PERM), asyncHandl
   res.json(await service.ventasPlataforma(req.params.id));
 }));
 
-// GET /api/cuentas-clientes/pendientes?nombre= — cuentas por cobrar con saldo en Kore del cliente
+// GET /api/cuentas-clientes/pendientes?nombre=&rfc= — cuentas por cobrar con saldo en Kore del cliente
 router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  res.json(await service.pendientesCliente({ nombre: req.query.nombre, guardado: req.query.guardado === '1' }));
+  res.json(await service.pendientesCliente({ nombre: req.query.nombre, rfc: req.query.rfc || null, guardado: req.query.guardado === '1' }));
 }));
 
 // GET /api/cuentas-clientes/catalogo — cuántos clientes tiene el catálogo y cuándo se cargó

@@ -236,3 +236,11 @@ test('_mejorCoincidencia: suma de varias cuentas con descuento de pronto pago', 
   expect(r.cuentas.map(x => x.factura).sort()).toEqual(['A0-261205706', 'A0-261205728']);
   expect(r.cuentas[0].saldo).toBeGreaterThan(2700); // se devuelven las cuentas originales (saldo sin descuento)
 });
+
+// 2026-12-14: "Pago dif AO 4312" $73.10 = saldo con pronto pago $72.39 (saldo $498.04) → dif 0.71.
+test('_mejorCoincidencia: la venta sugerida compara también contra el saldo con pronto pago', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const r = _mejorCoincidencia([{ id: '1', remision: 'A0-261201381', factura: 'A0-261204312', total: 8581.6, saldo: 498.04, conDescuento: { saldo: 72.39, porcentaje: 4.96 } }], 73.1);
+  expect(r.tipo).toBeNull();
+  expect(r.aproximadas[0]).toMatchObject({ dif: 0.71, porDescuento: true });
+});

@@ -279,8 +279,9 @@ async function sugerencias({ banco, todos = false } = {}) {
       const c = porFolio.get(f.folio);
       if (c && !rfcs.has(c.rfc)) { rfcs.add(c.rfc); deFolio.push({ ...c, depositos: 0, total: 0, ultimoPago: null, facturas: [c.factura], principal: true }); }
     }
-    const ct = porTerminacion.get(String(m._id));
-    if (ct && !rfcs.has(ct.rfc)) { rfcs.add(ct.rfc); deFolio.push({ ...ct, depositos: 0, total: 0, ultimoPago: null, facturas: [ct.factura], principal: true }); }
+    for (const ct of porTerminacion.get(String(m._id)) ?? []) {
+      if (!rfcs.has(ct.rfc)) { rfcs.add(ct.rfc); deFolio.push({ ...ct, depositos: 0, total: 0, ultimoPago: null, facturas: [ct.factura], principal: true }); }
+    }
     let deCatalogo = [];
     if (!hist.length && !deFolio.length && h?.tipo === 'emisor') {
       deCatalogo = (await catalogo.clientesPorEmisor(h.valor).catch(() => []))
@@ -582,13 +583,43 @@ async function _clientesPorTerminacion(lista) {
         hallados.set(`${d.serie}-${d.folio}`, { rfc, nombre: d.receptor?.nombre ?? null, factura: `${d.serie}-${d.folio}`, deFolio: `${d.serie}-${d.folio}` });
       }
     }
-    if (hallados.size === 1) { out.set(x.id, [...hallados.values()][0]); continue; }
+    if (hallados.size === 1) { out.set(x.id, [[...hallados.values()][0]]); continue; }
     if (x.cortos.length > 1) {
       const c = await _clientePorVariasTerminaciones(CFDI, x, desde);
-      if (c) out.set(x.id, c);
+      if (c) out.set(x.id, [c]);
+      continue;
+    }
+    // Pago del RESTO de una factura ("Pago dif AO 4312" $73.10 de A0-261204312 $8,581.60, 2026-12-14):
+    // ninguna cuadra por total → las facturas más recientes con esa terminación que alcanzan el depósito
+    // (hasta 3 clientes); la venta sugerida revisa su saldo real en Kore.
+    if (!hallados.size) {
+      const c = x.cortos[0];
+      const docs = await CFDI.find({ serie: c.serie, folio: { $in: _foliosConTerminacion(c.terminacion, desde) }, tipoDeComprobante: 'I',
+        total: { $gte: x.deposito - TOL } }).select('serie folio fecha total receptor.rfc receptor.nombre').sort({ fecha: -1 }).lean();
+      const porRfc = new Map();
+      for (const d of docs) {
+        const rfc = d.receptor?.rfc;
+        if (!rfc || rfc === RFC_PUBLICO_GENERAL || porRfc.has(rfc)) continue;
+        porRfc.set(rfc, { rfc, nombre: d.receptor?.nombre ?? null, factura: `${d.serie}-${d.folio}`, deFolio: `${d.serie}-${d.folio}` });
+      }
+      if (porRfc.size) out.set(x.id, [...porRfc.values()].slice(0, 3));
     }
   }
   return out;
+}
+
+/** Folios completos (AAMM + consecutivo de 5 dígitos) de los meses desde `desde` que terminan en `terminacion`. */
+function _foliosConTerminacion(terminacion, desde) {
+  const meses = new Set();
+  for (const d = new Date(Date.UTC(desde.getUTCFullYear(), desde.getUTCMonth(), 1)); d <= new Date(); d.setUTCMonth(d.getUTCMonth() + 1)) {
+    meses.add(`${String(d.getUTCFullYear()).slice(2)}${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  meses.add(`${String(new Date().getUTCFullYear()).slice(2)}${String(new Date().getUTCMonth() + 1).padStart(2, '0')}`);
+  const libres = 5 - terminacion.length;
+  if (libres < 0) return [];
+  const folios = [];
+  for (const mm of meses) for (let i = 0; i < 10 ** libres; i++) folios.push(`${mm}${libres ? String(i).padStart(libres, '0') : ''}${terminacion}`);
+  return folios;
 }
 
 /**
@@ -597,17 +628,10 @@ async function _clientesPorTerminacion(lista) {
  * Los folios se arman completos (AAMM + consecutivo de 5 dígitos) para buscar por índice.
  */
 async function _clientePorVariasTerminaciones(CFDI, x, desde) {
-  const meses = [];
-  for (const d = new Date(Date.UTC(desde.getUTCFullYear(), desde.getUTCMonth(), 1)); d <= new Date(); d.setUTCMonth(d.getUTCMonth() + 1)) {
-    meses.push(`${String(d.getUTCFullYear()).slice(2)}${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
-  }
-  meses.push(`${String(new Date().getUTCFullYear()).slice(2)}${String(new Date().getUTCMonth() + 1).padStart(2, '0')}`);
   const porRfc = new Map(); // rfc → { nombre, porTerm: Map(term → total máx), facturas: [] }
   for (const c of x.cortos) {
-    const libres = 5 - c.terminacion.length;
-    if (libres < 0) continue;
-    const folios = [];
-    for (const mm of new Set(meses)) for (let i = 0; i < 10 ** libres; i++) folios.push(`${mm}${libres ? String(i).padStart(libres, '0') : ''}${c.terminacion}`);
+    const folios = _foliosConTerminacion(c.terminacion, desde);
+    if (!folios.length) continue;
     const docs = await CFDI.find({ serie: c.serie, folio: { $in: folios }, tipoDeComprobante: 'I' }).select('serie folio total receptor.rfc receptor.nombre').lean();
     for (const d of docs) {
       const rfc = d.receptor?.rfc;
@@ -749,9 +773,15 @@ const APROX_MAX = 2000;
 const APROX_CUANTAS = 3;
 
 function _aproximadas(cuentas, monto) {
+  // Contra el saldo o, si queda más cerca, contra el saldo con pronto pago (2026-12-14, "Pago dif AO 4312"
+  // $73.10 = A0-261204312 saldo $498.04, con 4.96 % $72.39 → sobran $0.71).
   return cuentas
     .filter(c => c.saldo > 0 && Math.abs(c.saldo - monto) > TOL)
-    .map(c => ({ cuenta: c, dif: _r2(monto - c.saldo) }))
+    .map(c => {
+      const dif = _r2(monto - c.saldo);
+      const difDesc = c.conDescuento ? _r2(monto - c.conDescuento.saldo) : null;
+      return difDesc != null && Math.abs(difDesc) < Math.abs(dif) ? { cuenta: c, dif: difDesc, porDescuento: true } : { cuenta: c, dif };
+    })
     .sort((a, b) => Math.abs(a.dif) - Math.abs(b.dif))
     .slice(0, APROX_CUANTAS);
 }
@@ -986,7 +1016,7 @@ async function _opVenta(d, porCliente, { soloGuardado = false } = {}) {
         deposito: monto, rfc: elegido?.rfc ?? aprox?.rfc ?? null, nombre: elegido?.nombre ?? aprox?.nombre ?? null,
         tipo: elegido?.tipo ?? null,
         cuentas: (elegido?.cuentas ?? []).map(limpia), alternativas: elegido?.alternativas ?? 0,
-        aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif })),
+        aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif, porDescuento: !!a.porDescuento })),
         advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
         // Si Kore no respondió no se sabe: no se marca como anticipo.
         sinPendientes: !elegido && consultados > 0 && !conPendientes && !advertencia && !falta,

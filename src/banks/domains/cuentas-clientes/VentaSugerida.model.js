@@ -27,7 +27,7 @@ const ventaSugeridaSchema = new mongoose.Schema({
   // 'plataforma' = depósito de Shopify / Stripe: venta(s) en línea de Kore menos la comisión
   tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', 'plataforma', null], default: null },
   cuentas:   { type: [cuentaSchema], default: [] },
-  // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (≤ 10 %, máx. $2,000),
+  // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (las 3 más cercanas),
   // de la más cercana a la más lejana, con la diferencia (depósito − saldo).
   aproximadas: { type: [new mongoose.Schema({ cuenta: cuentaSchema, dif: Number }, { _id: false })], default: [] },
   // Otras combinaciones que también cuadran (para avisar que hay más de una opción)
@@ -36,6 +36,8 @@ const ventaSugeridaSchema = new mongoose.Schema({
   // ventas sueltas que cuadren, el tramo de días seguidos.
   plataforma: { type: mongoose.Schema.Types.Mixed, default: null },
   advertencia:  { type: String, default: null },
+  // Posible anticipo (2026-12-14): ningún cliente probable tiene cuentas con saldo en Kore.
+  sinPendientes: { type: Boolean, default: false },
   calculadoEn:  { type: Date, default: null },
 }, { collection: 'cuentas_clientes_ventas_sugeridas' });
 

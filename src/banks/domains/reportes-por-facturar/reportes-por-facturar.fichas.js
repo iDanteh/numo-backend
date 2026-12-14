@@ -789,7 +789,10 @@ function _clasificar({ facturada, cobro, info }) {
  * día en que tiene MÁS cobros (el de sus ventas, aunque se timbre después; un abono tardío o un cobro
  * de días anteriores no la mueven — HIDALGO B0-261102468 del 21 trae un cobro del 26), por su total
  * menos lo pagado con tarjeta /
- * transferencia / cheque (el saldo a favor y las aplicaciones APA no se restan, como en el Excel).
+ * transferencia / cheque y el saldo a favor (2026-12-14, pedido del usuario: CEDIS 12-dic su Excel da
+ * 242,291.05 = K58 "G58 − SUM(B58:B63)", que resta el SF; HUGO EDREL 1,767.11 + LIDXI 6,388.28). El
+ * saldo a favor que solo se pasa de una remisión a otra de la MISMA global (APA, devoluciones del
+ * 23-nov I0-261100199) se compensa y no se resta. Depósito en efectivo no se resta.
  * Una consulta a Kore por global (con caché); sin la global en NUMO no se cuenta.
  */
 async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
@@ -818,18 +821,27 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
     catch (e) { avisos.push(`No se pudo consultar en Kore la global ${factura} para "Mostrador Kore - Efectivo" (${e.message}).`); continue; }
     const porDia = new Map();
     let noEfectivo = 0;
+    let saldoFavor = 0;   // cobros pagados con saldo a favor
+    let saldoFavorApa = 0; // saldo a favor que sale de otra remisión de la misma global (APA)
     for (const c of cuentas ?? []) for (const k of c.cobros ?? []) {
       if (!k.fecha) continue;
       const dk = _diaMx(k.fecha);
       porDia.set(dk, (porDia.get(dk) ?? 0) + 1);
-      if (_serie(k.serieOrigen) === 'APA') continue;
       const fps = k.formasPago ?? [];
       const montoReal = k.monto != null ? Math.abs(Number(k.monto) || 0) : null;
+      const montoDe = fp => (fps.length === 1 && montoReal != null) ? montoReal : (Number(fp.monto) || 0);
+      if (_serie(k.serieOrigen) === 'APA') {
+        for (const fp of fps) if (_forma(fp) === 'saldoFavor') saldoFavorApa += montoDe(fp);
+        continue;
+      }
       for (const fp of fps) {
-        if (_forma(fp) || /puntos/i.test(fp?.nombre ?? '')) continue; // efectivo, saldo a favor, depósito: no se restan
-        noEfectivo += (fps.length === 1 && montoReal != null) ? montoReal : (Number(fp.monto) || 0);
+        const forma = _forma(fp);
+        if (forma === 'saldoFavor') { saldoFavor += montoDe(fp); continue; }
+        if (forma || /puntos/i.test(fp?.nombre ?? '')) continue; // efectivo, depósito: no se restan
+        noEfectivo += montoDe(fp);
       }
     }
+    noEfectivo += Math.max(0, saldoFavor - saldoFavorApa);
     // Día de la global: el de más cobros (empate → el más reciente); va en la caja de ese día.
     const diaGlobal = [...porDia].sort(([a, n], [b, m]) => m - n || b.localeCompare(a))[0]?.[0];
     const caja = cajas.find(x => x.dia === diaGlobal);

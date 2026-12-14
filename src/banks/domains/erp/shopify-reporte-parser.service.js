@@ -31,6 +31,18 @@ function _redondear2(n) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
+// estimarNetoShopify — solicitud-cobro-numo-shopify (PR1, Phase 1.2): fuente ÚNICA del
+// cálculo de neto estimado, exportada para que numo-shopify-matcher.js (dominio nuevo,
+// independiente de ShopifyReporte/Kore) nunca duplique FEE_ESTIMADO_FIJO/PCT. Idéntica
+// fórmula que ya usa _itemDesdeFila() de abajo para el `fee` de una fila real del CSV —
+// acá se aplica directo sobre un monto ya conocido (suma de CxC de un pedido Shopify), no
+// sobre una celda de archivo. `amount <= 0` devuelve 0 sin estimar fee (mismo criterio que
+// _itemDesdeFila: nunca hay fee sobre un monto nulo/negativo).
+function estimarNetoShopify(amount) {
+  if (!(amount > 0)) return amount || 0;
+  return _redondear2(amount - _redondear2(FEE_ESTIMADO_FIJO + FEE_ESTIMADO_PCT * amount));
+}
+
 function _texto(raw) {
   const s = String(raw ?? '').trim();
   return s || null;
@@ -301,4 +313,9 @@ async function parseShopifyReporte(buffer) {
 module.exports = {
   parseShopifyReporte,
   huella,
+  // Exportado para solicitud-cobro-numo-shopify (numo-shopify-matcher.js) — ver
+  // estimarNetoShopify() arriba.
+  FEE_ESTIMADO_FIJO,
+  FEE_ESTIMADO_PCT,
+  estimarNetoShopify,
 };

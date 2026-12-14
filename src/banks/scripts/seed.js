@@ -69,6 +69,11 @@ const PERM_META = {
   'collections:write':  { label: 'Gestionar cobranza',              module: 'Cobranza' },
   'collections:read:identificadas': { label: 'Ver solo solicitudes identificadas', module: 'Cobranza' },
   'collections:indicadores:all': { label: 'Ver métricas de todo el equipo (Solicitudes de Cobro)', module: 'Cobranza' },
+  // solicitud-cobro-numo-shopify (PR2): faltaban en este catálogo — sin entrada acá
+  // caían al fallback module:'General' (ver perm.module abajo) pese a ser permisos
+  // de Cobranza como el resto de este bloque.
+  'collections:shopify:write':   { label: 'Crear solicitudes de cobro Numo-Shopify',            module: 'Cobranza' },
+  'collections:shopify:confirm': { label: 'Ver y confirmar toda la bandeja Numo-Shopify',        module: 'Cobranza' },
   'erp:manage':         { label: 'Integración ERP',                 module: 'ERP' },
   'visor:read':         { label: 'Ver CFDIs',                       module: 'Visor' },
   'visor:write':        { label: 'Gestionar CFDIs',                 module: 'Visor' },

@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
 const {
-  parseShopifyReporte, huella,
+  parseShopifyReporte, huella, FEE_ESTIMADO_FIJO, FEE_ESTIMADO_PCT, estimarNetoShopify,
 } = require('./shopify-reporte-parser.service');
 
 const REPO_ROOT = path.join(__dirname, '../../../../..');
@@ -304,5 +304,27 @@ describe('huella — sha256 canónico de items[]', () => {
     const entradaDos = [itemB, itemA];
 
     expect(huella(entradaUno)).toBe(huella(entradaDos));
+  });
+});
+
+// solicitud-cobro-numo-shopify (PR1, Phase 1.2): FEE_ESTIMADO_FIJO/FEE_ESTIMADO_PCT y
+// estimarNetoShopify() pasan de ser detalle interno de este parser a fuente única reusada
+// por numo-shopify-matcher.js — mismo cálculo exacto que ya usa _itemDesdeFila(), solo
+// expuesto para que el nuevo dominio nunca duplique la fórmula.
+describe('exports: FEE_ESTIMADO_FIJO / FEE_ESTIMADO_PCT / estimarNetoShopify', () => {
+  test('expone las constantes de fee exactas que ya usa el parser', () => {
+    expect(FEE_ESTIMADO_FIJO).toBe(3.02);
+    expect(FEE_ESTIMADO_PCT).toBe(0.033997);
+  });
+
+  test('estimarNetoShopify(amount) = amount - round2(FIJO + PCT*amount)', () => {
+    // 500 - round2(3.02 + 0.033997*500) = 500 - round2(20.0185) = 500 - 20.02 = 479.98
+    expect(estimarNetoShopify(500)).toBe(479.98);
+    // 300 - round2(3.02 + 0.033997*300) = 300 - round2(13.2191) = 300 - 13.22 = 286.78
+    expect(estimarNetoShopify(300)).toBe(286.78);
+  });
+
+  test('estimarNetoShopify(0) no divide por cero ni devuelve negativo fantasma', () => {
+    expect(estimarNetoShopify(0)).toBe(0);
   });
 });

@@ -4,7 +4,7 @@ const express = require('express');
 const multer  = require('multer');
 const axios   = require('axios');
 const ExcelJS = require('exceljs');
-const { authenticate, permit }           = require('../../shared/middleware/auth.real');
+const { authenticate, permit, permitAny } = require('../../shared/middleware/auth.real');
 const { asyncHandler }                   = require('../../shared/middleware/error-handler');
 const { sincronizarCuentasPendientes }   = require('./erp-sync.service');
 const { procesarRefacturacionesCyc }     = require('./refacturaciones-cyc.service');
@@ -265,10 +265,17 @@ router.get('/cuentas-pendientes', authenticate, permit(PERMISSIONS.BANKS_ERP_REA
 // Reutiliza EXACTAMENTE el mismo patrón que /erp-links/:erpId/refrescar/_syncErpKoreJob
 // (_rangoDesdeFollo + _sincronizarConRetry + reintento con _rangoSpilloverSiguienteMes si
 // la ventana normal viene vacía) — deriva el rango de fecha del folio, sin que el usuario
-// tenga que elegir un rango a mano. Mismo permiso que el buscador de CFDI
-// (banks:cfdi:read): esto solo tiene sentido como continuación de ese flujo, no es un
-// acceso genérico a Kore.
-router.get('/cuenta-por-serie-folio', authenticate, permit(PERMISSIONS.BANKS_CFDI_READ), asyncHandler(async (req, res) => {
+// tenga que elegir un rango a mano.
+// Permiso (addendum solicitud-cobro-numo-shopify, 2026-12-11): este endpoint también es
+// llamado DIRECTO por el create-dialog de Numo-Shopify (design.md "RBAC", Open Question 2
+// CORREGIDA) para resolver la CxC por la Serie-Folio de la VENTA — ese flujo nunca busca
+// CFDIs y NO debe requerir banks:cfdi:read (decisión explícita del usuario: ese permiso no
+// se otorga a tienda/cobranza/contabilidad para este feature). permitAny() acepta
+// banks:cfdi:read (comportamiento histórico del buscador de CFDI del modal ERP, sin cambios)
+// O collections:shopify:write/collections:shopify:confirm como alternativa válida.
+router.get('/cuenta-por-serie-folio', authenticate, permitAny(
+  PERMISSIONS.BANKS_CFDI_READ, PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE, PERMISSIONS.COLLECTIONS_SHOPIFY_CONFIRM,
+), asyncHandler(async (req, res) => {
   const serieExterna = (req.query.serie ?? '').toString().trim();
   const folioExterno = (req.query.folio ?? '').toString().trim();
   if (!serieExterna || !folioExterno) {

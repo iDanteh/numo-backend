@@ -14,6 +14,9 @@ jest.mock('../../shared/middleware/auth.real', () => ({
     next();
   },
   permit: () => (req, res, next) => next(),
+  // permitAny (addendum solicitud-cobro-numo-shopify) — requerido porque erp.routes.js ahora
+  // la usa a nivel de módulo (GET /cuenta-por-serie-folio); este archivo no ejercita esa ruta.
+  permitAny: () => (req, res, next) => next(),
 }));
 
 jest.mock('../../../shared/services/rbac-store', () => ({

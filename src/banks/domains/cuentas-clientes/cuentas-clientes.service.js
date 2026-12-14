@@ -317,7 +317,7 @@ async function sugerencias({ banco, todos = false } = {}) {
   }
   // Vista normal: los que tienen cliente probable y los ya clasificados (no son de un cliente
   // o ya están ligados con variación). "Ver todos" agrega los que no traen dato ni historial.
-  const visibles = todosLos.filter(d => todos || d.candidatos.length || d.clase !== 'cliente')
+  const visibles = todosLos.filter(d => todos || d.candidatos.length || d.clase !== 'cliente' || d.claseDetalle === 'Sin rastreabilidad')
     .sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
   return {
     resumen: {
@@ -356,9 +356,9 @@ function clasificar(d) {
   if (p) return { clase: 'plataforma', claseDetalle: p[0] };
   if (RE_EFECTIVO.test(t) && !d.candidatos?.length) return { clase: 'efectivo', claseDetalle: /PRACTIC/i.test(t) ? 'Practicaja' : 'Ventanilla' };
   // 2026-12-14 (pedido del usuario): sin quién pagó (o solo la referencia de un SPEI que nunca se
-  // ha ligado) → Otros "Sin rastreabilidad". Al ligarlo en Bancos, la referencia SPEI empieza a
-  // dar rastro para los siguientes.
-  if (!d.candidatos?.length && (d.motivo === 'sin_dato' || d.huella?.tipo === 'referencia')) return { clase: 'otros', claseDetalle: 'Sin rastreabilidad' };
+  // ha ligado) → "Otros ingresos · Sin rastreabilidad", pero se queda en "De cliente" (no en Otros)
+  // y en la vista normal. Al ligarlo en Bancos, la referencia SPEI empieza a dar rastro.
+  if (!d.candidatos?.length && (d.motivo === 'sin_dato' || d.huella?.tipo === 'referencia')) return { clase: 'cliente', claseDetalle: 'Sin rastreabilidad' };
   return { clase: 'cliente', claseDetalle: null };
 }
 

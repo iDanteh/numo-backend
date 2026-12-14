@@ -39,8 +39,24 @@ function extraerHuella(banco, concepto) {
     const v = _norm(m[1]);
     if (v.length >= 4) return { tipo: 'emisor', valor: v, clave: `EMISOR:${v}` };
   }
+  // 2026-12-14 (pedido del usuario): BBVA "SPEI RECIBIDO<BANCO> / <aut> <clave> <referencia 7><concepto>"
+  // no trae quién pagó; el rastro (débil) es banco de origen + referencia numérica + concepto que
+  // escribe el cliente (suelen repetirlos). Se aprende cuando un depósito así se liga en Bancos.
+  if (banco === 'BBVA' && (m = t.match(/^SPEI RECIBIDO(.+?) \/ \d+ (\d{3}) (\d{7})(.*)$/))) {
+    if (RE_PLATAFORMA_SPEI.test(t)) return null;
+    const origen = _norm(m[1]) || BANCOS_CLABE[m[2]] || m[2];
+    const ref = m[3];
+    const texto = _norm(m[4]);
+    const refTrivial = /^0*\d?$/.test(ref);
+    if (refTrivial && texto.replace(/\s/g, '').length < 6) return null;
+    const v = `${origen} ${ref}${texto ? ` ${texto}` : ''}`;
+    return { tipo: 'referencia', valor: v, clave: `SPEI:${v}` };
+  }
   return null;
 }
+
+// Plataformas / agregadores: el mismo concepto lo usan muchos clientes.
+const RE_PLATAFORMA_SPEI = /STRIPE|SHOPIFY|MERCADO\s*\*?\s*PAGO|OPENMX|OPENPAY|PAYPAL|CLIP\b|CONEKTA|NETPAY/i;
 
 // Clave de banco (3 primeros dígitos de la CLABE) → nombre, para el banco de origen.
 const BANCOS_CLABE = {

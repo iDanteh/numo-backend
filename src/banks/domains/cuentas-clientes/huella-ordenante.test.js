@@ -221,4 +221,18 @@ test('extraerFoliosCortos: serie con O o 0 y 3 a 5 dígitos', () => {
   expect(extraerFoliosCortos('pago factura B0-123')).toEqual([{ serie: 'B0', terminacion: '123' }]);
   expect(extraerFoliosCortos('PAGO A0261205735')).toEqual([]); // folio completo: lo toma extraerFolios
   expect(extraerFoliosCortos('PAGO MATERIAL 12')).toEqual([]);
+  // Varias de la misma serie (BBVA 064915).
+  expect(extraerFoliosCortos('SPEI RECIBIDOBANAMEX / 0140810098 002 0111226Pago fact AO 5706 5728'))
+    .toEqual([{ serie: 'A0', terminacion: '5706' }, { serie: 'A0', terminacion: '5728' }]);
+  expect(extraerFoliosCortos('fact A0 5706, 5728 y 5730').map(x => x.terminacion)).toEqual(['5706', '5728', '5730']);
+});
+
+// 2026-12-14: dos cuentas pagadas cada una con su pronto pago (A0-261205706 + A0-261205728 = 5,712.24).
+test('_mejorCoincidencia: suma de varias cuentas con descuento de pronto pago', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const c = (r, saldo, desc) => ({ id: r, remision: r, factura: r, total: saldo, saldo, conDescuento: desc ? { saldo: desc, porcentaje: 4.96 } : null });
+  const r = _mejorCoincidencia([c('A0-261205706', 2779.79, 2641.91), c('A0-261205728', 3230.57, 3070.33), c('A0-261207159', 6731.26, 6397.39)], 5712.24);
+  expect(r.tipo).toBe('descuento');
+  expect(r.cuentas.map(x => x.factura).sort()).toEqual(['A0-261205706', 'A0-261205728']);
+  expect(r.cuentas[0].saldo).toBeGreaterThan(2700); // se devuelven las cuentas originales (saldo sin descuento)
 });

@@ -157,4 +157,19 @@ function extraerFolios(concepto) {
   return [...vistos.values()].slice(0, 5);
 }
 
-module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, _palabras, _norm };
+/**
+ * Folio CORTO en el concepto (2026-12-14, "Pago fact AO 5735" = A0-261205735): serie (con O o 0)
+ * y los últimos 3 a 5 dígitos. Solo sirve junto con el importe (ver _clientesPorTerminacion).
+ * @returns {{serie: string, terminacion: string}[]}
+ */
+function extraerFoliosCortos(concepto) {
+  const t = String(concepto ?? '').toUpperCase();
+  const vistos = new Map();
+  for (const m of t.matchAll(/(?<![A-Z0-9])([A-Z])[0O]\s?-?\s?(\d{3,5})(?!\d)/g)) {
+    const k = `${m[1]}0|${m[2]}`;
+    if (!vistos.has(k)) vistos.set(k, { serie: `${m[1]}0`, terminacion: m[2] });
+  }
+  return [...vistos.values()].slice(0, 3);
+}
+
+module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };

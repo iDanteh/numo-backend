@@ -13,7 +13,7 @@
  */
 
 const OrdenanteCliente = require('./OrdenanteCliente.model');
-const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios } = require('./huella-ordenante');
+const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
@@ -264,6 +264,10 @@ async function sugerencias({ banco, todos = false } = {}) {
   // emisores de Banamex nunca identificados, el catálogo de clientes por nombre.
   const folios = new Map(movs.map(m => [String(m._id), extraerFolios(m.concepto)]));
   const porFolio = await _clientesPorFolios([...folios.values()].flat());
+  // Folio corto ("AO 5735") solo si el concepto no trae el folio completo (2026-12-14).
+  const porTerminacion = await _clientesPorTerminacion(movs
+    .filter(m => !(folios.get(String(m._id)) ?? []).length)
+    .map(m => ({ id: String(m._id), deposito: _montoPorAplicar(m), cortos: extraerFoliosCortos(m.concepto) })));
   const catalogo = require('./catalogo-clientes.service');
   const sinDatoFinal = [];
   const _conCliente = async (m, h) => {
@@ -275,6 +279,8 @@ async function sugerencias({ banco, todos = false } = {}) {
       const c = porFolio.get(f.folio);
       if (c && !rfcs.has(c.rfc)) { rfcs.add(c.rfc); deFolio.push({ ...c, depositos: 0, total: 0, ultimoPago: null, facturas: [c.factura], principal: true }); }
     }
+    const ct = porTerminacion.get(String(m._id));
+    if (ct && !rfcs.has(ct.rfc)) { rfcs.add(ct.rfc); deFolio.push({ ...ct, depositos: 0, total: 0, ultimoPago: null, facturas: [ct.factura], principal: true }); }
     let deCatalogo = [];
     if (!hist.length && !deFolio.length && h?.tipo === 'emisor') {
       deCatalogo = (await catalogo.clientesPorEmisor(h.valor).catch(() => []))
@@ -539,6 +545,45 @@ async function _clientesPorFolios(lista) {
     if (!prev) out.set(d.folio, { rfc, nombre: d.receptor?.nombre ?? null, factura: `${d.serie}-${d.folio}`, deFolio: `${d.serie}-${d.folio}` });
   }
   for (const [k, v] of out) if (v.ambiguo) out.delete(k);
+  return out;
+}
+
+// Pronto pago: el depósito puede venir hasta 7 % abajo del total de la factura.
+const DESC_MAX_TERMINACION = 0.07;
+const MESES_TERMINACION = 6;
+
+/**
+ * Cliente por folio CORTO en el concepto (2026-12-14, pedido del usuario: BBVA 064984 $3,093.19
+ * "Pago fact AO 5735" = A0-261205735 $3,254.62 con 4.96 % de pronto pago). Facturas de esa serie
+ * de los últimos 6 meses que terminan en esos dígitos y cuyo total explica el depósito (igual, o
+ * hasta 7 % más por descuento); solo si queda UNA (si no, no se sabe cuál es).
+ * @param {{id: string, deposito: number, cortos: {serie, terminacion}[]}[]} lista
+ * @returns {Promise<Map<string, object>>} id del depósito → candidato
+ */
+async function _clientesPorTerminacion(lista) {
+  const out = new Map();
+  const conCortos = lista.filter(x => x.cortos.length);
+  if (!conCortos.length) return out;
+  const CFDI = require('../../../visor/models/CFDI');
+  const desde = new Date(Date.now() - MESES_TERMINACION * 31 * 86400000);
+  for (const x of conCortos) {
+    const hallados = new Map();
+    // Por serie e importe (rápido) y la terminación se revisa aquí (una regex sobre folio no usa índice).
+    const docs = await CFDI.find({ serie: { $in: [...new Set(x.cortos.map(c => c.serie))] }, tipoDeComprobante: 'I', fecha: { $gte: desde },
+      total: { $gte: x.deposito - TOL, $lte: x.deposito / (1 - DESC_MAX_TERMINACION) + TOL } })
+      .select('serie folio total receptor.rfc receptor.nombre').lean();
+    for (const c of x.cortos) {
+      for (const d of docs) {
+        if (d.serie !== c.serie || !String(d.folio ?? '').endsWith(c.terminacion)) continue;
+        const rfc = d.receptor?.rfc;
+        if (!rfc || rfc === RFC_PUBLICO_GENERAL) continue;
+        const total = Number(d.total) || 0;
+        if (!(total > 0) || x.deposito > total + TOL || x.deposito < total * (1 - DESC_MAX_TERMINACION) - TOL) continue;
+        hallados.set(`${d.serie}-${d.folio}`, { rfc, nombre: d.receptor?.nombre ?? null, factura: `${d.serie}-${d.folio}`, deFolio: `${d.serie}-${d.folio}` });
+      }
+    }
+    if (hallados.size === 1) out.set(x.id, [...hallados.values()][0]);
+  }
   return out;
 }
 

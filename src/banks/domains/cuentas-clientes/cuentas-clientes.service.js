@@ -273,6 +273,9 @@ async function sugerencias({ banco, todos = false } = {}) {
   const _conCliente = async (m, h) => {
     const hist = (porClave.get(h?.clave) ?? []).map(c => (h?.tipo === 'referencia' ? { ...c, deReferencia: true } : c));
     if (hist.length) _marcarParticipacion(hist);
+    // 2026-12-14 (pedido del usuario): si uno tiene ≥ 80 % de los pagos, los demás son "de pocos pagos"
+    // (se ocultan tras "+N más" y no entran a la venta sugerida).
+    if (hist.length > 1 && hist[0].participacion >= 80) for (const c of hist.slice(1)) c.menor = true;
     const rfcs = new Set(hist.map(c => c.rfc));
     const deFolio = [];
     for (const f of folios.get(String(m._id)) ?? []) {
@@ -744,25 +747,44 @@ async function _pegarDepositosLigados(cuentas) {
 
 const TOL = 0.05;
 
+// 2026-12-14 (pedido del usuario): "PAGO VARIAS FACT" de GAS MILENIUM = 8 remisiones; antes hasta 4.
+const MAX_CUENTAS_SUMA = 8;
+const MAX_NODOS_SUMA = 300000; // tope de trabajo por depósito
+
 /**
- * Combinaciones de 2 a 4 cuentas cuyos saldos suman el monto (±5 centavos).
- * Se corta en `max` resultados; con más de 25 cuentas solo se usan las 25 más
- * recientes (evita explosión combinatoria).
+ * Combinaciones de 2 a 8 cuentas cuyos saldos suman el monto (±5 centavos), las de MENOS
+ * cuentas primero (se busca con 2, luego 3…, y se para en el primer tamaño que cuadra).
+ * Se corta en `max` resultados; con más de 25 cuentas solo se usan las 25 más recientes.
  */
-function _combinaciones(cuentas, monto, max = 5) {
-  const xs = cuentas.filter(c => c.saldo > 0 && c.saldo < monto + TOL).slice(0, 25);
-  const res = [];
-  const rec = (inicio, elegidas, suma) => {
-    if (res.length >= max) return;
-    if (elegidas.length >= 2 && Math.abs(suma - monto) <= TOL) { res.push([...elegidas]); return; }
-    if (elegidas.length === 4) return;
-    for (let i = inicio; i < xs.length; i++) {
-      if (suma + xs[i].saldo > monto + TOL) continue;
-      elegidas.push(xs[i]); rec(i + 1, elegidas, suma + xs[i].saldo); elegidas.pop();
-    }
-  };
-  rec(0, [], 0);
-  return res;
+function _combinaciones(cuentas, monto, max = 5, { hasta = null } = {}) {
+  // De mayor a menor saldo: con las que faltan, lo más que se puede sumar desde i es xs[i..i+faltan-1].
+  const todas = cuentas.filter(c => c.saldo > 0 && c.saldo < monto + TOL).slice(0, 25).sort((a, b) => b.saldo - a.saldo);
+  // Con 3 o más cuentas, solo las que ya existían al depositar (2026-12-14: si no, salen sumas por
+  // casualidad con remisiones de días después; RED DE SERVICIOS A INMUEBLES 061974).
+  const previas = hasta == null ? todas : todas.filter(c => !c.fecha || new Date(c.fecha).getTime() <= hasta);
+  let nodos = 0;
+  for (let k = 2; k <= Math.min(MAX_CUENTAS_SUMA, todas.length); k++) {
+    const xs = k >= 3 ? previas : todas;
+    if (xs.length < k) break;
+    const acum = [0];
+    for (const x of xs) acum.push(acum[acum.length - 1] + x.saldo);
+    const maxDesde = (i, n) => acum[Math.min(xs.length, i + n)] - acum[i];
+    const res = [];
+    const rec = (inicio, elegidas, suma) => {
+      if (res.length >= max || ++nodos > MAX_NODOS_SUMA) return;
+      if (elegidas.length === k) { if (Math.abs(suma - monto) <= TOL) res.push([...elegidas]); return; }
+      const faltan = k - elegidas.length;
+      for (let i = inicio; i <= xs.length - faltan; i++) {
+        if (suma + maxDesde(i, faltan) < monto - TOL) break; // ni con las más grandes que quedan alcanza
+        if (suma + xs[i].saldo > monto + TOL) continue;
+        elegidas.push(xs[i]); rec(i + 1, elegidas, suma + xs[i].saldo); elegidas.pop();
+      }
+    };
+    rec(0, [], 0);
+    if (res.length) return res;
+    if (nodos > MAX_NODOS_SUMA) break;
+  }
+  return [];
 }
 
 // Aproximadas (pedido del usuario 2026-12-10): sin coincidencia exacta, las 3 cuentas cuyo saldo
@@ -788,7 +810,8 @@ function _aproximadas(cuentas, monto) {
 }
 
 /** Mejor coincidencia entre un depósito y las cuentas con saldo de un cliente. */
-function _mejorCoincidencia(cuentas, monto) {
+function _mejorCoincidencia(cuentas, monto, { fechaDeposito = null } = {}) {
+  const hasta = fechaDeposito ? new Date(fechaDeposito).getTime() + 86400000 : null;
   const porSaldo = cuentas.filter(c => Math.abs(c.saldo - monto) <= TOL);
   if (porSaldo.length) return { tipo: 'saldo', cuentas: [porSaldo[0]], alternativas: porSaldo.length - 1 };
   const porTotal = cuentas.filter(c => Math.abs(c.total - monto) <= TOL);
@@ -796,14 +819,14 @@ function _mejorCoincidencia(cuentas, monto) {
   // Pronto pago (pedido 2026-12-11, A0-261201314 $1,467.47 −4% = $1,408.77 BBVA 063893)
   const porDesc = cuentas.filter(c => c.conDescuento && Math.abs(c.conDescuento.saldo - monto) <= TOL);
   if (porDesc.length) return { tipo: 'descuento', cuentas: [porDesc[0]], alternativas: porDesc.length - 1 };
-  const combos = _combinaciones(cuentas, monto);
+  const combos = _combinaciones(cuentas, monto, 5, { hasta });
   if (combos.length) {
     combos.sort((a, b) => a.length - b.length);
     return { tipo: 'suma', cuentas: combos[0], alternativas: combos.length - 1 };
   }
   // Varias cuentas pagadas con su pronto pago (2026-12-14, BBVA 064915 = A0-261205706 + A0-261205728 −4.96 %).
   const conDesc = cuentas.filter(c => c.conDescuento).map(c => ({ ...c, saldo: c.conDescuento.saldo, _orig: c }));
-  const combosDesc = _combinaciones(conDesc, monto);
+  const combosDesc = _combinaciones(conDesc, monto, 5, { hasta });
   if (combosDesc.length) {
     combosDesc.sort((a, b) => a.length - b.length);
     return { tipo: 'descuento', cuentas: combosDesc[0].map(c => c._orig), alternativas: combosDesc.length - 1 };
@@ -978,12 +1001,12 @@ async function _opVenta(d, porCliente, { soloGuardado = false } = {}) {
     const monto = _montoPorAplicar(d);
     if (soloGuardado) {
       const Guardados = require('./PendientesGuardados.model');
-      for (const c of d.candidatos.slice(0, 3)) {
+      for (const c of d.candidatos.filter(x => !x.menor).slice(0, 3)) {
         if (!c.nombre || porCliente.has(c.nombre)) continue;
         const g = await Guardados.findOne({ clave: `${String(c.nombre).trim().toUpperCase()}|${MESES_PENDIENTES}` }).lean();
         porCliente.set(c.nombre, g ? { cuentas: g.r?.cuentas ?? [], advertencia: g.r?.advertencia ?? null } : { cuentas: [], falta: true });
       }
-      if (d.candidatos.slice(0, 3).every(c => !c.nombre || porCliente.get(c.nombre)?.falta)) return { op: null, elegido: null, faltan: true };
+      if (d.candidatos.filter(x => !x.menor).slice(0, 3).every(c => !c.nombre || porCliente.get(c.nombre)?.falta)) return { op: null, elegido: null, faltan: true };
     }
     let falta = false; // algún cliente sin consulta guardada: no se puede decir "posible anticipo"
     let elegido = null;
@@ -992,7 +1015,7 @@ async function _opVenta(d, porCliente, { soloGuardado = false } = {}) {
     // Posible anticipo (2026-12-14): ningún cliente probable tiene cuentas con saldo en Kore.
     let conPendientes = false;
     let consultados = 0;
-    for (const c of d.candidatos.slice(0, 3)) {
+    for (const c of d.candidatos.filter(x => !x.menor).slice(0, 3)) {
       if (!c.nombre) continue;
       if (!porCliente.has(c.nombre)) {
         try { porCliente.set(c.nombre, await pendientesCliente({ nombre: c.nombre, rfc: c.rfc })); }
@@ -1005,7 +1028,7 @@ async function _opVenta(d, porCliente, { soloGuardado = false } = {}) {
       if (p.cuentas.some(k => k.saldo > TOL)) conPendientes = true;
       // Las cuentas a las que el depósito ya está ligado no se vuelven a sugerir.
       const yaFacturas = new Set(d.yaLigado?.facturas ?? []);
-      const m = _mejorCoincidencia(p.cuentas.filter(k => !yaFacturas.has(k.remision)), monto);
+      const m = _mejorCoincidencia(p.cuentas.filter(k => !yaFacturas.has(k.remision)), monto, { fechaDeposito: d.fecha });
       if (m.tipo) { elegido = { ...m, rfc: c.rfc, nombre: c.nombre }; break; }
       if (!aprox && m.aproximadas.length) aprox = { rfc: c.rfc, nombre: c.nombre, aproximadas: m.aproximadas };
     }

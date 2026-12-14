@@ -29,7 +29,7 @@ const ventaSugeridaSchema = new mongoose.Schema({
   cuentas:   { type: [cuentaSchema], default: [] },
   // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (las 3 más cercanas),
   // de la más cercana a la más lejana, con la diferencia (depósito − saldo).
-  aproximadas: { type: [new mongoose.Schema({ cuenta: cuentaSchema, dif: Number }, { _id: false })], default: [] },
+  aproximadas: { type: [new mongoose.Schema({ cuenta: cuentaSchema, dif: Number, porDescuento: { type: Boolean, default: false } }, { _id: false })], default: [] },
   // Otras combinaciones que también cuadran (para avisar que hay más de una opción)
   alternativas: { type: Number, default: 0 },
   // Solo tipo 'plataforma': procesador, total de las ventas, comisión ($ y %) y, si no hubo

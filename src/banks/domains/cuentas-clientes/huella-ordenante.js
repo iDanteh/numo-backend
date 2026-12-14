@@ -176,11 +176,14 @@ function extraerFolios(concepto) {
 function extraerFoliosCortos(concepto) {
   const t = String(concepto ?? '').toUpperCase();
   const vistos = new Map();
-  for (const m of t.matchAll(/(?<![A-Z0-9])([A-Z])[0O]\s?-?\s?(\d{3,5})(?!\d)/g)) {
-    const k = `${m[1]}0|${m[2]}`;
-    if (!vistos.has(k)) vistos.set(k, { serie: `${m[1]}0`, terminacion: m[2] });
+  // Varias seguidas de la misma serie: "AO 5706 5728", "A0 5706, 5728 Y 5730" (2026-12-14, BBVA 064915).
+  for (const m of t.matchAll(/(?<![A-Z0-9])([A-Z])[0O]\s?-?\s?(\d{3,5}(?!\d)(?:(?:\s*[,\/-]\s*|\s+(?:Y\s+)?)\d{3,5}(?!\d))*)/g)) {
+    for (const d of m[2].match(/\d{3,5}/g)) {
+      const k = `${m[1]}0|${d}`;
+      if (!vistos.has(k)) vistos.set(k, { serie: `${m[1]}0`, terminacion: d });
+    }
   }
-  return [...vistos.values()].slice(0, 3);
+  return [...vistos.values()].slice(0, 5);
 }
 
 module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };

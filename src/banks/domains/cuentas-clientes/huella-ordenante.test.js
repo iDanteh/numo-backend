@@ -8,6 +8,13 @@ test('BBVA pago de tercero: cuenta BNET de 10 dígitos', () => {
     .toEqual({ tipo: 'cuenta', valor: '0123456789', clave: 'BBVA-CTA:0123456789' });
 });
 
+// 2026-12-14: BBVA Net Cash — la referencia BNTC es de la empresa que paga.
+test('BBVA Net Cash: referencia BNTC; OpenPay (OPENMX) sin huella', () => {
+  expect(extraerHuella('BBVA', 'DEPOSITO DE TERCERO / REFBNTC00357405 PANIFICADORA BMRCASH'))
+    .toEqual({ tipo: 'netcash', valor: 'BNTC00357405', clave: 'NETCASH:BNTC00357405' });
+  expect(extraerHuella('BBVA', 'DEPOSITO DE TERCERO / REFBNTC00439509 PAGO OPENMX WWVSS95T1 7877CO4BBMRCASH')).toBeNull();
+});
+
 test('Santander SPEI: CLABE de 18 dígitos al final', () => {
   expect(extraerHuella('Santander', 'ABONO TRANSFERENCIA SPEI | pago material                            002180000000000001'))
     .toEqual({ tipo: 'clabe', valor: '002180000000000001', clave: 'CLABE:002180000000000001' });

@@ -32,6 +32,12 @@ function extraerHuella(banco, concepto) {
   if (banco === 'BBVA' && (m = t.match(/\bBNET\s+(\d{10})\b/))) {
     return { tipo: 'cuenta', valor: m[1], clave: `BBVA-CTA:${m[1]}` };
   }
+  // 2026-12-14: BBVA Net Cash "DEPOSITO DE TERCERO / REFBNTC<8 dígitos> <texto> BMRCASH": la referencia
+  // BNTC es fija de la empresa que paga (REFBNTC00357405 064886 = 054701 ABARROTES LA SOLEDAD).
+  if (banco === 'BBVA' && (m = t.match(/\bREF(BNTC\d{6,10})\b/i)) && !RE_PLATAFORMA_SPEI.test(t)) {
+    const v = m[1].toUpperCase();
+    return { tipo: 'netcash', valor: v, clave: `NETCASH:${v}` };
+  }
   if (banco === 'Santander' && (m = t.match(/(?:^|\s)(\d{18})\s*$/))) {
     return { tipo: 'clabe', valor: m[1], clave: `CLABE:${m[1]}` };
   }

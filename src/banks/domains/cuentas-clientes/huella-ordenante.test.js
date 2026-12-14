@@ -251,3 +251,27 @@ test('_mejorCoincidencia: la venta sugerida compara también contra el saldo con
   expect(r.tipo).toBeNull();
   expect(r.aproximadas[0]).toMatchObject({ dif: 0.71, porDescuento: true });
 });
+
+// 2026-12-14: "PAGO VARIAS FACT" GAS MILENIUM $33,439.73 = 8 remisiones.
+test('_mejorCoincidencia: suma de hasta 8 cuentas, la de menos cuentas primero', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const c = (r, saldo) => ({ id: r, remision: r, factura: r, total: saldo, saldo, conDescuento: null });
+  const cs = [c('386', 8150.97), c('377', 1454.01), c('266', 2751.36), c('751', 2556.42), c('750', 1269.54), c('748', 212.14), c('703', 11762.28),
+    c('689', 5210.59), c('688', 3117.31), c('687', 3667.39), c('686', 2336.69), c('685', 927.93), c('676', 4228.78), c('646', 1269.54),
+    c('645', 2174.48), c('644', 2573.9), c('381', 4133.03), c('201', 8085.69), c('200', 7181.33), c('031', 2811.17)];
+  const r = _mejorCoincidencia(cs, 33439.73);
+  expect(r.tipo).toBe('suma');
+  expect(Math.round(r.cuentas.reduce((s, x) => s + x.saldo, 0) * 100) / 100).toBe(33439.73);
+  expect(r.alternativas).toBeGreaterThanOrEqual(0);
+  // Con 2 que cuadran no busca de más.
+  expect(_mejorCoincidencia([c('a', 100), c('b', 200), c('c', 50), c('d', 250)], 300).cuentas).toHaveLength(2);
+});
+
+// 2026-12-14: con 3+ cuentas no entran las creadas después del depósito (sumas por casualidad).
+test('_mejorCoincidencia: sumas de 3+ cuentas solo con cuentas que ya existían al depositar', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const c = (r, saldo, fecha) => ({ id: r, remision: r, factura: r, total: saldo, saldo, fecha, conDescuento: null });
+  const cs = [c('a', 100, '2026-11-20'), c('b', 200, '2026-11-21'), c('x', 300, '2026-12-05')];
+  expect(_mejorCoincidencia(cs, 600, { fechaDeposito: '2026-11-28T12:00:00Z' }).tipo).toBeNull();
+  expect(_mejorCoincidencia(cs, 600, { fechaDeposito: '2026-12-06T12:00:00Z' }).tipo).toBe('suma');
+});

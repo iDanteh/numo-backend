@@ -582,9 +582,48 @@ async function _clientesPorTerminacion(lista) {
         hallados.set(`${d.serie}-${d.folio}`, { rfc, nombre: d.receptor?.nombre ?? null, factura: `${d.serie}-${d.folio}`, deFolio: `${d.serie}-${d.folio}` });
       }
     }
-    if (hallados.size === 1) out.set(x.id, [...hallados.values()][0]);
+    if (hallados.size === 1) { out.set(x.id, [...hallados.values()][0]); continue; }
+    if (x.cortos.length > 1) {
+      const c = await _clientePorVariasTerminaciones(CFDI, x, desde);
+      if (c) out.set(x.id, c);
+    }
   }
   return out;
+}
+
+/**
+ * Varias terminaciones en el concepto ("AO 5706 5728", 2026-12-14): el cliente que tiene una factura
+ * de cada una (de los últimos 6 meses) y cuyas facturas suman al menos el depósito; solo si es UNO.
+ * Los folios se arman completos (AAMM + consecutivo de 5 dígitos) para buscar por índice.
+ */
+async function _clientePorVariasTerminaciones(CFDI, x, desde) {
+  const meses = [];
+  for (const d = new Date(Date.UTC(desde.getUTCFullYear(), desde.getUTCMonth(), 1)); d <= new Date(); d.setUTCMonth(d.getUTCMonth() + 1)) {
+    meses.push(`${String(d.getUTCFullYear()).slice(2)}${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  meses.push(`${String(new Date().getUTCFullYear()).slice(2)}${String(new Date().getUTCMonth() + 1).padStart(2, '0')}`);
+  const porRfc = new Map(); // rfc → { nombre, porTerm: Map(term → total máx), facturas: [] }
+  for (const c of x.cortos) {
+    const libres = 5 - c.terminacion.length;
+    if (libres < 0) continue;
+    const folios = [];
+    for (const mm of new Set(meses)) for (let i = 0; i < 10 ** libres; i++) folios.push(`${mm}${libres ? String(i).padStart(libres, '0') : ''}${c.terminacion}`);
+    const docs = await CFDI.find({ serie: c.serie, folio: { $in: folios }, tipoDeComprobante: 'I' }).select('serie folio total receptor.rfc receptor.nombre').lean();
+    for (const d of docs) {
+      const rfc = d.receptor?.rfc;
+      if (!rfc || rfc === RFC_PUBLICO_GENERAL) continue;
+      if (!porRfc.has(rfc)) porRfc.set(rfc, { nombre: d.receptor?.nombre ?? null, porTerm: new Map(), facturas: new Set() });
+      const r = porRfc.get(rfc);
+      r.porTerm.set(c.terminacion, Math.max(r.porTerm.get(c.terminacion) ?? 0, Number(d.total) || 0));
+      r.facturas.add(`${d.serie}-${d.folio}`);
+    }
+  }
+  const ok = [...porRfc.entries()].filter(([, r]) => r.porTerm.size === x.cortos.length
+    && [...r.porTerm.values()].reduce((s, t) => s + t, 0) + TOL >= x.deposito);
+  if (ok.length !== 1) return null;
+  const [rfc, r] = ok[0];
+  const facturas = [...r.facturas];
+  return { rfc, nombre: r.nombre, factura: facturas[0], deFolio: facturas.join(', ') };
 }
 
 /** Regex tolerante a acentos para una palabra ya normalizada (sin acentos, mayúsculas). */
@@ -730,6 +769,13 @@ function _mejorCoincidencia(cuentas, monto) {
   if (combos.length) {
     combos.sort((a, b) => a.length - b.length);
     return { tipo: 'suma', cuentas: combos[0], alternativas: combos.length - 1 };
+  }
+  // Varias cuentas pagadas con su pronto pago (2026-12-14, BBVA 064915 = A0-261205706 + A0-261205728 −4.96 %).
+  const conDesc = cuentas.filter(c => c.conDescuento).map(c => ({ ...c, saldo: c.conDescuento.saldo, _orig: c }));
+  const combosDesc = _combinaciones(conDesc, monto);
+  if (combosDesc.length) {
+    combosDesc.sort((a, b) => a.length - b.length);
+    return { tipo: 'descuento', cuentas: combosDesc[0].map(c => c._orig), alternativas: combosDesc.length - 1 };
   }
   return { tipo: null, cuentas: [], alternativas: 0, aproximadas: _aproximadas(cuentas, monto) };
 }

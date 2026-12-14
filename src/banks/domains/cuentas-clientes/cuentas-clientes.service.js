@@ -114,6 +114,42 @@ const _nombreNorm = n => String(n ?? '').trim().replace(/\s+/g, ' ').toUpperCase
  * @param {string[]} rems  'A0-260803869', …
  * @returns {Promise<Map<string, {rfc, nombre, factura: null}>>}
  */
+/**
+ * Cliente de lo que el depósito YA tiene ligado en Bancos, cuando aún le sobra (2026-12-14, pedido del
+ * usuario: BBVA 063439 MINI ABASTOS $195,671.48 ligado a B0-261101069, el sobrante $1,508.51 es su
+ * B0-261100535). movId → [{ rfc, nombre, factura, deLigado }]. Sin Público en general.
+ */
+async function _clientesDeLoLigado(movs) {
+  const out = new Map();
+  const conResta = movs.filter(m => { const y = _yaLigado(m); return y && y.resta > VARIACION_MAX; });
+  if (!conResta.length) return out;
+  const uuids = [...new Set(conResta.flatMap(m => (m.erpLinks ?? []).map(l => l.folioFiscal && String(l.folioFiscal).toUpperCase()).filter(Boolean)))];
+  const rem = l => (l.serie && l.folioExterno ? `${String(l.serie).trim().toUpperCase()}-${String(l.folioExterno).trim()}` : null);
+  const porUuid = new Map();
+  if (uuids.length) {
+    const CFDI = require('../../../visor/models/CFDI');
+    const docs = await CFDI.find({ uuid: { $in: [...uuids, ...uuids.map(u => u.toLowerCase())] }, tipoDeComprobante: 'I' })
+      .select('uuid serie folio receptor.rfc receptor.nombre').lean();
+    for (const c of docs) {
+      const rfc = String(c.receptor?.rfc ?? '').trim().toUpperCase();
+      if (!rfc || rfc === RFC_PUBLICO_GENERAL) continue;
+      porUuid.set(String(c.uuid).toUpperCase(), { rfc, nombre: c.receptor?.nombre ?? null, factura: c.serie && c.folio ? `${c.serie}-${c.folio}` : null });
+    }
+  }
+  const deRemision = await _clientesDeRemisiones(conResta.flatMap(m => (m.erpLinks ?? []).filter(l => !l.folioFiscal).map(rem).filter(Boolean)));
+  for (const m of conResta) {
+    const lista = [];
+    for (const l of m.erpLinks ?? []) {
+      const r = l.folioFiscal ? porUuid.get(String(l.folioFiscal).toUpperCase()) : deRemision.get(rem(l));
+      if (!r || lista.some(x => x.rfc === r.rfc)) continue;
+      const f = r.factura || rem(l);
+      lista.push({ rfc: r.rfc, nombre: r.nombre, factura: f, deLigado: f });
+    }
+    if (lista.length) out.set(String(m._id), lista);
+  }
+  return out;
+}
+
 async function _clientesDeRemisiones(rems) {
   const out = new Map();
   const porSerie = new Map();
@@ -238,8 +274,9 @@ async function sugerencias({ banco, todos = false } = {}) {
   const filtro = { status: { $in: ['no_identificado', 'nuevo'] }, deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
   const movs = await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.folioFiscal erpLinks.saldoPagado erpLinks.total')
     .sort({ fecha: -1 }).lean();
+  const porLigado = await _clientesDeLoLigado(movs);
   const conHuella = [];
   const sinDato = [];
   for (const m of movs) {
@@ -284,6 +321,9 @@ async function sugerencias({ banco, todos = false } = {}) {
     }
     for (const ct of porTerminacion.get(String(m._id)) ?? []) {
       if (!rfcs.has(ct.rfc)) { rfcs.add(ct.rfc); deFolio.push({ ...ct, depositos: 0, total: 0, ultimoPago: null, facturas: [ct.factura], principal: true }); }
+    }
+    for (const cl of porLigado.get(String(m._id)) ?? []) {
+      if (!rfcs.has(cl.rfc)) { rfcs.add(cl.rfc); deFolio.push({ ...cl, depositos: 0, total: 0, ultimoPago: null, facturas: [cl.factura], principal: true }); }
     }
     let deCatalogo = [];
     if (!hist.length && !deFolio.length && h?.tipo === 'emisor') {
@@ -1224,7 +1264,7 @@ async function excel({ q, tipo, banco } = {}) {
     }
     for (const cl of d.candidatos) {
       const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
-        tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : (cl.deFolio ? 'Folio en concepto' : ''), valor: d.huella?.valor ?? cl.deFolio ?? '',
+        tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : (cl.deFolio ? 'Folio en concepto' : cl.deLigado ? 'Ya ligado en Bancos' : ''), valor: d.huella?.valor ?? cl.deFolio ?? cl.deLigado ?? '',
         nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion != null ? cl.participacion / 100 : null,
         pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
         venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')

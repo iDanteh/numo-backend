@@ -275,3 +275,12 @@ test('_mejorCoincidencia: sumas de 3+ cuentas solo con cuentas que ya existían 
   expect(_mejorCoincidencia(cs, 600, { fechaDeposito: '2026-11-28T12:00:00Z' }).tipo).toBeNull();
   expect(_mejorCoincidencia(cs, 600, { fechaDeposito: '2026-12-06T12:00:00Z' }).tipo).toBe('suma');
 });
+
+// 2026-12-14: BBVA "TRANSFER BBVA <n> L / <clave> <cuenta 10> <RFC> <texto>" (063439 MINI ABASTOS).
+test('extraerHuella: TRANSFER BBVA trae la cuenta que paga', () => {
+  const { extraerHuella } = require('./huella-ordenante');
+  expect(extraerHuella('BBVA', 'TRANSFER BBVA 00742112 L / 29 0142953528 MAB0101138L5 FACTURAS VARIAS'))
+    .toEqual({ tipo: 'cuenta', valor: '0142953528', clave: 'BBVA-CTA:0142953528' });
+  expect(extraerHuella('BBVA', 'TRANSFER BBVA 00742112 L / NC 0142953528 PAGO').valor).toBe('0142953528');
+  expect(extraerHuella('Santander', 'TRANSFER BBVA 00742112 L / 29 0142953528 X')).toBeNull();
+});

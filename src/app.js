@@ -52,6 +52,12 @@ const cuentasClientesRoutes = require('./banks/domains/cuentas-clientes/cuentas-
 const terminalesRoutes        = require('./banks/domains/terminales/terminales.routes');
 const clientesRoutes          = require('./banks/domains/clientes/clientes.routes');
 const collectionRequestRoutes = require('./banks/domains/collection-requests/collection-request.routes');
+// solicitud-cobro-numo-shopify (PR2, Phase 3.4): bandeja de ventas Shopify Payments
+// registradas DESDE Numo — dominio nuevo, nunca importa CollectionRequest ni Kore (ver
+// design.md "Technical Approach"). Montado como cualquier otro router de bancos, SIN gate de
+// worker (las rutas HTTP deben responder en TODOS los workers; solo el cron recurrente de
+// numoShopifyMatchCron.js se gatea, ver más abajo).
+const numoCollectionRequestRoutes = require('./banks/domains/numo-collection-requests/numo-collection-request.routes');
 const bankErpRoutes           = require('./banks/domains/erp/erp.routes');
 const erpReversionRoutes      = require('./banks/domains/erp/erp-reversion.routes');
 const userRoutes              = require('./banks/domains/users/user.routes');
@@ -191,6 +197,14 @@ app.use('/api/cuentas-clientes', cuentasClientesRoutes);
 app.use('/api/terminales',           terminalesRoutes);
 app.use('/api/clientes',             clientesRoutes);
 app.use('/api/collection-requests',  collectionRequestRoutes);
+app.use('/api/numo-collection-requests', numoCollectionRequestRoutes);
+// Registra en bank.service.js el hook que revierte una NumoCollectionRequest 'conciliada' a
+// 'buscando' cuando se desvincula su erpId (numo-collection-request.service.js#init, escrito
+// en PR1 — needs this wiring to activate). Ungated a propósito (como el resto de los init()
+// de hooks de este archivo, ver caja-transferencia-revert.service.js#init() dentro de
+// erp.routes.js) — el hook debe estar registrado en TODOS los workers, no solo el primario,
+// porque la desvinculación puede llegar a cualquiera de ellos.
+require('./banks/domains/numo-collection-requests/numo-collection-request.service').init();
 // Rutas ERP del módulo de bancos: CxC, cobros Kore, CYC, formas de pago.
 // Comparte prefijo /api/erp con visorErpRoutes (abajo); no hay colisión de paths.
 // Express evalúa este router primero y hace fall-through al siguiente si no hay match.
@@ -306,6 +320,12 @@ const startServer = async () => {
     require('./banks/jobs/cajaTransferenciaSyncCron');
     require('./banks/jobs/anticipoGeneradoReconciliacionCron');
     require('./banks/jobs/conciliacionRealHuerfanaCron');
+    // solicitud-cobro-numo-shopify (PR2, Phase 3.4) — este require-site gateado es REDUNDANTE
+    // con el gate interno de numoShopifyMatchCron.js (el módulo ya se requiere, sin gate,
+    // desde numo-collection-request.routes.js para /:id/buscar) — se deja de todos modos por
+    // consistencia con el resto de los cron jobs de este bloque; Node cachea el módulo, así
+    // que cron.schedule(...) solo se ejecuta una vez sin importar cuál require llegue primero.
+    require('./banks/jobs/numoShopifyMatchCron');
     require('./visor/jobs/credencialesAlertJob');
     require('./visor/jobs/cfdiCanceladoNotificacionJob');
     require('./system-monitor/system-monitor.cron');

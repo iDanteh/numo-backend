@@ -156,4 +156,41 @@ const permit = (...permissions) => async (req, res, next) => {
   }
 };
 
-module.exports = { authenticate, permit, NOMBRE_CLAIM, EMAIL_CLAIM };
+/**
+ * Verifica que el usuario autenticado tenga AL MENOS UNO de los permisos indicados (OR).
+ * A diferencia de permit() (que exige TODOS los permisos listados, AND), esto resuelve una
+ * política de "cualquiera de estos permisos habilita la acción" — útil cuando una ruta debe
+ * aceptar un permiso legado y uno o más permisos nuevos equivalentes para ese mismo caso de
+ * uso (addendum solicitud-cobro-numo-shopify, 2026-12-11: extraído de un helper local
+ * duplicado que ya existía en numo-collection-request.routes.js, mismo criterio que
+ * _resolverAccesoSolicitud en collection-request.routes.js).
+ *
+ * Uso en rutas:
+ *   router.get('/x', authenticate, permitAny('a:legado', 'b:nuevo'), handler);
+ *
+ * @param {...string} permissions  Permisos aceptados (basta con que se cumpla UNO).
+ */
+const permitAny = (...permissions) => async (req, res, next) => {
+  const role = req.user?.role;
+
+  if (!role) {
+    return res.status(401).json({ error: 'No autenticado' });
+  }
+
+  try {
+    const checks = await Promise.all(
+      permissions.map((p) => rbacStore.hasPermission(role, p, req.user.extraPermissions)),
+    );
+    if (!checks.some(Boolean)) {
+      return res.status(403).json({
+        error:    'Permisos insuficientes para esta acción.',
+        required: permissions,
+      });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = { authenticate, permit, permitAny, NOMBRE_CLAIM, EMAIL_CLAIM };

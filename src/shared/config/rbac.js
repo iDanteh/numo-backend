@@ -202,6 +202,17 @@ const PERMISSIONS = Object.freeze({
   // eliminar, restaurar) y la fuente "Shopify" dentro de la pestaña Reportes.
   BANKS_SHOPIFY: 'banks:shopify',
 
+  // Solicitudes de cobro Shopify Payments registradas DESDE Numo (bandeja propia,
+  // independiente de collections:write/collections:read — spec.md "Permissions",
+  // solicitud-cobro-numo-shopify, 2026-12-11). Dos permisos, mismo criterio de split que
+  // banks:erp:link/cobro/unlink: WRITE es la acción rutinaria de mostrador (crear, ver
+  // propias vía /mias, cancelar propia, prender revisionManual); CONFIRM es la única que
+  // vincula de verdad un BankMovement (ver numo-collection-request.service.js#confirm) y la
+  // única con visibilidad de TODA la bandeja (GET /, no solo /mias). Default: tienda -> solo
+  // write; cobranza y contabilidad -> ambos; admin -> '*'.
+  COLLECTIONS_SHOPIFY_WRITE:   'collections:shopify:write',
+  COLLECTIONS_SHOPIFY_CONFIRM: 'collections:shopify:confirm',
+
   // Configuraciones Globales (runtime, ver global-config.service.js) — dos niveles a propósito,
   // mismo patrón que banks:erp:read/link/unlink. CONFIG_MANAGE: ver/crear secciones, ver
   // valores (secretos enmascarados), editar cualquier valor. CONFIG_SECRETS_REVEAL: además,
@@ -338,6 +349,10 @@ const ROLES = Object.freeze({
       PERMISSIONS.LOYALTY_TARJETAS_CREAR,
       PERMISSIONS.LOYALTY_TARJETAS_EDITAR,
       PERMISSIONS.LOYALTY_MOVIMIENTOS,
+      // solicitud-cobro-numo-shopify (2026-12-11): ambos permisos del feature — spec.md
+      // "Permissions" default role grants.
+      PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE,
+      PERMISSIONS.COLLECTIONS_SHOPIFY_CONFIRM,
     ],
   },
 
@@ -364,6 +379,10 @@ const ROLES = Object.freeze({
       PERMISSIONS.LOYALTY_TARJETAS_CREAR,
       PERMISSIONS.LOYALTY_TARJETAS_EDITAR,
       PERMISSIONS.LOYALTY_MOVIMIENTOS,
+      // solicitud-cobro-numo-shopify (2026-12-11): ambos permisos del feature — spec.md
+      // "Permissions" default role grants.
+      PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE,
+      PERMISSIONS.COLLECTIONS_SHOPIFY_CONFIRM,
     ],
   },
 
@@ -373,6 +392,9 @@ const ROLES = Object.freeze({
       PERMISSIONS.ACCOUNT_PLAN_READ,
       PERMISSIONS.VISOR_READ,
       PERMISSIONS.COLLECTIONS_READ,
+      // solicitud-cobro-numo-shopify (2026-12-11): solo WRITE (crear, ver propias, cancelar
+      // propia, prender el flag) — spec.md "Store role creates, cannot confirm". Nunca CONFIRM.
+      PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE,
     ],
   },
 });

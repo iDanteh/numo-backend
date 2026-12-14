@@ -13,16 +13,41 @@ jest.mock('node-cron', () => ({ schedule: jest.fn(() => ({ stop: jest.fn() })) }
 jest.mock('../domains/numo-collection-requests/NumoCollectionRequest.model');
 jest.mock('../domains/banks/BankMovement.model');
 jest.mock('../../shared/services/global-config.service', () => ({ getValue: jest.fn() }));
+jest.mock('../domains/numo-collection-requests/numo-shopify-config', () => ({
+  ventanaDiasConfig: jest.fn(), tarifasConfig: jest.fn(),
+}));
 
 const NumoCollectionRequest = require('../domains/numo-collection-requests/NumoCollectionRequest.model');
 const BankMovement = require('../domains/banks/BankMovement.model');
 const globalConfigService = require('../../shared/services/global-config.service');
+const { ventanaDiasConfig, tarifasConfig } = require('../domains/numo-collection-requests/numo-shopify-config');
 const { evaluarPendientes, _elegibleParaEvaluar } = require('./numoShopifyMatchCron');
+
+// Tarifas "sin fee" (pct:0, fijo:0) — default de este archivo de tests: con esto, net(cxcs) ===
+// Σ montoVenta exacto, así que montoEsperado/tolerancia/ventana por default de fakeCr() NO
+// cambian al recalcularse (mismo valor antes/después) y todos los tests YA escritos que no les
+// importa el recálculo retroactivo siguen pasando sin tocarlos.
+const TARIFAS_SIN_FEE = {
+  tarjeta_nacional: { pct: 0, fijo: 0 },
+  tarjeta_internacional: { pct: 0, fijo: 0 },
+  amex: { pct: 0, fijo: 0 },
+  usdc: { pct: 0, fijo: 0 },
+  oxxo: { pct: 0, fijo: 0 },
+};
 
 function fakeCr(overrides = {}) {
   return {
     _id: 'cr-1',
     status: 'buscando',
+    // fechaVenta 2026-11-02 (08:30 hora MX) + ventanaDias:11 (mock default de abajo) ->
+    // calcularVentana() da EXACTO [2026-11-01T06:00:00Z, 2026-11-13T06:00:00Z], el mismo
+    // snapshot ya hardcodeado acá — así el recálculo retroactivo (Task 5) no cambia nada por
+    // default; los tests que SÍ quieren ejercitarlo pisan ventanaDiasConfig/tarifasConfig o
+    // montoEsperado/tolerancia/ventana a propósito.
+    fechaVenta: new Date('2026-11-02T14:30:00.000Z'),
+    cxcs: [{
+      erpId: 'CXC-1', montoVenta: 1000, pedidoShopify: null, formaPago: 'tarjeta_nacional', feeManualPct: null,
+    }],
     montoEsperado: 1000,
     tolerancia: 20,
     ventana: { desde: new Date('2026-11-01T06:00:00.000Z'), hasta: new Date('2026-11-13T06:00:00.000Z') },
@@ -55,6 +80,8 @@ function mockBankMovementFind(movs) {
 beforeEach(() => {
   jest.clearAllMocks();
   globalConfigService.getValue.mockRejectedValue(new Error("No existe la configuración bancos.NUMO_SHOPIFY_MATCH_ENABLED"));
+  ventanaDiasConfig.mockResolvedValue(11);
+  tarifasConfig.mockResolvedValue(TARIFAS_SIN_FEE);
   mockBankMovementFind([]);
   NumoCollectionRequest.find.mockResolvedValue([]);
   // Default para la persistencia atómica (RELIABILITY-001, ronda de corrección post-review):
@@ -179,12 +206,25 @@ describe('badge "compartido" (design.md "Candidate exclusivity")', () => {
 });
 
 describe('aislamiento por solicitud (spec.md: "one request\'s failure MUST NOT abort the batch")', () => {
-  test('un error de MATCHING en una solicitud no impide evaluar/guardar las demás', async () => {
+  // NOTA (Task 5 — recálculo retroactivo): antes de este cambio, una `ventana` corrupta
+  // persistida en Mongo (ej. null) alcanzaba para disparar este caso vía el try/catch del loop
+  // de "unión de ventanas/tolerancias". Ahora el recálculo retroactivo CORRE ANTES de ese loop
+  // y reconstruye montoEsperado/tolerancia/ventana desde cxcs/fechaVenta/config vigente en CADA
+  // corrida — una `ventana`/`montoEsperado` vieja corrupta en un documento por lo demás válido
+  // queda auto-reparada, ya no dispara ningún error ahí. El punto de falla real por-solicitud
+  // ahora es el recálculo en sí (matcher.recalcularEstimacion, ej. formaPago inconsistente
+  // entre CxC del mismo pedidoShopify — dato corrupto que ningún recálculo puede reparar solo).
+  test('un error RECALCULANDO la estimación (formaPago inconsistente entre CxC del mismo pedidoShopify) no impide evaluar/guardar las demás', async () => {
     const crRota = fakeCr({
       _id: 'cr-rota',
-      // ventana.desde inválida a propósito -> new Date(cr.ventana.desde) dentro del filtro
-      // de matching dispara un error real al comparar, no un mock de error artificial.
-      ventana: null,
+      cxcs: [
+        {
+          erpId: 'A', montoVenta: 500, pedidoShopify: '#900', formaPago: 'tarjeta_nacional',
+        },
+        {
+          erpId: 'B', montoVenta: 300, pedidoShopify: '#900', formaPago: 'amex',
+        },
+      ],
     });
     const crSana = fakeCr({ _id: 'cr-sana' });
     NumoCollectionRequest.find.mockResolvedValue([crRota, crSana]);
@@ -193,7 +233,7 @@ describe('aislamiento por solicitud (spec.md: "one request\'s failure MUST NOT a
     const resultado = await evaluarPendientes();
 
     expect(crSana.candidatos).toHaveLength(1);
-    // crRota nunca llega a la etapa de persistencia (el error de matching la excluye antes) —
+    // crRota nunca llega a la etapa de persistencia (el error de recálculo la excluye antes) —
     // solo crSana genera una escritura atómica.
     expect(NumoCollectionRequest.updateOne).toHaveBeenCalledTimes(1);
     expect(resultado.evaluadas).toBe(2);
@@ -324,5 +364,207 @@ describe('RELIABILITY-001 — carrera cron vs confirm()/cancel() (ronda de corre
       { _id: cr._id, status: { $in: ['buscando', 'candidatos'] } },
       expect.any(Object),
     );
+  });
+});
+
+// Task 5 (recálculo retroactivo): montoEsperado/tolerancia/ventana se snapshotean en
+// create()/agregarCxcs() (numo-collection-request.service.js) y, SIN esto, una solicitud
+// abierta vieja nunca reflejaría un cambio posterior en GlobalConfig (ventana o tarifas) — ni
+// el cron ni "Buscar ahora" los recalculaban. evaluarPendientes() ahora recalcula CADA
+// solicitud pendiente contra la config VIGENTE en cada corrida, usando/persistiendo el nuevo
+// valor si cambió.
+describe('recálculo retroactivo de montoEsperado/tolerancia/ventana (Task 5)', () => {
+  test('solicitud con montoEsperado/tolerancia DESACTUALIZADOS vs. la config vigente: se recalcula Y se persiste el nuevo valor en el MISMO updateOne atómico', async () => {
+    // Tarifa real vigente para tarjeta_nacional (distinta del default "sin fee" de este
+    // archivo) -> net(1000) = 1000 - round2(3.00+0.034*1000) = 963.00; tolerancia = round2(2%*963) = 19.26.
+    tarifasConfig.mockResolvedValue({
+      tarjeta_nacional: { pct: 0.034, fijo: 3.00 },
+      tarjeta_internacional: { pct: 0.039, fijo: 3.00 },
+      amex: { pct: 0.039, fijo: 3.00 },
+      usdc: { pct: 0.034, fijo: 3.00 },
+      oxxo: { pct: 0.038, fijo: 4.00 },
+    });
+    // cr.montoEsperado/tolerancia (1000/20) quedaron desactualizados — son el snapshot viejo,
+    // de ANTES de que la tarifa real tuviera fee.
+    const cr = fakeCr();
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    mockBankMovementFind([]);
+
+    const resultado = await evaluarPendientes();
+
+    expect(cr.montoEsperado).toBe(963.00);
+    expect(cr.tolerancia).toBe(19.26);
+    expect(resultado.evaluadas).toBe(1);
+    expect(NumoCollectionRequest.updateOne).toHaveBeenCalledWith(
+      { _id: cr._id, status: { $in: ['buscando', 'candidatos'] } },
+      expect.objectContaining({ $set: expect.objectContaining({ montoEsperado: 963.00, tolerancia: 19.26 }) }),
+    );
+  });
+
+  test('solicitud con ventana DESACTUALIZADA vs. NUMO_SHOPIFY_VENTANA_DIAS vigente: se recalcula Y se persiste', async () => {
+    // ventanaDias pasa de 11 (default del fixture) a 20 -> la ventana crece, cambia `hasta`.
+    ventanaDiasConfig.mockResolvedValue(20);
+    const cr = fakeCr();
+    const ventanaViejaHasta = cr.ventana.hasta.getTime();
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    mockBankMovementFind([]);
+
+    await evaluarPendientes();
+
+    expect(cr.ventana.hasta.getTime()).not.toBe(ventanaViejaHasta);
+    expect(NumoCollectionRequest.updateOne).toHaveBeenCalledWith(
+      { _id: cr._id, status: { $in: ['buscando', 'candidatos'] } },
+      expect.objectContaining({ $set: expect.objectContaining({ ventana: cr.ventana }) }),
+    );
+  });
+
+  test('montoEsperado/tolerancia/ventana YA están al día: no se agregan al $set (solo candidatos/ultimaBusquedaAt)', async () => {
+    const cr = fakeCr(); // tarifas/ventanaDias por default (TARIFAS_SIN_FEE, 11 días) coinciden EXACTO con el snapshot de fakeCr().
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    mockBankMovementFind([]);
+
+    await evaluarPendientes();
+
+    const [, update] = NumoCollectionRequest.updateOne.mock.calls[0];
+    expect(update.$set).not.toHaveProperty('montoEsperado');
+    expect(update.$set).not.toHaveProperty('tolerancia');
+    expect(update.$set).not.toHaveProperty('ventana');
+  });
+
+  test('la config (ventanaDiasConfig/tarifasConfig) se lee UNA SOLA VEZ por corrida, sin importar cuántas solicitudes pendientes haya', async () => {
+    const crs = [
+      fakeCr({ _id: 'cr-a' }), fakeCr({ _id: 'cr-b' }), fakeCr({ _id: 'cr-c' }),
+    ];
+    NumoCollectionRequest.find.mockResolvedValue(crs);
+    mockBankMovementFind([]);
+
+    await evaluarPendientes();
+
+    expect(ventanaDiasConfig).toHaveBeenCalledTimes(1);
+    expect(tarifasConfig).toHaveBeenCalledTimes(1);
+  });
+
+  test('un error recalculando UNA solicitud (ventanaDiasConfig/tarifasConfig siguen habiéndose leído una sola vez) no impide que las demás se recalculen/persistan', async () => {
+    const crRota = fakeCr({
+      _id: 'cr-rota',
+      cxcs: [
+        {
+          erpId: 'A', montoVenta: 500, pedidoShopify: '#900', formaPago: 'tarjeta_nacional',
+        },
+        {
+          erpId: 'B', montoVenta: 300, pedidoShopify: '#900', formaPago: 'amex',
+        },
+      ],
+    });
+    const crSana = fakeCr({ _id: 'cr-sana' });
+    NumoCollectionRequest.find.mockResolvedValue([crRota, crSana]);
+    mockBankMovementFind([]);
+
+    const resultado = await evaluarPendientes();
+
+    expect(ventanaDiasConfig).toHaveBeenCalledTimes(1);
+    expect(tarifasConfig).toHaveBeenCalledTimes(1);
+    expect(resultado.evaluadas).toBe(2);
+    expect(NumoCollectionRequest.updateOne).toHaveBeenCalledTimes(1);
+    expect(NumoCollectionRequest.updateOne).toHaveBeenCalledWith(
+      { _id: 'cr-sana', status: { $in: ['buscando', 'candidatos'] } },
+      expect.any(Object),
+    );
+  });
+});
+
+// [Fix 4 — RELIABILITY-002, WARNING] huboCambio (que gatea tanto el push a historial[] como el
+// contador conCambios) se calculaba SOLO comparando el set de movementId de candidatos
+// antes/después. Si el recálculo retroactivo cambiaba montoEsperado/tolerancia/ventana (ya
+// capturado en idsConEstimacionActualizada) pero la lista de candidatos quedaba IGUAL, no se
+// escribía nada en historial[] ni se contaba en conCambios — gap de auditoría.
+describe('[Fix 4] historial del recálculo retroactivo cuando SOLO cambia la estimación (RELIABILITY-002)', () => {
+  test('estimación cambia (montoEsperado/tolerancia) pero candidatos NO cambian: historial registra 1 entrada tipo "estimacion-recalculada" y conCambios se incrementa', async () => {
+    // Tarifa real vigente (distinta del default "sin fee" de este archivo) -> net(1000) = 963,
+    // tolerancia = 19.26 — igual que el test de "recálculo retroactivo" de arriba.
+    tarifasConfig.mockResolvedValue({
+      tarjeta_nacional: { pct: 0.034, fijo: 3.00 },
+      tarjeta_internacional: { pct: 0.039, fijo: 3.00 },
+      amex: { pct: 0.039, fijo: 3.00 },
+      usdc: { pct: 0.034, fijo: 3.00 },
+      oxxo: { pct: 0.038, fijo: 4.00 },
+    });
+    const cr = fakeCr(); // candidatos:[] por default
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    mockBankMovementFind([]); // sin movimientos -> candidatos siguen en [] (sin cambio ahí)
+
+    const resultado = await evaluarPendientes();
+
+    expect(cr.candidatos).toHaveLength(0); // candidatos NO cambiaron
+    expect(resultado.conCambios).toBe(1); // pero SÍ cuenta como cambio (estimación)
+    const [, update] = NumoCollectionRequest.updateOne.mock.calls[0];
+    expect(update.$push).toBeDefined();
+    expect(update.$push.historial.tipo).toBe('estimacion-recalculada');
+    expect(update.$push.historial.detalle).toEqual(expect.stringContaining('963'));
+  });
+
+  test('candidatos Y estimación cambian a la vez: UNA sola entrada combinada de historial, nunca duplicada', async () => {
+    tarifasConfig.mockResolvedValue({
+      tarjeta_nacional: { pct: 0.034, fijo: 3.00 },
+      tarjeta_internacional: { pct: 0.039, fijo: 3.00 },
+      amex: { pct: 0.039, fijo: 3.00 },
+      usdc: { pct: 0.034, fijo: 3.00 },
+      oxxo: { pct: 0.038, fijo: 4.00 },
+    });
+    const cr = fakeCr();
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    // net(1000) tarjeta_nacional real = 963, tolerancia 19.26 -> este movimiento SÍ entra en
+    // tolerancia del nuevo montoEsperado (963±19.26) y es un candidato NUEVO (antes 0).
+    mockBankMovementFind([fakeMov({ _id: 'mov-ok', deposito: 965 })]);
+
+    const resultado = await evaluarPendientes();
+
+    expect(cr.candidatos).toHaveLength(1); // candidatos SÍ cambiaron (0 -> 1)
+    expect(resultado.conCambios).toBe(1);
+    const [, update] = NumoCollectionRequest.updateOne.mock.calls[0];
+    // Un solo push, un solo objeto historial — nunca un array con 2 entradas.
+    expect(Array.isArray(update.$push.historial)).toBe(false);
+  });
+});
+
+// [Fix 5 — RESIL-002, WARNING] `await Promise.all([ventanaDiasConfig(), tarifasConfig()])` no
+// tenía try/catch local — cualquier error que no fuera "no existe la configuración" (ya
+// manejado DENTRO de esas funciones) se propagaba sin capturar y abortaba el 100% del matching
+// de esa corrida (TODAS las solicitudes abiertas, no solo las que necesitaban recalcularse).
+describe('[Fix 5] degradación si GlobalConfig falla a mitad de corrida (RESIL-002)', () => {
+  test('tarifasConfig/ventanaDiasConfig rechaza con un error REAL (no "no existe la configuración"): la corrida completa igual corre el matching usando los valores YA guardados, sin abortar, y se loguea el error', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    tarifasConfig.mockRejectedValue(new Error('Postgres caído'));
+    const cr = fakeCr(); // montoEsperado:1000, tolerancia:20, ventana ya guardados en el fixture
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    mockBankMovementFind([fakeMov({ _id: 'mov-ok', deposito: 1015 })]); // dentro de 1000±20
+
+    const resultado = await evaluarPendientes();
+
+    // El batch NO abortó: la solicitud se evaluó/persistió con los valores YA guardados.
+    expect(resultado.evaluadas).toBe(1);
+    expect(cr.candidatos).toHaveLength(1);
+    expect(cr.candidatos[0]).toMatchObject({ movementId: 'mov-ok' });
+    expect(NumoCollectionRequest.updateOne).toHaveBeenCalledTimes(1);
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining('Postgres caído'));
+
+    consoleErrorSpy.mockRestore();
+  });
+
+  test('con la config caída, NUNCA se marca ninguna solicitud como "estimación actualizada" (no hay recálculo retroactivo esta corrida)', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    ventanaDiasConfig.mockRejectedValue(new Error('CONFIG_MASTER_KEY faltante'));
+    const cr = fakeCr();
+    NumoCollectionRequest.find.mockResolvedValue([cr]);
+    mockBankMovementFind([]);
+
+    await evaluarPendientes();
+
+    const [, update] = NumoCollectionRequest.updateOne.mock.calls[0];
+    expect(update.$set).not.toHaveProperty('montoEsperado');
+    expect(update.$set).not.toHaveProperty('tolerancia');
+    expect(update.$set).not.toHaveProperty('ventana');
+
+    consoleErrorSpy.mockRestore();
   });
 });

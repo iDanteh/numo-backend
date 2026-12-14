@@ -36,7 +36,7 @@ describe('NumoCollectionRequest schema', () => {
     expect(err.errors.cxcs).toBeDefined();
   });
 
-  test('cxcs[]: campos embebidos (erpId, serie, folioExterno, cliente, total, saldo, montoVenta, pedidoShopify)', () => {
+  test('cxcs[]: campos embebidos (erpId, serie, folioExterno, cliente, total, saldo, montoVenta, pedidoShopify, formaPago, feeManualPct)', () => {
     const doc = new NumoCollectionRequest(baseDocData());
     const c = doc.cxcs[0];
     expect(c.erpId).toBe('CXC-1');
@@ -47,6 +47,36 @@ describe('NumoCollectionRequest schema', () => {
     expect(c.saldo).toBe(500);
     expect(c.montoVenta).toBe(500);
     expect(c.pedidoShopify).toBeNull();
+    expect(c.formaPago).toBe('tarjeta_nacional');
+    expect(c.feeManualPct).toBeNull();
+  });
+
+  test('cxcs[].formaPago: default "tarjeta_nacional" cuando no se manda; enum con las 5 formas de catálogo + msi', () => {
+    const path = NumoCollectionRequest.schema.path('cxcs').schema.path('formaPago');
+    expect(path.enumValues.sort()).toEqual(['amex', 'msi', 'oxxo', 'tarjeta_internacional', 'tarjeta_nacional', 'usdc'].sort());
+    expect(path.options.default).toBe('tarjeta_nacional');
+
+    const doc = new NumoCollectionRequest(baseDocData({
+      cxcs: [{ erpId: 'CXC-2', montoVenta: 500 }],
+    }));
+    expect(doc.cxcs[0].formaPago).toBe('tarjeta_nacional');
+  });
+
+  test('cxcs[].formaPago: valor fuera del enum falla validateSync', () => {
+    const doc = new NumoCollectionRequest(baseDocData({
+      cxcs: [{ erpId: 'CXC-2', montoVenta: 500, formaPago: 'bitcoin' }],
+    }));
+    const err = doc.validateSync();
+    expect(err.errors['cxcs.0.formaPago']).toBeDefined();
+  });
+
+  test('cxcs[].feeManualPct: acepta un número (msi) o queda null para cualquier otra forma de pago', () => {
+    const doc = new NumoCollectionRequest(baseDocData({
+      cxcs: [{
+        erpId: 'CXC-2', montoVenta: 500, formaPago: 'msi', feeManualPct: 0.08,
+      }],
+    }));
+    expect(doc.cxcs[0].feeManualPct).toBe(0.08);
   });
 
   test('fechaVenta, montoEsperado, tolerancia, ventana{desde,hasta}: requeridos/con el shape esperado', () => {

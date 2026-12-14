@@ -16,8 +16,9 @@ const { conTransaccion } = require('../../shared/utils/mongo-tx');
 // design.md "File Changes" no lo lista para recrear: es el mismo flujo/carpeta de Drive
 // ("Comprobantes Numo"), solo un dominio nuevo que lo consume.
 const driveComprobantes = require('../collection-requests/drive-comprobantes.service');
-const globalConfigService = require('../../../shared/services/global-config.service');
+const { ventanaDiasConfig, tarifasConfig } = require('./numo-shopify-config');
 const matcher = require('./numo-shopify-matcher');
+const { MSI_PCT_MIN, MSI_PCT_MAX } = matcher;
 const { emitToBanco } = require('../../shared/socket');
 const {
   NotFoundError, BadRequestError, ConflictError, ForbiddenError,
@@ -43,27 +44,18 @@ function _agregarHistorial(cr, tipo, actorSnapshot, detalle = null) {
 
 // ── Phase 2.2: create ────────────────────────────────────────────────────────────────────
 
-const VENTANA_DIAS_DEFAULT = 12;
-
-// Misma forma EXACTA que shopify-date-window.util.js#_diasHabilesVentanaShopify, salvo que
-// acá la unidad es días de CALENDARIO (design.md "Window"), no días hábiles — GlobalConfig
-// sección `bancos`, clave `NUMO_SHOPIFY_VENTANA_DIAS` (Phase 4: seed manual, default 12 si
-// no está sembrada).
-async function _ventanaDiasConfig() {
-  let valor;
-  try {
-    valor = await globalConfigService.getValue('bancos', 'NUMO_SHOPIFY_VENTANA_DIAS');
-  } catch (err) {
-    if (err.message?.includes('No existe la configuración')) return VENTANA_DIAS_DEFAULT;
-    throw err;
-  }
-  const dias = parseInt(valor, 10);
-  return Number.isFinite(dias) && dias > 0 ? dias : VENTANA_DIAS_DEFAULT;
-}
+// Mismo enum que NumoCollectionRequest.model.js#cxcs.formaPago — duplicado deliberado y chico
+// (el modelo no se importa acá solo para leer su enum; mismo criterio que
+// numoShopifyMatchCron.js#_esConceptoShopify duplicando una función chica del matcher).
+const FORMAS_PAGO_VALIDAS = ['tarjeta_nacional', 'tarjeta_internacional', 'amex', 'usdc', 'oxxo', 'msi'];
 
 // _normalizarCxcs — valida/normaliza cxcs[] del input de create(). `montoVenta` por CxC es
 // obligatorio > 0 y <= saldo (snapshot), default = saldo cuando no se manda explícito
-// (design.md "Partial payment (Q5)").
+// (design.md "Partial payment (Q5)"). `formaPago`/`feeManualPct` (ronda "fee por forma de
+// pago"): `formaPago` default 'tarjeta_nacional' si no se manda, debe estar en el catálogo si
+// se manda; `feeManualPct` solo es relevante/validado para 'msi' (requerido, > 0 y < 1) — para
+// cualquier otra formaPago se fuerza a null aunque el input lo traiga (nunca se usa fuera de
+// msi, ver numo-shopify-matcher.js#estimarNetoShopifyPorFormaPago).
 function _normalizarCxcs(cxcsInput) {
   if (!Array.isArray(cxcsInput) || cxcsInput.length === 0) {
     throw new BadRequestError('Se requiere al menos una CxC');
@@ -92,6 +84,30 @@ function _normalizarCxcs(cxcsInput) {
     if (saldo != null && montoVenta > saldo) {
       throw new BadRequestError(`La CxC ${c.erpId}: montoVenta (${montoVenta}) no puede exceder el saldo (${saldo})`);
     }
+
+    const formaPago = c.formaPago ? String(c.formaPago).trim() : 'tarjeta_nacional';
+    if (!FORMAS_PAGO_VALIDAS.includes(formaPago)) {
+      throw new BadRequestError(`La CxC ${c.erpId}: formaPago '${formaPago}' no es válida (catálogo: ${FORMAS_PAGO_VALIDAS.join(', ')})`);
+    }
+
+    let feeManualPct = null;
+    if (formaPago === 'msi') {
+      feeManualPct = c.feeManualPct != null ? Number(c.feeManualPct) : null;
+      if (!(typeof feeManualPct === 'number') || Number.isNaN(feeManualPct)) {
+        throw new BadRequestError(`La CxC ${c.erpId}: formaPago 'msi' requiere feeManualPct numérico`);
+      }
+      // Fix 1 (RISK-F01, CRITICAL): rango REAL confirmado contra el PDF de tarifas de Shopify
+      // Payments (5%-12.5%, ambos extremos válidos) — validado ACÁ (antes de subir el
+      // comprobante a Drive en create()), no solo al final en el recálculo del matcher, para
+      // no dejar un archivo huérfano en Drive por una CxC que de todos modos iba a rechazarse.
+      if (feeManualPct < MSI_PCT_MIN || feeManualPct > MSI_PCT_MAX) {
+        throw new BadRequestError(
+          `La CxC ${c.erpId}: El % de comisión para 'Meses sin intereses' debe estar entre `
+          + `5% y 12.5% (recibido: ${_redondear2(feeManualPct * 100)}%)`,
+        );
+      }
+    }
+
     return {
       erpId: String(c.erpId || '').trim(),
       serie: c.serie ?? null,
@@ -101,18 +117,24 @@ function _normalizarCxcs(cxcsInput) {
       saldo,
       montoVenta,
       pedidoShopify: c.pedidoShopify ? String(c.pedidoShopify).trim() : null,
+      formaPago,
+      feeManualPct,
     };
   });
 }
 
-// Fix 7 (ronda de corrección post-4R): refactor mecánico, sin cambio de comportamiento — las
-// mismas 3 líneas (matcher.estimarMontoEsperado/calcularTolerancia/calcularVentana) se repetían
-// idénticas en create() y agregarCxcs(). Único lugar que las calcula ahora.
-function _recalcularEstimacion(cxcs, fechaVenta, ventanaDias) {
-  const montoEsperado = matcher.estimarMontoEsperado(cxcs);
-  const tolerancia = matcher.calcularTolerancia(montoEsperado);
-  const ventana = matcher.calcularVentana(fechaVenta, ventanaDias);
-  return { montoEsperado, tolerancia, ventana };
+// _recalcularEstimacionOThrow — envuelve matcher.recalcularEstimacion(): el matcher lanza un
+// Error PLANO cuando agruparPorPedidoShopify() detecta 2+ CxC con el MISMO pedidoShopify pero
+// formaPago DISTINTA (dato inconsistente, un pedido Shopify real es una sola forma de pago) —
+// este service es quien decide convertir ese Error plano en un BadRequestError (400), nunca un
+// 500 crudo hacia el caller HTTP.
+function _recalcularEstimacionOThrow(cxcs, fechaVenta, ventanaDias, tarifas) {
+  try {
+    return matcher.recalcularEstimacion(cxcs, fechaVenta, ventanaDias, tarifas);
+  } catch (err) {
+    if (err instanceof BadRequestError) throw err;
+    throw new BadRequestError(err.message);
+  }
 }
 
 // Estados que bloquean reusar una CxC en una NUEVA solicitud — spec.md: "The create path
@@ -173,16 +195,16 @@ async function create(input, actor) {
 
   // RES-004 (ronda de corrección post-4R): resolver la config de ventana ANTES de subir el
   // comprobante a Drive — si GlobalConfig explota por algo que NO es "no sembrada todavía"
-  // (ver _ventanaDiasConfig), es mejor fallar acá que dejar un archivo huérfano ya subido a
-  // Drive sin ninguna solicitud que lo referencie. Reordena el riesgo, no lo elimina (Drive
-  // en sí sigue sin transacción — es un servicio externo, no Mongo).
-  const ventanaDias = await _ventanaDiasConfig();
+  // (ver numo-shopify-config.js#ventanaDiasConfig), es mejor fallar acá que dejar un archivo
+  // huérfano ya subido a Drive sin ninguna solicitud que lo referencie. Reordena el riesgo, no
+  // lo elimina (Drive en sí sigue sin transacción — es un servicio externo, no Mongo).
+  const [ventanaDias, tarifas] = await Promise.all([ventanaDiasConfig(), tarifasConfig()]);
 
   const subido = await driveComprobantes.subirComprobante(
     comprobanteInput.buffer, comprobanteInput.mimetype, comprobanteInput.originalName,
   );
 
-  const { montoEsperado, tolerancia, ventana } = _recalcularEstimacion(cxcs, fechaVenta, ventanaDias);
+  const { montoEsperado, tolerancia, ventana } = _recalcularEstimacionOThrow(cxcs, fechaVenta, ventanaDias, tarifas);
   const solicitante = _actorSnapshot(actor);
 
   // Ronda de corrección post-4R (finding real): el guard de "CxC ya en otra solicitud
@@ -312,7 +334,7 @@ const ESTATUS_CONFIRMABLES = ['buscando', 'candidatos'];
  */
 async function agregarCxcs(id, cxcsInput, actor) {
   const nuevasCxcs = _normalizarCxcs(cxcsInput);
-  const ventanaDias = await _ventanaDiasConfig();
+  const [ventanaDias, tarifas] = await Promise.all([ventanaDiasConfig(), tarifasConfig()]);
   const actorSnapshot = _actorSnapshot(actor);
 
   return conTransaccion(async (session) => {
@@ -338,7 +360,7 @@ async function agregarCxcs(id, cxcsInput, actor) {
     await _rechazarCxcsDuplicadas(nuevasCxcs, session, id);
 
     const cxcsTotal = [...cr.cxcs, ...nuevasCxcs];
-    const { montoEsperado, tolerancia, ventana } = _recalcularEstimacion(cxcsTotal, cr.fechaVenta, ventanaDias);
+    const { montoEsperado, tolerancia, ventana } = _recalcularEstimacionOThrow(cxcsTotal, cr.fechaVenta, ventanaDias, tarifas);
 
     // Fix 1 (ronda de corrección post-4R, finding real): el cr.save() que había acá ANTES no
     // estaba guardado por status al momento de escribir — confirm()/cancel() usan

@@ -22,6 +22,7 @@ const cron = require('node-cron');
 const NumoCollectionRequest = require('../domains/numo-collection-requests/NumoCollectionRequest.model');
 const BankMovement = require('../domains/banks/BankMovement.model');
 const matcher = require('../domains/numo-collection-requests/numo-shopify-matcher');
+const { ventanaDiasConfig, tarifasConfig } = require('../domains/numo-collection-requests/numo-shopify-config');
 const globalConfigService = require('../../shared/services/global-config.service');
 const { esWorkerPrimario } = require('../../shared/utils/cluster-primario');
 
@@ -39,8 +40,8 @@ const THROTTLE_EXPIRADA_MS = MS_POR_DIA;
 
 // design.md "Cron" + Phase 4 (seed manual, sin código): GlobalConfig sección `bancos`, clave
 // NUMO_SHOPIFY_MATCH_ENABLED (bool, default true si no está sembrada todavía) — short-circuit
-// de la corrida completa, mismo patrón que _ventanaDiasConfig() en
-// numo-collection-request.service.js. El valor se guarda como texto ('true'/'false') — ver
+// de la corrida completa, mismo patrón try/catch que numo-shopify-config.js#ventanaDiasConfig().
+// El valor se guarda como texto ('true'/'false') — ver
 // global-config.service.js, `valor` es siempre string.
 async function _matchEnabled() {
   let valor;
@@ -93,6 +94,82 @@ async function evaluarPendientes({ soloIds = null } = {}) {
   const pendientes = abiertas.filter((cr) => _elegibleParaEvaluar(cr, ahora, { ignorarThrottle: !!soloIds }));
   if (pendientes.length === 0) return { evaluadas: 0, conCambios: 0 };
 
+  // RETROACTIVO (ronda "fee por forma de pago" + recálculo retroactivo): montoEsperado/
+  // tolerancia/ventana se snapshotean al crear/editar la solicitud (service.create/
+  // agregarCxcs) y, sin esto, NUNCA se actualizan si GlobalConfig (ventana o tarifas) cambia
+  // después — una solicitud abierta vieja seguiría buscando con un monto/tolerancia/ventana
+  // obsoletos para siempre. Se lee la config UNA SOLA VEZ por corrida completa (mismo criterio
+  // de costo que design.md "Query cost": no una query por solicitud) y se recalcula CADA
+  // solicitud pendiente contra esos valores vigentes ANTES de construir la unión de ventanas/
+  // tolerancias de abajo — así la query batched de BankMovement y el matching en memoria usan
+  // el valor YA actualizado, nunca el snapshot viejo.
+  //
+  // Fix 5 (ronda de corrección post-4R, RESIL-002 WARNING): ventanaDiasConfig()/tarifasConfig()
+  // YA manejan "no existe la configuración" (clave sin sembrar) internamente, pero CUALQUIER
+  // otro error (Postgres caído, CONFIG_MASTER_KEY faltante, etc.) se propagaba SIN capturar y
+  // abortaba el 100% del matching de esta corrida (todas las solicitudes abiertas, no solo las
+  // que necesitaban recalcularse). Degradación: si la lectura falla, se loguea y se SALTEA el
+  // recálculo retroactivo COMPLETO para esta corrida — cada solicitud sigue usando los valores
+  // YA guardados (montoEsperado/tolerancia/ventana persistidos), sin tocar
+  // idsConEstimacionActualizada, y el resto del cron (query batched, matching, persistencia)
+  // sigue funcionando igual que antes de esta ronda.
+  let ventanaDiasActual;
+  let tarifasActuales;
+  let configVigenteOk = true;
+  try {
+    [ventanaDiasActual, tarifasActuales] = await Promise.all([ventanaDiasConfig(), tarifasConfig()]);
+  } catch (err) {
+    configVigenteOk = false;
+    console.error(
+      '[CronNumoShopifyMatch] No se pudo leer la configuración vigente (ventana/tarifas) — '
+      + `se continúa con los valores ya guardados sin recálculo retroactivo esta corrida: ${err.message}`,
+    );
+  }
+
+  // Mismo patrón try/catch por solicitud que el resto de esta función (spec.md "one request's
+  // failure MUST NOT abort the batch") — una CxC corrupta (ej. formaPago inconsistente entre
+  // CxC del mismo pedidoShopify, detectado por el matcher) solo excluye ESA solicitud de esta
+  // corrida, nunca aborta el batch. Sigue contando en `evaluadas` (pendientes.length, sin
+  // cambios), igual que el caso de ventana/monto corrupto de abajo.
+  // Fix 4 (ronda de corrección post-4R, RELIABILITY-002 WARNING): captura montoEsperado ANTES
+  // de pisarlo con el valor recalculado — necesario para que la entrada de historial de abajo
+  // pueda mostrar el viejo->nuevo, en vez de solo el valor nuevo (que para entonces ya pisó al
+  // viejo en `cr`).
+  const idsConEstimacionActualizada = new Set();
+  const detalleEstimacionPorId = new Map();
+  const pendientesRecalculadas = [];
+  for (const cr of pendientes) {
+    if (!configVigenteOk) {
+      // Degradado (Fix 5): sin config vigente confiable, se usa cr tal cual (valores YA
+      // guardados), sin marcar ninguna estimación como actualizada.
+      pendientesRecalculadas.push(cr);
+      continue;
+    }
+    try {
+      const recalculado = matcher.recalcularEstimacion(cr.cxcs, cr.fechaVenta, ventanaDiasActual, tarifasActuales);
+      const ventanaDesdeVieja = cr.ventana?.desde ? new Date(cr.ventana.desde).getTime() : null;
+      const ventanaHastaVieja = cr.ventana?.hasta ? new Date(cr.ventana.hasta).getTime() : null;
+      const cambio = (cr.montoEsperado ?? null) !== recalculado.montoEsperado
+        || (cr.tolerancia ?? null) !== recalculado.tolerancia
+        || ventanaDesdeVieja !== recalculado.ventana.desde.getTime()
+        || ventanaHastaVieja !== recalculado.ventana.hasta.getTime();
+      if (cambio) {
+        detalleEstimacionPorId.set(String(cr._id), {
+          montoEsperadoAnterior: cr.montoEsperado ?? null,
+          montoEsperadoNuevo: recalculado.montoEsperado,
+        });
+        cr.montoEsperado = recalculado.montoEsperado;
+        cr.tolerancia = recalculado.tolerancia;
+        cr.ventana = recalculado.ventana;
+        idsConEstimacionActualizada.add(String(cr._id));
+      }
+      pendientesRecalculadas.push(cr);
+    } catch (err) {
+      console.error(`[CronNumoShopifyMatch] Solicitud ${cr._id}: error recalculando montoEsperado/tolerancia/ventana, se omite de esta corrida: ${err.message}`);
+    }
+  }
+  if (pendientesRecalculadas.length === 0) return { evaluadas: pendientes.length, conCambios: 0 };
+
   // Unión de ventanas/tolerancias — design.md "Query cost": una sola query batched, nunca una
   // por solicitud. try/catch por solicitud ACÁ TAMBIÉN (no solo en el loop de matching de
   // abajo): una `ventana`/`montoEsperado` corrupta en un solo documento no debe tirar abajo el
@@ -101,7 +178,7 @@ async function evaluarPendientes({ soloIds = null } = {}) {
   // sigue contando en `evaluadas` (estaba en alcance de esta corrida).
   let minDesde = null; let maxHasta = null; let minLo = null; let maxHi = null;
   const pendientesConBounds = [];
-  for (const cr of pendientes) {
+  for (const cr of pendientesRecalculadas) {
     try {
       const desde = new Date(cr.ventana.desde);
       const hasta = new Date(cr.ventana.hasta);
@@ -187,25 +264,48 @@ async function evaluarPendientes({ soloIds = null } = {}) {
 
       const idsAntes = new Set((cr.candidatos ?? []).map((c) => String(c.movementId)));
       const idsAhora = new Set(nuevosCandidatos.map((c) => String(c.movementId)));
-      const huboCambio = idsAntes.size !== idsAhora.size || [...idsAhora].some((id) => !idsAntes.has(id));
+      const huboCambioCandidatos = idsAntes.size !== idsAhora.size || [...idsAhora].some((id) => !idsAntes.has(id));
+      // Fix 4 (RELIABILITY-002): antes, un recálculo retroactivo que SOLO cambiara
+      // montoEsperado/tolerancia/ventana (sin cambiar la lista de candidatos) no escribía nada
+      // en historial[] ni se contaba en conCambios — gap de auditoría real (el usuario podía
+      // ver el monto esperado mutar sin ningún rastro de cuándo/por qué).
+      const huboCambioEstimacion = idsConEstimacionActualizada.has(String(cr._id));
+      const huboCambio = huboCambioCandidatos || huboCambioEstimacion;
 
       cr.candidatos = nuevosCandidatos;
       cr.ultimaBusquedaAt = ahora;
       const sets = { candidatos: nuevosCandidatos, ultimaBusquedaAt: ahora };
+      // RETROACTIVO: si el recálculo de arriba cambió montoEsperado/tolerancia/ventana contra
+      // la config vigente, persistirlo en el MISMO updateOne atómico — nunca un save() aparte
+      // (angostaría de nuevo la ventana de carrera que RELIABILITY-001 ya cerró).
+      if (huboCambioEstimacion) {
+        sets.montoEsperado = cr.montoEsperado;
+        sets.tolerancia = cr.tolerancia;
+        sets.ventana = cr.ventana;
+      }
       const update = { $set: sets };
       if (huboCambio) {
         // spec.md "Flag does not halt the job": el status se recalcula sin importar
-        // revisionManual.activo — este archivo ni siquiera lo lee.
+        // revisionManual.activo — este archivo ni siquiera lee ese flag. Recomputarlo acá
+        // aunque candidatos no haya cambiado es idempotente (es función pura de
+        // nuevosCandidatos.length, que en ese caso es el mismo de antes).
         cr.status = nuevosCandidatos.length > 0 ? 'candidatos' : 'buscando';
         sets.status = cr.status;
-        update.$push = {
-          historial: {
-            at: ahora,
-            tipo: nuevosCandidatos.length > 0 ? 'candidatos-actualizados' : 'candidatos-vaciados',
-            detalle: null,
-            por: null,
-          },
-        };
+
+        // Una SOLA entrada de historial combinada si AMBOS cambiaron (nunca 2 — evita
+        // confundir "candidatos actualizados" con una estimación que en realidad no cambió).
+        let tipo;
+        let detalle = null;
+        if (huboCambioEstimacion) {
+          const d = detalleEstimacionPorId.get(String(cr._id));
+          detalle = `montoEsperado: ${d.montoEsperadoAnterior} -> ${d.montoEsperadoNuevo}`;
+          tipo = huboCambioCandidatos
+            ? (nuevosCandidatos.length > 0 ? 'candidatos-actualizados' : 'candidatos-vaciados')
+            : 'estimacion-recalculada';
+        } else {
+          tipo = nuevosCandidatos.length > 0 ? 'candidatos-actualizados' : 'candidatos-vaciados';
+        }
+        update.$push = { historial: { at: ahora, tipo, detalle, por: null } };
       }
 
       const resultadoUpdate = await NumoCollectionRequest.updateOne(

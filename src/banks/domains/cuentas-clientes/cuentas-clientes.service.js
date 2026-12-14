@@ -652,6 +652,20 @@ function calcularVentasSugeridas({ soloNuevos = false } = {}) {
   return _calculandoVentas;
 }
 
+/**
+ * Tras subir un estado de cuenta en Bancos (2026-12-14, pedido del usuario): calcula en segundo
+ * plano la venta sugerida de los depósitos nuevos, para que no queden "Por calcular" hasta la
+ * siguiente vuelta de cada 2 h. Si ya hay un cálculo corriendo, espera a que termine y vuelve a
+ * correr (el que corría pudo empezar antes de que existieran los depósitos nuevos).
+ */
+function calcularTrasCarga(origen = 'tras cargar estado de cuenta') {
+  const previo = _calculandoVentas ? _calculandoVentas.catch(() => {}) : Promise.resolve();
+  return previo
+    .then(() => calcularVentasSugeridas({ soloNuevos: true }))
+    .then(r => { console.log(`[CuentasClientes] ventas sugeridas ${origen}: ${r.conVenta} de ${r.depositos} depósitos (${r.clientes} clientes, ${r.segundos}s)`); return r; })
+    .catch(err => { console.error(`[CuentasClientes] Error en ventas sugeridas ${origen}: ${err.message}`); return null; });
+}
+
 async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
@@ -978,5 +992,5 @@ async function excel({ q, tipo, banco } = {}) {
 }
 
 module.exports = {
-  _masReciente, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, recalcularVentaDeposito,
+  _masReciente, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, calcularTrasCarga, recalcularVentaDeposito,
   ventasPlataforma, _calcPlataforma, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

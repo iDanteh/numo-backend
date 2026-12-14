@@ -673,7 +673,14 @@ async function _calcularVentas({ soloNuevos }) {
   let { depositos } = await sugerencias({});
   let plataformas = depositos.filter(d => !d.candidatos.length && d.clase === 'plataforma' && CLIENTE_PLATAFORMA[d.claseDetalle]);
   depositos = depositos.filter(d => d.candidatos.length);
-  if (soloNuevos) { depositos = depositos.filter(d => !d.ventaSugerida); plataformas = plataformas.filter(d => !d.ventaSugerida); }
+  // Cálculos viejos (antes del 14-dic: sin ventas sugeridas ni "posible anticipo"): se rehacen de
+  // día con las cuentas ya guardadas, SIN consultar a Kore (2026-12-14, usuario: "¿por qué tengo que
+  // abrir cada una para que tenga su información?").
+  let viejos = [];
+  if (soloNuevos) {
+    viejos = depositos.filter(d => _ventaVieja(d.ventaSugerida));
+    depositos = depositos.filter(d => !d.ventaSugerida); plataformas = plataformas.filter(d => !d.ventaSugerida);
+  }
   const porCliente = new Map(); // nombre → pendientes (una consulta a Kore por cliente)
   const ops = [];
   let conVenta = 0;
@@ -688,6 +695,13 @@ async function _calcularVentas({ soloNuevos }) {
   }
   for (const d of depositos) {
     const { op, elegido } = await _opVenta(d, porCliente);
+    if (elegido) conVenta++;
+    ops.push(op);
+  }
+  const guardadas = new Map();
+  for (const d of viejos) {
+    const { op, elegido, faltan } = await _opVenta(d, guardadas, { soloGuardado: true });
+    if (faltan) continue; // sin consulta guardada de algún cliente: se queda para la noche / al abrir
     if (elegido) conVenta++;
     ops.push(op);
   }
@@ -765,8 +779,25 @@ async function _pegarDescuentos(cuentas) {
   }
 }
 
-async function _opVenta(d, porCliente) {
+/** Cálculo de antes del 14-dic: no cuadró, sin ventas sugeridas, sin "posible anticipo" ni aviso de Kore. */
+const _ventaVieja = v => !!v && !v.tipo && !(v.aproximadas?.length) && !v.sinPendientes && !v.advertencia;
+
+/**
+ * `soloGuardado`: usa la última consulta guardada de cada cliente, sin preguntar a Kore; si a
+ * algún cliente no la tiene, devuelve `faltan: true` y no se calcula.
+ */
+async function _opVenta(d, porCliente, { soloGuardado = false } = {}) {
     const monto = _montoPorAplicar(d);
+    if (soloGuardado) {
+      const Guardados = require('./PendientesGuardados.model');
+      for (const c of d.candidatos.slice(0, 3)) {
+        if (!c.nombre || porCliente.has(c.nombre)) continue;
+        const g = await Guardados.findOne({ clave: `${String(c.nombre).trim().toUpperCase()}|${MESES_PENDIENTES}` }).lean();
+        porCliente.set(c.nombre, g ? { cuentas: g.r?.cuentas ?? [], advertencia: g.r?.advertencia ?? null } : { cuentas: [], falta: true });
+      }
+      if (d.candidatos.slice(0, 3).every(c => !c.nombre || porCliente.get(c.nombre)?.falta)) return { op: null, elegido: null, faltan: true };
+    }
+    let falta = false; // algún cliente sin consulta guardada: no se puede decir "posible anticipo"
     let elegido = null;
     let advertencia = null;
     let aprox = null; // primer cliente con cuentas que se acercan (si nadie cuadra exacto)
@@ -780,6 +811,7 @@ async function _opVenta(d, porCliente) {
         catch (err) { porCliente.set(c.nombre, { cuentas: [], advertencia: `Kore no respondió: ${err.message}` }); }
       }
       const p = porCliente.get(c.nombre);
+      if (p.falta) { falta = true; continue; }
       if (p.advertencia) advertencia = p.advertencia;
       consultados++;
       if (p.cuentas.some(k => k.saldo > TOL)) conPendientes = true;
@@ -800,7 +832,7 @@ async function _opVenta(d, porCliente) {
         aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif })),
         advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
         // Si Kore no respondió no se sabe: no se marca como anticipo.
-        sinPendientes: !elegido && consultados > 0 && !conPendientes && !advertencia,
+        sinPendientes: !elegido && consultados > 0 && !conPendientes && !advertencia && !falta,
       } },
       upsert: true,
     } };
@@ -1004,5 +1036,5 @@ async function excel({ q, tipo, banco } = {}) {
 }
 
 module.exports = {
-  _masReciente, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, calcularTrasCarga, recalcularVentaDeposito,
+  _masReciente, _ventaVieja, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, calcularTrasCarga, recalcularVentaDeposito,
   ventasPlataforma, _calcPlataforma, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

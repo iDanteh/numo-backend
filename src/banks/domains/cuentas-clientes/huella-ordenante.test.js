@@ -186,3 +186,15 @@ test('hora de cálculo: la más reciente por fecha, no por texto', () => {
   expect(r.toISOString()).toBe('2026-12-11T18:26:41.000Z');
   expect(_masReciente([null, undefined])).toBeNull();
 });
+
+// 2026-12-14: los cálculos de antes (sin ventas sugeridas ni posible anticipo) se rehacen de día con lo guardado.
+test('_ventaVieja: solo el cálculo que no cuadró y no trae sugeridas, anticipo ni aviso', () => {
+  const { _ventaVieja } = require('./cuentas-clientes.service');
+  expect(_ventaVieja({ tipo: null, aproximadas: [] })).toBe(true);
+  expect(_ventaVieja({ tipo: null })).toBe(true);
+  expect(_ventaVieja(null)).toBe(false);
+  expect(_ventaVieja({ tipo: 'saldo', aproximadas: [] })).toBe(false);
+  expect(_ventaVieja({ tipo: null, aproximadas: [{ dif: 1 }] })).toBe(false);
+  expect(_ventaVieja({ tipo: null, aproximadas: [], sinPendientes: true })).toBe(false);
+  expect(_ventaVieja({ tipo: null, aproximadas: [], advertencia: 'Kore no respondió' })).toBe(false);
+});

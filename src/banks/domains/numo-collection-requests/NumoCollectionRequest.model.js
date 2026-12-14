@@ -39,6 +39,22 @@ const numoCollectionRequestSchema = new mongoose.Schema({
       // 2+ CxC con el MISMO pedidoShopify comparten un solo fee fijo estimado (ver
       // numo-shopify-matcher.js#agruparPorPedidoShopify). Vacío = esta CxC es su propio grupo.
       pedidoShopify:  { type: String, trim: true, default: null },
+      // Forma de pago real de la venta Shopify — determina qué tarifa de fee aplica
+      // (numo-shopify-config.js#tarifasConfig()). El vendedor la conoce al crear la solicitud.
+      // Default 'tarjeta_nacional': mismo criterio de fallback que ya usaba este dominio antes
+      // de que existiera el concepto de forma de pago (ronda "fee por forma de pago") — no
+      // rompe solicitudes creadas antes de este cambio.
+      formaPago:      {
+        type: String,
+        enum: ['tarjeta_nacional', 'tarjeta_internacional', 'amex', 'usdc', 'oxxo', 'msi'],
+        default: 'tarjeta_nacional',
+      },
+      // Comisión manual (0 < x < 1) para formaPago='msi' — msi no tiene tarifa de catálogo
+      // (tasa variable 5%-12.5% sin cargo fijo, negociada por venta); el vendedor la captura a
+      // mano. Irrelevante para cualquier otra formaPago (debe quedar null). Validación de
+      // negocio (requerido/rango solo cuando formaPago==='msi') vive en el service, no acá —
+      // el schema solo valida el tipo.
+      feeManualPct:   { type: Number, default: null },
     }],
     default: [],
     validate: {

@@ -11,7 +11,7 @@ jest.mock('../banks/BankMovement.model');
 jest.mock('../banks/bank.service', () => ({ setErpIds: jest.fn(), registerErpUnlinkHook: jest.fn() }));
 jest.mock('../../shared/utils/mongo-tx', () => ({ conTransaccion: jest.fn((fn) => fn(null)) }));
 jest.mock('../collection-requests/drive-comprobantes.service', () => ({ subirComprobante: jest.fn() }));
-jest.mock('../../../shared/services/global-config.service', () => ({ getValue: jest.fn() }));
+jest.mock('./numo-shopify-config', () => ({ ventanaDiasConfig: jest.fn(), tarifasConfig: jest.fn() }));
 jest.mock('../../shared/socket', () => ({ emitToBanco: jest.fn() }));
 
 const NumoCollectionRequest = require('./NumoCollectionRequest.model');
@@ -19,8 +19,19 @@ const BankMovement = require('../banks/BankMovement.model');
 const bankService = require('../banks/bank.service');
 const { conTransaccion } = require('../../shared/utils/mongo-tx');
 const driveComprobantes = require('../collection-requests/drive-comprobantes.service');
-const globalConfigService = require('../../../shared/services/global-config.service');
+const { ventanaDiasConfig, tarifasConfig } = require('./numo-shopify-config');
 const { emitToBanco } = require('../../shared/socket');
+
+// Mismas 5 tarifas de catálogo que numo-shopify-config.js#TARIFAS_DEFAULT — fixture local
+// (este módulo está mockeado en este archivo, así que no se puede importar su TARIFAS_DEFAULT
+// real sin desmockearlo).
+const TARIFAS_TEST = {
+  tarjeta_nacional: { pct: 0.034, fijo: 3.00 },
+  tarjeta_internacional: { pct: 0.039, fijo: 3.00 },
+  amex: { pct: 0.039, fijo: 3.00 },
+  usdc: { pct: 0.034, fijo: 3.00 },
+  oxxo: { pct: 0.038, fijo: 4.00 },
+};
 const {
   create, list, listMine, stats, confirm, cancel, setRevisionManual, agregarCxcs,
   assertPuedeAccederSolicitud,
@@ -38,7 +49,8 @@ beforeEach(() => {
   // conciliada" en vez de su error esperado, porque heredaban el mock del test anterior).
   jest.resetAllMocks();
   conTransaccion.mockImplementation((fn) => fn(null));
-  globalConfigService.getValue.mockRejectedValue(new Error('No existe la configuración bancos.X'));
+  ventanaDiasConfig.mockResolvedValue(12);
+  tarifasConfig.mockResolvedValue(TARIFAS_TEST);
   driveComprobantes.subirComprobante.mockResolvedValue({ driveFileId: 'drive-1', driveWebViewLink: 'https://drive/1' });
   // Default para el catch de confirm() (revertir el lock) — tests que no les importa este
   // detalle no necesitan mockearlo explícitamente.
@@ -66,9 +78,10 @@ describe('create', () => {
 
     expect(resultado.status).toBe('buscando');
     expect(resultado.solicitante).toEqual({ userId: 'user-1', nombre: 'Ana' });
-    // net(500)=479.98 + net(300)=286.78 = 766.76 (sin pedidoShopify compartido)
-    expect(resultado.montoEsperado).toBe(766.76);
-    expect(resultado.tolerancia).toBe(15.34); // max(2%*766.76=15.3352, 5) -> round2 = 15.34
+    // net(500) tarjeta_nacional (default): 500-round2(3+0.034*500)=480.00
+    // net(300) tarjeta_nacional (default): 300-round2(3+0.034*300)=286.80 -> 766.80
+    expect(resultado.montoEsperado).toBe(766.80);
+    expect(resultado.tolerancia).toBe(15.34); // max(2%*766.80=15.336, 5) -> round2 = 15.34
     expect(driveComprobantes.subirComprobante).toHaveBeenCalledTimes(1);
   });
 
@@ -116,6 +129,112 @@ describe('create', () => {
       fechaVenta: '2026-11-10T14:30:00.000Z',
       comprobante: { buffer: Buffer.from('img') },
     }, ACTOR)).rejects.toThrow(/A/);
+    expect(NumoCollectionRequest.create).not.toHaveBeenCalled();
+  });
+
+  // Ronda "fee por forma de pago": formaPago/feeManualPct por CxC.
+  test('formaPago fuera del catálogo: rechaza con BadRequestError', async () => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    await expect(create({
+      cxcs: [cxcInput({ erpId: 'A', montoVenta: 500, formaPago: 'bitcoin' })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).rejects.toMatchObject({ statusCode: 400 });
+    expect(NumoCollectionRequest.create).not.toHaveBeenCalled();
+  });
+
+  test('formaPago msi SIN feeManualPct: rechaza', async () => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    await expect(create({
+      cxcs: [cxcInput({ erpId: 'A', montoVenta: 500, formaPago: 'msi' })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  test.each([0, 1, -0.1, 1.5])('formaPago msi con feeManualPct inválido (%p): rechaza', async (feeManualPct) => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    await expect(create({
+      cxcs: [cxcInput({
+        erpId: 'A', montoVenta: 500, formaPago: 'msi', feeManualPct,
+      })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  // [Fix 1 — RISK-F01, CRITICAL] rango REAL de msi (5%-12.5%, ambos extremos válidos) — antes
+  // solo se validaba 0 < x < 1, lo que permitía declarar una comisión absurda (ej. 95%).
+  test.each([0.049, 0.126])('formaPago msi con feeManualPct fuera del rango REAL (%p): rechaza', async (feeManualPct) => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    await expect(create({
+      cxcs: [cxcInput({
+        erpId: 'A', montoVenta: 500, formaPago: 'msi', feeManualPct,
+      })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  // [Fix 1] rango REAL debe validarse en _normalizarCxcs (ANTES de subir el comprobante a
+  // Drive) — no solo al final, en el recálculo del matcher. Sin esto, un feeManualPct fuera
+  // de rango igual rechaza (el matcher lo detecta tarde), pero ya subió un archivo huérfano.
+  test('formaPago msi con feeManualPct fuera del rango REAL: rechaza ANTES de subir el comprobante a Drive', async () => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    await expect(create({
+      cxcs: [cxcInput({
+        erpId: 'A', montoVenta: 500, formaPago: 'msi', feeManualPct: 0.95,
+      })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).rejects.toMatchObject({ statusCode: 400 });
+    expect(driveComprobantes.subirComprobante).not.toHaveBeenCalled();
+  });
+
+  test.each([0.05, 0.125])('formaPago msi con feeManualPct en el límite REAL (%p): PASA', async (feeManualPct) => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    NumoCollectionRequest.create.mockImplementation((docs) => Promise.resolve([{ _id: 'ncr-1', ...docs[0] }]));
+    await expect(create({
+      cxcs: [cxcInput({
+        erpId: 'A', montoVenta: 1000, saldo: 1000, formaPago: 'msi', feeManualPct,
+      })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).resolves.toBeDefined();
+  });
+
+  test('formaPago msi con feeManualPct válido: crea normalmente, sin cargo fijo', async () => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    NumoCollectionRequest.create.mockImplementation((docs) => Promise.resolve([{ _id: 'ncr-1', ...docs[0] }]));
+
+    const resultado = await create({
+      cxcs: [cxcInput({
+        erpId: 'A', montoVenta: 1000, saldo: 1000, formaPago: 'msi', feeManualPct: 0.08,
+      })],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR);
+
+    // net(1000) = 1000 - round2(1000*0.08) = 920 (nunca con cargo fijo)
+    expect(resultado.montoEsperado).toBe(920);
+  });
+
+  // 2 CxC del MISMO pedidoShopify con formaPago DISTINTA: el Error plano del matcher
+  // (agruparPorPedidoShopify) debe propagarse como BadRequestError (400), nunca un 500 crudo.
+  test('2 CxC con el mismo pedidoShopify y formaPago distinta: rechaza con BadRequestError (el matcher detecta la inconsistencia)', async () => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    await expect(create({
+      cxcs: [
+        cxcInput({
+          erpId: 'A', montoVenta: 500, pedidoShopify: '#900', formaPago: 'tarjeta_nacional',
+        }),
+        cxcInput({
+          erpId: 'B', montoVenta: 300, saldo: 300, pedidoShopify: '#900', formaPago: 'amex',
+        }),
+      ],
+      fechaVenta: '2026-11-10T14:30:00.000Z',
+      comprobante: { buffer: Buffer.from('img') },
+    }, ACTOR)).rejects.toMatchObject({ statusCode: 400 });
     expect(NumoCollectionRequest.create).not.toHaveBeenCalled();
   });
 });
@@ -606,8 +725,8 @@ describe('agregarCxcs', () => {
     const resultado = await agregarCxcs('ncr-1', [cxcInput({ erpId: 'C', montoVenta: 300, saldo: 300 })], ACTOR);
 
     expect(resultado.cxcs.map((c) => c.erpId)).toEqual(['A', 'C']);
-    // net(500)=479.98 + net(300)=286.78 = 766.76 (mismo cálculo que create(), sin pedidoShopify compartido)
-    expect(resultado.montoEsperado).toBe(766.76);
+    // net(500)=480.00 + net(300)=286.80 = 766.80 (mismo cálculo que create(), tarjeta_nacional default)
+    expect(resultado.montoEsperado).toBe(766.80);
     expect(resultado.tolerancia).toBe(15.34);
     expect(resultado.candidatos).toEqual([]);
     expect(resultado.status).toBe('buscando');
@@ -618,6 +737,40 @@ describe('agregarCxcs', () => {
       expect.any(Object),
       expect.objectContaining({ new: true }),
     );
+  });
+
+  // Ronda "fee por forma de pago": mismas validaciones de formaPago/feeManualPct que create().
+  test('formaPago fuera del catálogo: rechaza con BadRequestError', async () => {
+    NumoCollectionRequest.findById.mockResolvedValue(fakeCr({ status: 'buscando' }));
+    await expect(
+      agregarCxcs('ncr-1', [cxcInput({ erpId: 'C', montoVenta: 300, saldo: 300, formaPago: 'bitcoin' })], ACTOR),
+    ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  test('formaPago msi SIN feeManualPct válido: rechaza', async () => {
+    NumoCollectionRequest.findById.mockResolvedValue(fakeCr({ status: 'buscando' }));
+    await expect(
+      agregarCxcs('ncr-1', [cxcInput({ erpId: 'C', montoVenta: 300, saldo: 300, formaPago: 'msi' })], ACTOR),
+    ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  test('CxC nueva comparte pedidoShopify con una EXISTENTE pero con formaPago distinta: rechaza con BadRequestError (el matcher detecta la inconsistencia al recalcular)', async () => {
+    NumoCollectionRequest.find.mockReturnValue({ session: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue([]) });
+    const cr = fakeCr({
+      status: 'buscando',
+      cxcs: [cxcInput({
+        erpId: 'A', montoVenta: 500, pedidoShopify: '#900', formaPago: 'tarjeta_nacional',
+      })],
+      fechaVenta: new Date('2026-11-10T14:30:00.000Z'),
+    });
+    NumoCollectionRequest.findById.mockResolvedValue(cr);
+
+    await expect(
+      agregarCxcs('ncr-1', [cxcInput({
+        erpId: 'C', montoVenta: 300, saldo: 300, pedidoShopify: '#900', formaPago: 'amex',
+      })], ACTOR),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(cr.save).not.toHaveBeenCalled();
   });
 
   test.each(['conciliada', 'cancelada', 'confirmando'])('rechaza con ConflictError si la solicitud está en estado %s', async (status) => {

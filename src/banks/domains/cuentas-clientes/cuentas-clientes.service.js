@@ -36,8 +36,10 @@ async function _reconstruir() {
   // clave → { huella, banco, porUuid: Map(uuid → [{ movId, fecha, deposito, factura }]) }
   const porClave = new Map();
   let movimientos = 0;
+  // 2026-12-14: también los ligados a REMISIONES sin factura (MARIELA MARCIAL MARTINEZ pagó
+  // A0-260803869 / A0-260901283 / A0-260903828 de OLGA PEREZ MARTINEZ y la cuenta salía "nunca ligada").
   const cursor = BankMovement.find(
-    { deposito: { $gt: 0 }, 'erpLinks.folioFiscal': { $nin: [null, ''] } },
+    { deposito: { $gt: 0 }, $or: [{ 'erpLinks.folioFiscal': { $nin: [null, ''] } }, { 'erpLinks.serie': { $nin: [null, ''] } }] },
     { banco: 1, concepto: 1, fecha: 1, deposito: 1, 'erpLinks.folioFiscal': 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 },
   ).lean().cursor();
   for await (const m of cursor) {
@@ -47,14 +49,16 @@ async function _reconstruir() {
     if (!porClave.has(h.clave)) porClave.set(h.clave, { huella: h, banco: m.banco, links: [] });
     const g = porClave.get(h.clave);
     for (const l of m.erpLinks ?? []) {
-      if (!l.folioFiscal) continue;
-      g.links.push({ uuid: String(l.folioFiscal).toUpperCase(), movId: String(m._id), fecha: m.fecha, deposito: Number(m.deposito) || 0,
-        factura: l.serie && l.folioExterno ? `${l.serie}-${l.folioExterno}` : null });
+      const rem = l.serie && l.folioExterno ? `${String(l.serie).trim().toUpperCase()}-${String(l.folioExterno).trim()}` : null;
+      if (!l.folioFiscal && !rem) continue;
+      g.links.push({ uuid: l.folioFiscal ? String(l.folioFiscal).toUpperCase() : null, rem: l.folioFiscal ? null : rem,
+        movId: String(m._id), fecha: m.fecha, deposito: Number(m.deposito) || 0, factura: rem });
     }
   }
 
   // Receptor de cada factura (vigente o no: el rastro es de quién pagó).
-  const uuids = [...new Set([...porClave.values()].flatMap(g => g.links.map(l => l.uuid)))];
+  const uuids = [...new Set([...porClave.values()].flatMap(g => g.links.map(l => l.uuid).filter(Boolean)))];
+  const deRemision = await _clientesDeRemisiones([...porClave.values()].flatMap(g => g.links.map(l => l.rem).filter(Boolean)));
   const receptor = new Map();
   for (let i = 0; i < uuids.length; i += 2000) {
     const lote = uuids.slice(i, i + 2000);
@@ -72,7 +76,7 @@ async function _reconstruir() {
   for (const [clave, g] of porClave) {
     const porRfc = new Map();
     for (const l of g.links) {
-      const r = receptor.get(l.uuid);
+      const r = l.uuid ? receptor.get(l.uuid) : deRemision.get(l.rem);
       if (!r) continue;
       if (!porRfc.has(r.rfc)) porRfc.set(r.rfc, { nombre: r.nombre, movs: new Map(), facturas: new Map() });
       const x = porRfc.get(r.rfc);
@@ -99,6 +103,58 @@ async function _reconstruir() {
   }
   for (let i = 0; i < ops.length; i += 1000) await OrdenanteCliente.bulkWrite(ops.slice(i, i + 1000), { ordered: false });
   return { movimientos, huellas: porClave.size, relaciones: ops.length, segundos: Math.round((Date.now() - inicio) / 1000), actualizadoEn: ahora };
+}
+
+const _nombreNorm = n => String(n ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
+
+/**
+ * Cliente de remisiones SIN factura (2026-12-14): el nombre de la memoria kore_remisiones (sin
+ * preguntar a Kore) y el RFC del catálogo de clientes si ese nombre tiene uno solo; si no,
+ * "NOMBRE:<nombre>" (identifica al cliente en el rastro; la búsqueda en Kore va por nombre).
+ * @param {string[]} rems  'A0-260803869', …
+ * @returns {Promise<Map<string, {rfc, nombre, factura: null}>>}
+ */
+async function _clientesDeRemisiones(rems) {
+  const out = new Map();
+  const porSerie = new Map();
+  for (const r of new Set(rems)) {
+    const i = r.indexOf('-'); if (i < 1) continue;
+    const serie = r.slice(0, i);
+    if (!porSerie.has(serie)) porSerie.set(serie, []);
+    porSerie.get(serie).push(r.slice(i + 1));
+  }
+  if (!porSerie.size) return out;
+  const KoreRemision = require('../erp/KoreRemision.model');
+  const nombreDe = new Map();
+  for (const [serie, folios] of porSerie) {
+    for (let i = 0; i < folios.length; i += 5000) {
+      const docs = await KoreRemision.find({ serie, folio: { $in: folios.slice(i, i + 5000) } }).select('serie folio nombre').lean();
+      for (const d of docs) {
+        const n = _nombreNorm(d.nombre);
+        if (n && !/P[UÚ]BLICO EN GENERAL|MOSTRADOR/.test(n)) nombreDe.set(`${serie}-${String(d.folio).trim()}`, n);
+      }
+    }
+  }
+  const nombres = [...new Set(nombreDe.values())];
+  const rfcsDe = new Map();
+  if (nombres.length) {
+    const { ClienteCatalogo } = require('./ClienteCatalogo.model');
+    for (let i = 0; i < nombres.length; i += 5000) {
+      const docs = await ClienteCatalogo.find({ nombre: { $in: nombres.slice(i, i + 5000) } }).select('nombre rfc').lean().catch(() => []);
+      for (const c of docs) {
+        const rfc = String(c.rfc ?? '').trim().toUpperCase();
+        if (!rfc || /^X[AE]XX/.test(rfc)) continue;
+        const n = _nombreNorm(c.nombre);
+        if (!rfcsDe.has(n)) rfcsDe.set(n, new Set());
+        rfcsDe.get(n).add(rfc);
+      }
+    }
+  }
+  for (const [rem, n] of nombreDe) {
+    const rfcs = rfcsDe.get(n);
+    out.set(rem, { rfc: rfcs?.size === 1 ? [...rfcs][0] : `NOMBRE:${n}`, nombre: n, factura: null });
+  }
+  return out;
 }
 
 /** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre o RFC. */
@@ -522,14 +578,18 @@ async function historial({ clave }) {
       .select('uuid serie folio receptor.rfc receptor.nombre').lean();
     for (const c of docs) receptor.set(String(c.uuid).toUpperCase(), c);
   }
+  // Remisiones sin factura (2026-12-14): cliente de kore_remisiones.
+  const deRemision = await _clientesDeRemisiones(movs.flatMap(m => (m.erpLinks ?? [])
+    .filter(l => !l.folioFiscal && l.serie && l.folioExterno).map(l => `${String(l.serie).trim().toUpperCase()}-${String(l.folioExterno).trim()}`)));
   const depositos = movs.map(m => ({
     id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, folio: m.folio ?? null,
     numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null,
     ligas: (m.erpLinks ?? []).map(l => {
       const c = l.folioFiscal ? receptor.get(String(l.folioFiscal).toUpperCase()) : null;
+      const r = !l.folioFiscal && l.serie && l.folioExterno ? deRemision.get(`${String(l.serie).trim().toUpperCase()}-${String(l.folioExterno).trim()}`) : null;
       return {
         factura: c?.serie && c?.folio ? `${c.serie}-${c.folio}` : (l.serie && l.folioExterno ? `${l.serie}-${l.folioExterno}` : null),
-        rfc: c?.receptor?.rfc ?? null, cliente: c?.receptor?.nombre ?? null,
+        rfc: c?.receptor?.rfc ?? (r && !r.rfc.startsWith('NOMBRE:') ? r.rfc : null), cliente: c?.receptor?.nombre ?? r?.nombre ?? null,
         monto: l.saldoPagado != null ? _r2(l.saldoPagado) : null,
         total: l.total != null ? _r2(l.total) : null,
       };

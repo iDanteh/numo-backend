@@ -47,7 +47,7 @@
 
 const CFDI       = require('../../../visor/models/CFDI');
 const centrosSvc = require('../centros-costo/centros-costo.service');
-const { obtenerDesglosesCobroAlmacenPorCentro, obtenerDesglosesSalidasCajaPorAlmacen, obtenerDesglosesCobroPorFactura, obtenerCuentaTicket } = require('../erp/erp-sync.service');
+const { obtenerDesglosesCobroAlmacenPorCentro, obtenerDesglosesSalidasCajaPorAlmacen, obtenerDesglosesCobroPorFactura, obtenerCuentaTicket, obtenerSaldosFavorPorCentro } = require('../erp/erp-sync.service');
 const { traerFacturasRecientes } = require('./reportes-por-facturar.facturas-kore');
 const { infoRemisiones } = require('../erp/kore-remisiones.service');
 const { BadRequestError } = require('../../shared/errors/AppError');
@@ -87,7 +87,10 @@ const SALIDAS = ['devoluciones', 'pagoGastos', 'pagoViaticos', 'faltante'];
 // tal como lo registra Kore, antes de BN, devoluciones y salidas. No suma al total a entregar.
 // recibido* (2026-11-27, pedido del usuario: resumen "Recibí efectivo" como su Excel POR FACTURAR, por
 // día de cobro): el efectivo cobrado del día separado en mostrador / cobranza / otras sucursales.
-const INFORMATIVOS = ['retiroEfectivo', 'depositoEfectivo', 'saldoFavor', 'bonificacionGlobal', 'saldoFavorDevolucion', 'efectivoCobrado',
+// devolucionSinFactura (2026-12-14, pedido del usuario): retiro por devolución y/o cancelación (RETD) de una
+// venta SIN factura (al momento del retiro): ese cobro nunca sumó en la ficha (va al anexo), así que
+// el retiro no se resta; sale como "saldo a favor por devolución o cancelación sin factura".
+const INFORMATIVOS = ['retiroEfectivo', 'depositoEfectivo', 'saldoFavor', 'bonificacionGlobal', 'saldoFavorDevolucion', 'devolucionSinFactura', 'efectivoCobrado',
   'recibidoMostrador', 'recibidoCobranza', 'recibidoOtrasSucursales',
   // recibidoDiasAnteriores (2026-11-27, pedido del usuario): lo cobrado en días anteriores que suma hoy
   // porque hoy se timbró su global (importe cobrado, antes de BN). Solo referencia.
@@ -385,10 +388,12 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
     detalle.push(d, ...(extras ?? []));
   }
 
+  const ventaRetd = await _ventasDeRetd({ rfc, serie, dia, salidas, avisos });
   for (const s of salidas ?? []) {
     if (!s.fecha || _diaMx(s.fecha) !== dia) continue;
     const tipo = _serie(s.tipoMovimiento?.abreviatura);
-    const concepto = tipo === 'RETD' ? 'devoluciones'
+    const v = tipo === 'RETD' ? ventaRetd.get(s) : null;
+    const concepto = tipo === 'RETD' ? (v?.sinFactura ? 'devolucionSinFactura' : 'devoluciones')
       : (tipo === 'RETEF' || /^RETIRO DE EFECTIVO$/i.test(String(s.tipoMovimiento?.nombre ?? '').trim())) ? 'retiroEfectivo'
       : tipo === 'RPF' ? 'faltante'
       : (tipo === 'PG' || /^PAGO DE GASTOS$/i.test(String(s.tipoMovimiento?.nombre ?? '').trim())) ? 'pagoGastos'
@@ -398,7 +403,8 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
     const monto = Number(s.montoRetirado) || 0;
     montos[concepto] += monto;
     detalle.push({
-      dia, serie, concepto, remision: null, factura: null,
+      dia, serie, concepto, remision: v?.remision ?? null, factura: v?.factura ?? null,
+      ...(v?.origen ? { devolucionDe: v.origen } : {}),
       cobro: s.serieAfectacion ? `${_serie(s.serieAfectacion)}-${String(s.folioAfectacion ?? '').trim()}` : tipo,
       origen: s.serieOrigen ? `${_serie(s.serieOrigen)}-${String(s.folioOrigen ?? '').trim()}` : null,
       fecha: s.fecha, importe: _r2(-monto), usuario: s.nombreUsuario ?? null,
@@ -406,6 +412,52 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   }
   for (const k of CONCEPTOS) montos[k] = _r2(montos[k]);
   return { montos, detalle, avisos };
+}
+
+/**
+ * Venta de cada retiro por devolución y/o cancelación (RETD) del día (2026-12-14). La salida no trae
+ * la venta: Kore la registra como uso del saldo a favor que generó la devolución / cancelación
+ * (DEV / CAC) con el mismo ABO de la sesión de caja, monto y hora (B0 12-dic ABO-261200909 $246.41 →
+ * B0-261203622 CAC-082775). `sinFactura`: la venta no tenía factura timbrada al momento del retiro.
+ * Si Kore no responde, los RETD se siguen restando (como antes) con aviso.
+ * @returns {Promise<Map<object, {remision, factura, origen, sinFactura}>>} por salida
+ */
+async function _ventasDeRetd({ rfc, serie, dia, salidas, avisos }) {
+  const retd = (salidas ?? []).filter(s => s.fecha && _diaMx(s.fecha) === dia && _serie(s.tipoMovimiento?.abreviatura) === 'RETD');
+  const res = new Map();
+  if (!retd.length) return res;
+  let cuentas;
+  try {
+    cuentas = await obtenerSaldosFavorPorCentro({ rfc, centro: serie,
+      fechaDesde: new Date(`${dia}T00:00:00.000-06:00`).toISOString(), fechaHasta: new Date(`${dia}T23:59:59.999-06:00`).toISOString() });
+  } catch (e) {
+    avisos.push(`Caja ${serie} del ${dia}: Kore no dijo de qué venta son los retiros por devolución / cancelación (${e.message}); se restan todos.`);
+    return res;
+  }
+  const usos = [];
+  for (const c of cuentas ?? []) for (const g of c.saldosFavorGenerados ?? []) for (const u of g.usos ?? []) {
+    if (_serie(u.serieVenta) !== 'ABO') continue;
+    usos.push({ u, usado: false,
+      remision: c.serieVenta ? `${_serie(c.serieVenta)}-${String(c.folioVenta ?? '').trim()}` : null,
+      factura: c.serieFactura && c.folioFactura ? `${_serie(c.serieFactura)}-${String(c.folioFactura).trim()}` : null,
+      origen: g.serieOrigen ? `${_serie(g.serieOrigen)}-${String(g.folioOrigen ?? '').trim()}` : null });
+  }
+  const timbrado = await _timbradoDeFacturas(rfc, usos.map(x => x.factura).filter(Boolean));
+  let sinUbicar = 0;
+  for (const s of retd) {
+    const t = new Date(s.fecha).getTime();
+    const x = usos.find(y => !y.usado && String(y.u.folioVenta ?? '').trim() === String(s.folioOrigen ?? '').trim()
+      && Math.abs(Math.abs(Number(y.u.montoUsado) || 0) - (Number(s.montoRetirado) || 0)) < 0.015
+      && Math.abs(new Date(y.u.fecha).getTime() - t) < 10 * 60000);
+    if (!x) { sinUbicar++; continue; }
+    x.usado = true;
+    // Con factura que NUMO aún no conoce (sin fecha de timbrado) se queda como antes (se resta).
+    const tf = x.factura ? timbrado.get(x.factura) : null;
+    const sinFactura = !x.factura || (tf != null && tf.getTime() > t);
+    res.set(s, { remision: x.remision, factura: sinFactura ? null : x.factura, origen: x.origen, sinFactura });
+  }
+  if (sinUbicar) avisos.push(`Caja ${serie} del ${dia}: no se encontró la venta de ${sinUbicar} retiro(s) por devolución / cancelación; se restan.`);
+  return res;
 }
 
 const _esBn = m => /^BN-/i.test(String(m?.origen ?? '').trim());

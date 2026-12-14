@@ -665,13 +665,14 @@ const MAX_HISTORIAL = 300;
  */
 async function historial({ clave }) {
   const k = String(clave ?? '').trim();
-  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR|SPEI):(.+)$/) ?? [];
+  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR|SPEI|NETCASH):(.+)$/) ?? [];
   if (!valor) throw new BadRequestError('Clave de cuenta no válida');
   const BankMovement = require('../banks/BankMovement.model');
   const CFDI = require('../../../visor/models/CFDI');
 
   const filtro = { deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (tipoClave === 'BBVA-CTA') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`BNET\\s+${valor}`); }
+  else if (tipoClave === 'NETCASH') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`REF${valor}\\b`, 'i'); }
   else if (tipoClave === 'SPEI') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`^SPEI RECIBIDO.* \\d{3} ${valor.split(' ').find(p => /^\d{7}$/.test(p)) ?? ''}`); }
   else if (tipoClave === 'CLABE') { filtro.banco = 'Santander'; filtro.concepto = new RegExp(`${valor}\\s*$`); }
   else {
@@ -1134,7 +1135,7 @@ async function pendientesCliente({ nombre, rfc = null, meses = MESES_PENDIENTES,
 async function excel({ q, tipo, banco } = {}) {
   const ExcelJS = require('exceljs');
   const [ctas, sug] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco })]);
-  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)', referencia: 'Referencia SPEI (BBVA)' };
+  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)', referencia: 'Referencia SPEI (BBVA)', netcash: 'Net Cash BBVA' };
   const wb = new ExcelJS.Workbook();
   const MONEDA = '"$"#,##0.00';
   const FECHA = 'dd/mm/yyyy';

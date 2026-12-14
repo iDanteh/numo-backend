@@ -12,7 +12,7 @@ const mongoose = require('mongoose');
  */
 const ordenanteClienteSchema = new mongoose.Schema({
   clave:      { type: String, required: true },          // BBVA-CTA:0479381945 · CLABE:… · EMISOR:…
-  tipo:       { type: String, enum: ['cuenta', 'clabe', 'emisor'], required: true },
+  tipo:       { type: String, enum: ['cuenta', 'clabe', 'emisor', 'referencia'], required: true },
   valor:      { type: String, required: true },
   banco:      { type: String, default: null },           // banco donde se recibió
   rfc:        { type: String, required: true },

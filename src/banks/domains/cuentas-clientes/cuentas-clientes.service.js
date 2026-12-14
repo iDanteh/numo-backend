@@ -267,7 +267,7 @@ async function sugerencias({ banco, todos = false } = {}) {
   const catalogo = require('./catalogo-clientes.service');
   const sinDatoFinal = [];
   const _conCliente = async (m, h) => {
-    const hist = porClave.get(h?.clave) ?? [];
+    const hist = (porClave.get(h?.clave) ?? []).map(c => (h?.tipo === 'referencia' ? { ...c, deReferencia: true } : c));
     if (hist.length) _marcarParticipacion(hist);
     const rfcs = new Set(hist.map(c => c.rfc));
     const deFolio = [];
@@ -289,7 +289,8 @@ async function sugerencias({ banco, todos = false } = {}) {
   for (const { m, h } of conHuella) {
     const candidatos = await _conCliente(m, h);
     if (!candidatos.length) {
-      if (todos) otros.push({ ..._base(m), huella: { tipo: h.tipo, valor: h.valor }, candidatos: [], ventaSugerida: null, motivo: 'sin_historial' });
+      // La referencia SPEI sin historial sale siempre (en Otros, "Sin rastreabilidad").
+      if (todos || h.tipo === 'referencia') otros.push({ ..._base(m), huella: { tipo: h.tipo, valor: h.valor }, candidatos: [], ventaSugerida: null, motivo: 'sin_historial' });
       continue;
     }
     lista.push(_fila(m, h, candidatos));
@@ -354,6 +355,10 @@ function clasificar(d) {
   const p = PLATAFORMAS.find(([, re]) => re.test(t));
   if (p) return { clase: 'plataforma', claseDetalle: p[0] };
   if (RE_EFECTIVO.test(t) && !d.candidatos?.length) return { clase: 'efectivo', claseDetalle: /PRACTIC/i.test(t) ? 'Practicaja' : 'Ventanilla' };
+  // 2026-12-14 (pedido del usuario): sin quién pagó (o solo la referencia de un SPEI que nunca se
+  // ha ligado) → Otros "Sin rastreabilidad". Al ligarlo en Bancos, la referencia SPEI empieza a
+  // dar rastro para los siguientes.
+  if (!d.candidatos?.length && (d.motivo === 'sin_dato' || d.huella?.tipo === 'referencia')) return { clase: 'otros', claseDetalle: 'Sin rastreabilidad' };
   return { clase: 'cliente', claseDetalle: null };
 }
 
@@ -552,13 +557,14 @@ const MAX_HISTORIAL = 300;
  */
 async function historial({ clave }) {
   const k = String(clave ?? '').trim();
-  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR):(.+)$/) ?? [];
+  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR|SPEI):(.+)$/) ?? [];
   if (!valor) throw new BadRequestError('Clave de cuenta no válida');
   const BankMovement = require('../banks/BankMovement.model');
   const CFDI = require('../../../visor/models/CFDI');
 
   const filtro = { deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (tipoClave === 'BBVA-CTA') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`BNET\\s+${valor}`); }
+  else if (tipoClave === 'SPEI') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`^SPEI RECIBIDO.* \\d{3} ${valor.split(' ').find(p => /^\d{7}$/.test(p)) ?? ''}`); }
   else if (tipoClave === 'CLABE') { filtro.banco = 'Santander'; filtro.concepto = new RegExp(`${valor}\\s*$`); }
   else {
     filtro.banco = 'Banamex';
@@ -1007,7 +1013,7 @@ async function pendientesCliente({ nombre, rfc = null, meses = MESES_PENDIENTES,
 async function excel({ q, tipo, banco } = {}) {
   const ExcelJS = require('exceljs');
   const [ctas, sug] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco })]);
-  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)' };
+  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)', referencia: 'Referencia SPEI (BBVA)' };
   const wb = new ExcelJS.Workbook();
   const MONEDA = '"$"#,##0.00';
   const FECHA = 'dd/mm/yyyy';

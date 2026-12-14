@@ -25,6 +25,9 @@ test('BBVA SPEI: banco de origen + referencia + concepto', () => {
   // La autorización (10 dígitos) cambia en cada SPEI; la huella no.
   expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0148343761 072 0000001MATERIAL ELECTRICO').clave)
     .toBe(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0148343758 072 0000001MATERIAL ELECTRICO').clave);
+  // La referencia es la fecha del SPEI (BANORTE 0AAMMDD, BANAMEX 0DDMMAA): la comparten todos ese día.
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0164678724 072 0261002pago de material')).toBeNull();
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANAMEX / 0147469079 002 0121226Pago fact AO 5735')).toBeNull();
   // Referencia trivial sin concepto, o plataformas: sin huella.
   expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0148343761 072 0000001PAGO')).toBeNull();
   expect(extraerHuella('BBVA', 'SPEI RECIBIDOCITI MEXICO / 0154348895 124 0430729STRIPE')).toBeNull();

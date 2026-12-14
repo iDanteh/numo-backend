@@ -590,16 +590,17 @@ function _combinaciones(cuentas, monto, max = 5) {
   return res;
 }
 
-// Aproximadas (pedido del usuario 2026-12-10): sin coincidencia exacta, las cuentas cuyo saldo
-// queda a ≤ 10 % del depósito y a no más de $2,000; las 3 más cercanas.
+// Aproximadas (pedido del usuario 2026-12-10): sin coincidencia exacta, las 3 cuentas cuyo saldo
+// queda más cerca del depósito. 2026-12-14 (pedido del usuario): SIEMPRE se sugieren las más
+// cercanas aunque estén lejos (antes solo a ≤ 10 % y ≤ $2,000; APROX_PCT/APROX_MAX quedan
+// exportadas solo por compatibilidad).
 const APROX_PCT = 0.10;
 const APROX_MAX = 2000;
 const APROX_CUANTAS = 3;
 
 function _aproximadas(cuentas, monto) {
-  const tope = Math.min(monto * APROX_PCT, APROX_MAX);
   return cuentas
-    .filter(c => c.saldo > 0 && Math.abs(c.saldo - monto) > TOL && Math.abs(c.saldo - monto) <= tope)
+    .filter(c => c.saldo > 0 && Math.abs(c.saldo - monto) > TOL)
     .map(c => ({ cuenta: c, dif: _r2(monto - c.saldo) }))
     .sort((a, b) => Math.abs(a.dif) - Math.abs(b.dif))
     .slice(0, APROX_CUANTAS);
@@ -632,7 +633,7 @@ function _ventaParaPantalla(v, deposito) {
   if (!v) return null;
   if (Math.abs((v.deposito ?? 0) - deposito) > TOL) return null; // el depósito cambió: recalcular
   return { tipo: v.tipo, rfc: v.rfc, nombre: v.nombre, cuentas: v.cuentas ?? [], alternativas: v.alternativas ?? 0,
-    aproximadas: v.aproximadas ?? [], plataforma: v.plataforma ?? null,
+    aproximadas: v.aproximadas ?? [], plataforma: v.plataforma ?? null, sinPendientes: !!v.sinPendientes,
     advertencia: v.advertencia ?? null, calculadoEn: v.calculadoEn };
 }
 
@@ -769,6 +770,9 @@ async function _opVenta(d, porCliente) {
     let elegido = null;
     let advertencia = null;
     let aprox = null; // primer cliente con cuentas que se acercan (si nadie cuadra exacto)
+    // Posible anticipo (2026-12-14): ningún cliente probable tiene cuentas con saldo en Kore.
+    let conPendientes = false;
+    let consultados = 0;
     for (const c of d.candidatos.slice(0, 3)) {
       if (!c.nombre) continue;
       if (!porCliente.has(c.nombre)) {
@@ -777,6 +781,8 @@ async function _opVenta(d, porCliente) {
       }
       const p = porCliente.get(c.nombre);
       if (p.advertencia) advertencia = p.advertencia;
+      consultados++;
+      if (p.cuentas.some(k => k.saldo > TOL)) conPendientes = true;
       // Las cuentas a las que el depósito ya está ligado no se vuelven a sugerir.
       const yaFacturas = new Set(d.yaLigado?.facturas ?? []);
       const m = _mejorCoincidencia(p.cuentas.filter(k => !yaFacturas.has(k.remision)), monto);
@@ -793,6 +799,8 @@ async function _opVenta(d, porCliente) {
         cuentas: (elegido?.cuentas ?? []).map(limpia), alternativas: elegido?.alternativas ?? 0,
         aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif })),
         advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
+        // Si Kore no respondió no se sabe: no se marca como anticipo.
+        sinPendientes: !elegido && consultados > 0 && !conPendientes && !advertencia,
       } },
       upsert: true,
     } };
@@ -977,11 +985,15 @@ async function excel({ q, tipo, banco } = {}) {
         nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion != null ? cl.participacion / 100 : null,
         pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
         venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')
-          : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `≈ ${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ') : ''),
-        como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : (v?.aproximadas?.length && v.rfc === cl.rfc ? 'Aproximada' : '') });
+          : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ')
+            : (v?.sinPendientes ? 'Posible anticipo' : '')),
+        // 2026-12-14 (pedido del usuario): las aproximadas se llaman solo "Venta sugerida".
+        como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : (v?.aproximadas?.length && v.rfc === cl.rfc ? 'Venta sugerida'
+          : (v?.sinPendientes ? 'Sin cuentas pendientes en Kore' : '')) });
       row.getCell('part').numFmt = '0.0%';
       if (v?.tipo && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; }
       else if (v?.aproximadas?.length && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; }
+      else if (v?.sinPendientes) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBAE6FD' } }; }
       if (cl.principal) row.getCell('nombre').font = { bold: true };
     }
   }

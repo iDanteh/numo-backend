@@ -47,12 +47,23 @@ function extraerHuella(banco, concepto) {
     const origen = _norm(m[1]) || BANCOS_CLABE[m[2]] || m[2];
     const ref = m[3];
     const texto = _norm(m[4]);
+    // Referencia que es la FECHA del SPEI (BANORTE 0AAMMDD "0261002", BANAMEX 0DDMMAA "0121226"):
+    // la ponen igual a todos los que pagan ese día → no identifica a nadie (2026-12-14, 050501).
+    if (_esFechaRef(ref)) return null;
     const refTrivial = /^0*\d?$/.test(ref);
     if (refTrivial && texto.replace(/\s/g, '').length < 6) return null;
     const v = `${origen} ${ref}${texto ? ` ${texto}` : ''}`;
     return { tipo: 'referencia', valor: v, clave: `SPEI:${v}` };
   }
   return null;
+}
+
+/** ¿La referencia de 7 dígitos es una fecha 0AAMMDD o 0DDMMAA (años 2024–2029)? */
+function _esFechaRef(ref) {
+  const m = String(ref).match(/^0(\d{2})(\d{2})(\d{2})$/);
+  if (!m) return false;
+  const ok = (aa, mm, dd) => +aa >= 24 && +aa <= 29 && +mm >= 1 && +mm <= 12 && +dd >= 1 && +dd <= 31;
+  return ok(m[1], m[2], m[3]) || ok(m[3], m[2], m[1]);
 }
 
 // Plataformas / agregadores: el mismo concepto lo usan muchos clientes.

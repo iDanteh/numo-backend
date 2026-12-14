@@ -73,19 +73,20 @@ describe('venta sugerida: qué cuenta por cobrar cuadra con el depósito', () =>
   });
 });
 
-describe('aproximadas: sin coincidencia exacta, las que se acercan (≤ 10 %, máx. $2,000)', () => {
+describe('aproximadas: sin coincidencia exacta, siempre las 3 más cercanas', () => {
   const { _mejorCoincidencia } = require('./cuentas-clientes.service');
   const cta = (id, saldo) => ({ id, total: saldo, saldo });
 
   test('ordena por cercanía y da la diferencia', () => {
     const r = _mejorCoincidencia([cta('A', 3349.74), cta('B', 15167.16), cta('C', 3600)], 3513.76);
     expect(r.tipo).toBeNull();
-    expect(r.aproximadas.map(a => [a.cuenta.id, a.dif])).toEqual([['C', -86.24], ['A', 164.02]]);
+    // 2026-12-14: sin tope — la lejana (B) también entra, al final.
+    expect(r.aproximadas.map(a => [a.cuenta.id, a.dif])).toEqual([['C', -86.24], ['A', 164.02], ['B', -11653.4]]);
   });
 
-  test('tope de $2,000 aunque el 10 % sea mayor', () => {
-    const r = _mejorCoincidencia([cta('A', 47500), cta('B', 48500)], 50000);
-    expect(r.aproximadas.map(a => a.cuenta.id)).toEqual(['B']);
+  test('aunque estén lejos se sugieren (máx. 3, las más cercanas primero; sin saldo no)', () => {
+    const r = _mejorCoincidencia([cta('A', 300), cta('B', 47000), cta('C', 20000), cta('D', 0), cta('E', 1200)], 50000);
+    expect(r.aproximadas.map(a => a.cuenta.id)).toEqual(['B', 'C', 'E']);
   });
 
   test('con coincidencia exacta no hay aproximadas', () => {

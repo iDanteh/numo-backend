@@ -28,8 +28,12 @@ async function _ventas(origen, soloNuevos = false) {
     console.error(`[CronCuentasClientes] Error en ventas sugeridas: ${err.message}`);
   }
 }
-// 2026-12-11 (pedido del usuario): solo de noche. Se quitó la corrida de cada 2 h de día;
-// al abrir un depósito en la pantalla se recalcula ese depósito al momento.
+// 2026-12-11 se dejó solo de noche; 2026-12-14 (pedido del usuario): de día, cada 2 h, se
+// calculan SOLO los depósitos que aún no tienen venta sugerida (los que entraron después de
+// la corrida nocturna) para que no haya que abrirlos. Pocas consultas a Kore: solo clientes
+// de depósitos nuevos. El recálculo completo sigue siendo de noche; al abrir un depósito se
+// recalcula ese al momento.
+cron.schedule('10 8-20/2 * * 1-6', () => _ventas('de día (nuevos)', true), { timezone: 'America/Mexico_City' });
 
 setTimeout(async () => {
   try {

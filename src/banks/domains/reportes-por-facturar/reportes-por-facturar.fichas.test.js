@@ -429,9 +429,12 @@ test('_mostradorKoreEfectivo: saldo a favor se resta salvo lo compensado con APA
     { cobros: [{ serieOrigen: 'CPF', fecha: '2026-12-12T17:00:00Z', monto: -2000, formasPago: [{ nombre: 'EFECTIVO', claveSat: '01', monto: 2000 }] }] },
     { cobros: [sf(1767.11)] }, { cobros: [sf(6388.28)] },
     { cobros: [sf(300)] }, { cobros: [sf(300, 'APA')] }, // devolución que pasa a otra remisión: se compensa
+    // Puntos (05), también cuando Kore los manda con clave 01: no son efectivo, se restan.
+    { cobros: [{ serieOrigen: 'CPF', fecha: '2026-12-12T18:30:00Z', monto: -80, formasPago: [{ nombre: 'EFECTIVO', claveSat: '01', monto: 30 }, { nombre: 'PUNTOS', claveSat: '05', monto: 50 }] }] },
+    { cobros: [{ serieOrigen: 'CPF', fecha: '2026-12-12T18:40:00Z', monto: -20, formasPago: [{ nombre: 'PUNTOS', claveSat: '01', monto: 20 }] }] },
   ]);
   await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle, propias: new Set(['A0']) });
-  expect(filas[0].mostradorKoreEfectivo).toBe(1844.61); // 10,000 − (1,767.11 + 6,388.28)
+  expect(filas[0].mostradorKoreEfectivo).toBe(1774.61); // 10,000 − (1,767.11 + 6,388.28) − puntos 70
 });
 
 // 2026-11-30 (pedido del usuario, CEDIS 21-nov): hoja CONTADO FACTURADO = efectivo del día con factura

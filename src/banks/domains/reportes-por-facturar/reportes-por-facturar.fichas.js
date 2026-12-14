@@ -792,7 +792,8 @@ function _clasificar({ facturada, cobro, info }) {
  * transferencia / cheque y el saldo a favor (2026-12-14, pedido del usuario: CEDIS 12-dic su Excel da
  * 242,291.05 = K58 "G58 − SUM(B58:B63)", que resta el SF; HUGO EDREL 1,767.11 + LIDXI 6,388.28). El
  * saldo a favor que solo se pasa de una remisión a otra de la MISMA global (APA, devoluciones del
- * 23-nov I0-261100199) se compensa y no se resta. Depósito en efectivo no se resta.
+ * 23-nov I0-261100199) se compensa y no se resta. Los puntos (05) también se restan. Depósito en
+ * efectivo no se resta.
  * Una consulta a Kore por global (con caché); sin la global en NUMO no se cuenta.
  */
 async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
@@ -837,7 +838,9 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
       for (const fp of fps) {
         const forma = _forma(fp);
         if (forma === 'saldoFavor') { saldoFavor += montoDe(fp); continue; }
-        if (forma || /puntos/i.test(fp?.nombre ?? '')) continue; // efectivo, depósito: no se restan
+        // Puntos de lealtad (05) SÍ se restan (2026-12-14, pedido del usuario: su Excel resta "Puntos (05)"
+        // B63 en K58; Kore a veces los manda con clave 01 → _forma los reconoce por nombre y da null).
+        if (forma) continue; // efectivo, depósito: no se restan
         noEfectivo += montoDe(fp);
       }
     }

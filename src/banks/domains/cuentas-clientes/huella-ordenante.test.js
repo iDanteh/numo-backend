@@ -18,8 +18,20 @@ test('Banamex: nombre del emisor normalizado (comas, diagonales, acentos)', () =
     .toEqual({ tipo: 'emisor', valor: 'JUAN PEREZ LOPEZ RUIZ', clave: 'EMISOR:JUAN PEREZ LOPEZ RUIZ' });
 });
 
-test('sin huella: SPEI BBVA, Santander ENLACE, Azteca, efectivo', () => {
-  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0110000001 072 0260330Material')).toBeNull();
+// 2026-12-14: SPEI de BBVA → rastro débil por banco de origen + referencia + concepto.
+test('BBVA SPEI: banco de origen + referencia + concepto', () => {
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOAZTECA / 0155450025 127 0310145pag de material'))
+    .toEqual({ tipo: 'referencia', valor: 'AZTECA 0310145 PAG DE MATERIAL', clave: 'SPEI:AZTECA 0310145 PAG DE MATERIAL' });
+  // La autorización (10 dígitos) cambia en cada SPEI; la huella no.
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0148343761 072 0000001MATERIAL ELECTRICO').clave)
+    .toBe(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0148343758 072 0000001MATERIAL ELECTRICO').clave);
+  // Referencia trivial sin concepto, o plataformas: sin huella.
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0148343761 072 0000001PAGO')).toBeNull();
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOCITI MEXICO / 0154348895 124 0430729STRIPE')).toBeNull();
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOMercado Pago / 0142490134 722 1429709MERCADO*PAGO')).toBeNull();
+});
+
+test('sin huella: Santander ENLACE, Azteca, efectivo', () => {
   expect(extraerHuella('Santander', 'ABONO TRANSFERENCIA ENLACE | pago material')).toBeNull();
   expect(extraerHuella('Azteca', 'Transf. a comercializadora')).toBeNull();
   expect(extraerHuella('Santander', 'DEPOSITO EN EFECTIVO')).toBeNull();

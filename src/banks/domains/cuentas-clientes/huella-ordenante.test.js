@@ -210,3 +210,12 @@ test('_ventaVieja: solo el cálculo que no cuadró y no trae sugeridas, anticipo
   expect(_ventaVieja({ tipo: null, aproximadas: [], sinPendientes: true })).toBe(false);
   expect(_ventaVieja({ tipo: null, aproximadas: [], advertencia: 'Kore no respondió' })).toBe(false);
 });
+
+// 2026-12-14: folio corto "AO 5735" (letra O en vez de cero, solo la terminación).
+test('extraerFoliosCortos: serie con O o 0 y 3 a 5 dígitos', () => {
+  const { extraerFoliosCortos } = require('./huella-ordenante');
+  expect(extraerFoliosCortos('SPEI RECIBIDOBANAMEX / 0147469079 002 0121226Pago fact AO 5735')).toEqual([{ serie: 'A0', terminacion: '5735' }]);
+  expect(extraerFoliosCortos('pago factura B0-123')).toEqual([{ serie: 'B0', terminacion: '123' }]);
+  expect(extraerFoliosCortos('PAGO A0261205735')).toEqual([]); // folio completo: lo toma extraerFolios
+  expect(extraerFoliosCortos('PAGO MATERIAL 12')).toEqual([]);
+});

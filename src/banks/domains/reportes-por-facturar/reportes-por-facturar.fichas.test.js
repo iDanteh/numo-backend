@@ -394,8 +394,8 @@ test('la global cuenta el día de su fecha de timbrado', async () => {
 });
 
 // 2026-11-27 (pedido del usuario): "Mostrador Kore - Efectivo" como su Excel (CEDIS 20-nov 630,166.35):
-// la global va el día con más cobros, por su total menos tarjeta / transferencia (no resta saldo a
-// favor ni APA); una global de otra sucursal no cuenta.
+// la global va el día con más cobros, por su total menos tarjeta / transferencia y (2026-12-14) el
+// saldo a favor; una global de otra sucursal no cuenta.
 test('_mostradorKoreEfectivo: global propia el día de sus ventas, total menos lo no efectivo', async () => {
   const filas = [{ serie: 'A0', dia: '2026-11-20' }, { serie: 'A0', dia: '2026-11-21' }];
   const detalle = [
@@ -411,10 +411,27 @@ test('_mostradorKoreEfectivo: global propia el día de sus ventas, total menos l
   ]);
   const avisos = await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle, propias: new Set(['A0', 'I0']) });
   expect(avisos).toEqual([]);
-  expect(filas.map(f => f.mostradorKoreEfectivo)).toEqual([850, 0]);
+  expect(filas.map(f => f.mostradorKoreEfectivo)).toEqual([800, 0]);
   // 2026-12-01: desglose por global para "Recibí efectivo".
-  expect(filas.map(f => f.mostradorGlobales)).toEqual([[{ factura: 'A0-G1', total: 1000, noEfectivo: 150, efectivo: 850 }], []]);
+  expect(filas.map(f => f.mostradorGlobales)).toEqual([[{ factura: 'A0-G1', total: 1000, noEfectivo: 200, efectivo: 800 }], []]);
   expect(erp.obtenerDesglosesCobroPorFactura).toHaveBeenCalledTimes(1);
+});
+
+// 2026-12-14 (pedido del usuario, CEDIS 12-dic): el saldo a favor de antes (HUGO, LIDXI) se resta como
+// en el Excel; el que solo pasa de una remisión a otra de la misma global con APA (23-nov) no.
+test('_mostradorKoreEfectivo: saldo a favor se resta salvo lo compensado con APA de la misma global', async () => {
+  const filas = [{ serie: 'A0', dia: '2026-12-12' }];
+  const detalle = [{ serie: 'A0', dia: '2026-12-12', concepto: 'efectivoFacturado', factura: 'A0-G2' }];
+  CFDI.find.mockReturnValue(lean([{ uuid: 'U2', serie: 'A0', folio: 'G2', total: 10000, receptor: { rfc: 'XAXX010101000' }, global: true, source: 'ERP' }]));
+  const sf = (monto, serieOrigen = 'CPF') => ({ serieOrigen, fecha: '2026-12-12T18:00:00Z', monto: serieOrigen === 'APA' ? monto : -monto,
+    formasPago: [{ nombre: 'SALDO A FAVOR', claveSat: '30', monto }] });
+  erp.obtenerDesglosesCobroPorFactura.mockResolvedValueOnce([
+    { cobros: [{ serieOrigen: 'CPF', fecha: '2026-12-12T17:00:00Z', monto: -2000, formasPago: [{ nombre: 'EFECTIVO', claveSat: '01', monto: 2000 }] }] },
+    { cobros: [sf(1767.11)] }, { cobros: [sf(6388.28)] },
+    { cobros: [sf(300)] }, { cobros: [sf(300, 'APA')] }, // devolución que pasa a otra remisión: se compensa
+  ]);
+  await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle, propias: new Set(['A0']) });
+  expect(filas[0].mostradorKoreEfectivo).toBe(1844.61); // 10,000 − (1,767.11 + 6,388.28)
 });
 
 // 2026-11-30 (pedido del usuario, CEDIS 21-nov): hoja CONTADO FACTURADO = efectivo del día con factura

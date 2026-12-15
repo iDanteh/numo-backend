@@ -354,12 +354,19 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
   const lista = [];
   const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
     folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m),
-    bancoOrigen: bancoOrigen(m.banco, m.concepto) });
+    bancoOrigen: bancoOrigen(m.banco, m.concepto),
+    // Trae un folio con serie (factura o nota): al abrirlo se busca la nota en Kore (2026-12-15).
+    folioEnConcepto: (folios.get(String(m._id)) ?? []).some(f => f.serie) });
   const otros = [];
   // Además del rastro (2026-12-11): folio de factura escrito en el concepto y, para
   // emisores de Banamex nunca identificados, el catálogo de clientes por nombre.
   const folios = new Map(movs.map(m => [String(m._id), extraerFolios(m.concepto)]));
   const porFolio = await _clientesPorFolios([...folios.values()].flat());
+  // 2026-12-15 (pedido del usuario, "pago nota A0261005401"): el folio que no es factura puede ser
+  // una NOTA (remisión sin facturar): su cliente sale de lo ya guardado de Kore (kore_remisiones;
+  // las que faltan se piden a Kore de noche / al abrir el depósito, ver _traerNotasDeConceptos).
+  const porNota = await _clientesDeRemisiones([...folios.values()].flat()
+    .filter(f => f.serie && !porFolio.has(f.folio)).map(f => `${f.serie}-${f.folio}`));
   // Folio corto ("AO 5735") solo si el concepto no trae el folio completo (2026-12-14).
   const porTerminacion = await _clientesPorTerminacion(movs
     .filter(m => !(folios.get(String(m._id)) ?? []).length)
@@ -377,6 +384,12 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
     for (const f of folios.get(String(m._id)) ?? []) {
       const c = porFolio.get(f.folio);
       if (c && !rfcs.has(c.rfc)) { rfcs.add(c.rfc); deFolio.push({ ...c, depositos: 0, total: 0, ultimoPago: null, facturas: [c.factura], principal: true }); }
+      const nota = !c && f.serie ? `${f.serie}-${f.folio}` : null;
+      const cn = nota ? porNota.get(nota) : null;
+      if (cn && !rfcs.has(cn.rfc)) {
+        rfcs.add(cn.rfc);
+        deFolio.push({ ...cn, factura: nota, deFolio: `nota ${nota}`, depositos: 0, total: 0, ultimoPago: null, facturas: [nota], principal: true });
+      }
     }
     for (const ct of porTerminacion.get(String(m._id)) ?? []) {
       if (!rfcs.has(ct.rfc)) { rfcs.add(ct.rfc); deFolio.push({ ...ct, depositos: 0, total: 0, ultimoPago: null, facturas: [ct.factura], principal: true }); }
@@ -767,7 +780,7 @@ const MAX_HISTORIAL = 300;
  */
 async function historial({ clave }) {
   const k = String(clave ?? '').trim();
-  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR|SPEI|NETCASH):(.+)$/) ?? [];
+  const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR|SPEI|NETCASH|ORDENANTE):(.+)$/) ?? [];
   if (!valor) throw new BadRequestError('Clave de cuenta no válida');
   const BankMovement = require('../banks/BankMovement.model');
   const CFDI = require('../../../visor/models/CFDI');
@@ -775,8 +788,19 @@ async function historial({ clave }) {
   const filtro = { deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (tipoClave === 'BBVA-CTA') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`BNET\\s+${valor}`); }
   else if (tipoClave === 'NETCASH') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`REF${valor}\\b`, 'i'); }
-  else if (tipoClave === 'SPEI') { filtro.banco = 'BBVA'; filtro.concepto = new RegExp(`^SPEI RECIBIDO.* \\d{3} ${valor.split(' ').find(p => /^\d{7}$/.test(p)) ?? ''}`); }
+  else if (tipoClave === 'SPEI') {
+    filtro.banco = 'BBVA';
+    const ref = valor.split(' ').find(p => /^\d{7}$/.test(p));
+    // Sin referencia (era la fecha, 2026-12-15): se busca por la palabra más larga del texto.
+    const larga = ref ? null : valor.split(' ').slice(1).sort((a, b) => b.length - a.length)[0];
+    filtro.concepto = ref ? new RegExp(`^SPEI RECIBIDO.* \\d{3} ${ref}`) : new RegExp(`^SPEI RECIBIDO.*${_reSinAcentos(larga ?? '')}`, 'i');
+  }
   else if (tipoClave === 'CLABE') { filtro.banco = 'Santander'; filtro.concepto = new RegExp(`${valor}\\s*$`); }
+  else if (tipoClave === 'ORDENANTE') {
+    filtro.banco = 'BBVA';
+    const larga = valor.split(' ').sort((a, b) => b.length - a.length)[0];
+    filtro.concepto = new RegExp(`^SITC.*${_reSinAcentos(larga)}`, 'i');
+  }
   else {
     filtro.banco = 'Banamex';
     const larga = valor.split(' ').sort((a, b) => b.length - a.length)[0];
@@ -977,9 +1001,58 @@ function calcularTrasCarga(origen = 'tras cargar estado de cuenta') {
     .catch(err => { console.error(`[CuentasClientes] Error en ventas sugeridas ${origen}: ${err.message}`); return null; });
 }
 
+// Notas pedidas a Kore que no están (ya liquidadas o folio mal escrito): no se vuelven a pedir en 1 día.
+const _notaNoEnKore = new Map();
+const MAX_NOTAS_KORE = 40;
+
+/**
+ * Cliente de las NOTAS escritas en el concepto de los depósitos pendientes ("pago nota A0261005401",
+ * 2026-12-15) que no son factura ni están guardadas en kore_remisiones: se piden a Kore UNA a la
+ * vez (máx. 40 por corrida) y se guardan para siempre (cliente y tipo no cambian). Corre en el
+ * cálculo de ventas sugeridas y al abrir un depósito (`ids`), nunca al listar.
+ * @returns {Promise<number>} notas nuevas guardadas
+ */
+async function _traerNotasDeConceptos({ ids = null } = {}) {
+  const BankMovement = require('../banks/BankMovement.model');
+  const KoreRemision = require('../erp/KoreRemision.model');
+  const filtro = { status: { $in: STATUS_POR_ESTATUS.ambos }, deposito: { $gt: 0 }, isActive: { $ne: false } };
+  if (ids) filtro._id = { $in: ids };
+  const movs = await BankMovement.find(filtro).select('concepto').lean();
+  const pares = new Map();
+  for (const m of movs) for (const f of extraerFolios(m.concepto)) if (f.serie) pares.set(`${f.serie}-${f.folio}`, f);
+  if (!pares.size) return 0;
+  const facturas = await _clientesPorFolios([...pares.values()]);
+  const guardadas = await KoreRemision.find({ $or: [...pares.values()].map(f => ({ serie: f.serie, folio: f.folio })) })
+    .select('serie folio').lean();
+  const yaGuardada = new Set(guardadas.map(g => `${g.serie}-${g.folio}`));
+  const pedir = [...pares.entries()]
+    .filter(([k, f]) => !facturas.has(f.folio) && !yaGuardada.has(k) && !(Date.now() - (_notaNoEnKore.get(k) ?? 0) < 86400000))
+    .slice(0, MAX_NOTAS_KORE);
+  if (!pedir.length) return 0;
+  const rfc = (await KoreRemision.findOne().select('rfc').lean())?.rfc;
+  if (!rfc) return 0;
+  const { obtenerCuentaPorSerieFolio } = require('../erp/erp-sync.service');
+  let nuevas = 0;
+  for (const [k, f] of pedir) {
+    let c;
+    try { c = await obtenerCuentaPorSerieFolio(f); } catch (err) {
+      console.warn(`[CuentasClientes] Kore no respondió la nota ${k}: ${err.response?.status ?? err.message}`);
+      break; // Kore saturado: las demás en la siguiente corrida
+    }
+    if (!c?.nombre) { _notaNoEnKore.set(k, Date.now()); continue; }
+    await KoreRemision.updateOne({ rfc, serie: f.serie, folio: f.folio }, { $set: {
+      nombre: c.nombre, tipoPago: c.tipoPago, nombreTipoMovimiento: c.nombreTipoMovimiento, consultadoEn: new Date(),
+      ...(c.liquidadaEl ? { liquidadaEl: c.liquidadaEl } : {}),
+    } }, { upsert: true });
+    nuevas++;
+  }
+  return nuevas;
+}
+
 async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
+  await _traerNotasDeConceptos().catch(err => console.warn(`[CuentasClientes] notas del concepto: ${err.message}`));
   let { depositos } = await sugerencias({ estatus: 'ambos' });
   let plataformas = depositos.filter(d => !d.candidatos.length && d.clase === 'plataforma' && CLIENTE_PLATAFORMA[d.claseDetalle]);
   depositos = depositos.filter(d => d.candidatos.length);
@@ -1025,15 +1098,17 @@ async function _calcularVentas({ soloNuevos }) {
  */
 async function recalcularVentaDeposito(id) {
   const VentaSugerida = require('./VentaSugerida.model');
+  // La nota escrita en el concepto ("pago nota A0…") se busca en Kore al abrirlo (2026-12-15).
+  await _traerNotasDeConceptos({ ids: [id] }).catch(() => {});
   const { depositos } = await sugerencias({ todos: true, estatus: 'ambos' });
   const d = depositos.find(x => x.id === String(id));
   if (!d) return null; // ya se identificó
   const liquidacion = _liquidacionLigadas(d);
-  if (!d.candidatos?.length) return { ventaSugerida: null, liquidacion: await liquidacion };
+  if (!d.candidatos?.length) return { ventaSugerida: null, liquidacion: await liquidacion, candidatos: [] };
   const { op } = await _opVenta(d, new Map());
   await VentaSugerida.bulkWrite([op]);
   const v = await VentaSugerida.findOne({ movId: d.id }).lean();
-  return { ventaSugerida: _ventaParaPantalla(v, _montoPorAplicar(d)), liquidacion: await liquidacion };
+  return { ventaSugerida: _ventaParaPantalla(v, _montoPorAplicar(d)), liquidacion: await liquidacion, candidatos: d.candidatos };
 }
 
 /** Saldo con el descuento de pronto pago de una cuenta cruda de Kore (null si no hay). */
@@ -1258,7 +1333,7 @@ async function excel({ q, tipo, banco } = {}) {
   const ExcelJS = require('exceljs');
   const [ctas, sug, sugPc] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco }),
     sugerencias({ banco, estatus: 'por_conciliar' })]);
-  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)', referencia: 'Referencia SPEI (BBVA)', netcash: 'Net Cash BBVA' };
+  const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)', referencia: 'Referencia SPEI (BBVA)', netcash: 'Net Cash BBVA', ordenante: 'Ordenante (BBVA SITC)' };
   const wb = new ExcelJS.Workbook();
   const MONEDA = '"$"#,##0.00';
   const FECHA = 'dd/mm/yyyy';
@@ -1353,4 +1428,4 @@ async function excel({ q, tipo, banco } = {}) {
 
 module.exports = {
   _masReciente, _ventaVieja, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, calcularTrasCarga, recalcularVentaDeposito,
-  ventasPlataforma, _calcPlataforma, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };
+  ventasPlataforma, _calcPlataforma, _traerNotasDeConceptos, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

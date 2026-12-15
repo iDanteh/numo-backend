@@ -29,6 +29,21 @@ describe('isBBVAPseudoAuth / authMatch / buildSoftEnrich (movidas verbatim)', ()
     expect(isBBVAPseudoAuth('BBVA', '1234567')).toBe(false);
   });
 
+  test('isBBVAPseudoAuth: token puramente numérico de 1-2 dígitos es pseudo-auth (fragmento de corte, no folio real)', () => {
+    // Caso real confirmado contra producción (2026-12-15): "TRANSFER BBVA 00742112 L /
+    // 29 0142953528 MAB0101138L5 FACTURA ..." — el extractor genérico (primer token tras
+    // '/') agarra "29", un fragmento de 2 dígitos que precede al verdadero número de
+    // rastreo de 10 dígitos. En TODA la base BBVA (37k+ docs) el mínimo real confirmado
+    // de un numeroAutorizacion genuino es 4 dígitos — ningún caso legítimo de 1-3
+    // dígitos existe. Sin este guard, "29" colisiona en Capa 1b del dedup (banco+auth+
+    // monto, sin ventana de fecha) entre transacciones TRANSFER BBVA distintas que
+    // comparten monto — mismo riesgo ya corregido para BMRCASH/SICOCO/TPV.
+    expect(isBBVAPseudoAuth('BBVA', '29')).toBe(true);
+    expect(isBBVAPseudoAuth('BBVA', '5')).toBe(true);
+    // No debe afectar auth reales de 4+ dígitos (el mínimo real observado)
+    expect(isBBVAPseudoAuth('BBVA', '1234')).toBe(false);
+  });
+
   test('authMatch compara numérico ignorando ceros iniciales y alfanumérico exacto', () => {
     expect(authMatch('0067446012', '67446012')).toBe(true);
     expect(authMatch('ALPHA', 'ALPHA')).toBe(true);

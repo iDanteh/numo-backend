@@ -57,7 +57,20 @@ function isBBVAPseudoAuth(banco, auth) {
   // cuál sea exactamente — evita tener que seguir agregando casos sueltos a la lista
   // de arriba cada vez que aparezca una palabra genérica nueva. `\*+\d+` (cuenta
   // enmascarada) sí tiene dígitos y sigue cubierto solo por el regex explícito arriba.
-  return !/\d/.test(trimmed);
+  if (!/\d/.test(trimmed)) return true;
+  // Validación positiva 2 (2026-12-15, auditoría de otros bugs similares tras el
+  // fix de SICOCO/TPV/TARJETAS/FUNDACION): "TRANSFER BBVA 00742112 L / 29
+  // 0142953528 MAB0101138L5 FACTURA ..." — el extractor genérico (primer token
+  // tras '/') agarra "29", un fragmento de 1-2 dígitos (día/línea de corte) que
+  // precede al verdadero número de rastreo de 10 dígitos. Confirmado contra toda
+  // la base BBVA en producción: el mínimo real de un numeroAutorizacion genuino
+  // es 4 dígitos (207 docs); CERO casos legítimos de 1-3 dígitos existen —
+  // "29" es el único patrón de 1-2 dígitos en 37k+ documentos, repetido
+  // idéntico en 72 docs a lo largo de 4 meses distintos. Mismo riesgo de
+  // colisión en Capa 1b del dedup (banco+auth+monto, sin ventana de fecha) que
+  // BMRCASH/SICOCO/TPV antes del fix de esos.
+  if (/^\d{1,2}$/.test(trimmed)) return true;
+  return false;
 }
 
 // Helper centralizado: true si `auth` es un identificador de autorización real

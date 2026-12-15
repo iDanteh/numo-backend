@@ -251,6 +251,29 @@ describe('matchPorReferencia (Capa 1c) — cruce específico BBVA: Ref. real en 
     expect(matchPorReferencia(inc, exCorrecto)).toBe(true);
     expect(matchPorReferencia(inc, exFalsoPositivo)).toBe(false);
   });
+
+  // BUG real (octubre 2026, Ambiguos de la conciliación real): "175092781" es el
+  // número de TERMINAL/CONTRATO fijo de TERMINALES PUNTO DE VENTA, IDÉNTICO en
+  // CADA comisión de ese terminal (confirmado contra BD: 111 documentos distintos
+  // comparten ese mismo valor) — no es un identificador único de transacción,
+  // aunque pase el chequeo de "suficientes dígitos" de tieneAuthReal (9 dígitos).
+  // El cruce específico de arriba trataba CUALQUIER valor con suficientes dígitos
+  // como real, así que dos comisiones GENUINAMENTE distintas del mismo terminal
+  // (días distintos) que coinciden por casualidad en el monto exacto (centavos de
+  // IVA/comisión, rango muy angosto) cruzaban como si fueran la misma transacción.
+  // Mismo criterio que ya usa _sinIdentificadorReal (conciliacion-matching.pure.js)
+  // para excluir estos conceptos del fallback de Capa 1f.
+  test('BUG real: concepto de folio fijo BBVA (TERMINALES PUNTO DE VENTA) con el mismo monto en dos fechas distintas -> NO debe cruzar (no es la misma transacción)', () => {
+    const inc = {
+      banco: 'BBVA', referenciaNumerica: '175092781', deposito: null, retiro: 1.70,
+      concepto: 'APLI TASA DE DES CREDITO | TERMINALES PUNTO DE VENTA Ref. 175092781',
+    };
+    const ex = {
+      banco: 'BBVA', referenciaNumerica: null, numeroAutorizacion: '175092781', deposito: null, retiro: 1.70,
+      concepto: 'IVA TASA DE DESC DEBITO / 175092781 TERMINALES PUNTO DE VENTA',
+    };
+    expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
 });
 
 describe('Integración ligera — call site de bank.service.js (~línea 907, dedup de import en vivo)', () => {
@@ -305,6 +328,24 @@ describe('matchSoft (Capa 1d)', () => {
     const inc  = { banco: 'BBVA', deposito: 1000, concepto: 'PAGO / BNET 0476156782 ABC', numeroAutorizacion: '111', saldo: 50000 };
     const cand = { banco: 'BBVA', deposito: 1000, concepto: 'PAGO / BNET 0476156782 XYZ', numeroAutorizacion: '222', saldo: 50000 };
     expect(matchSoft(inc, cand)).toBe('bbva-saldo');
+  });
+
+  test('BNET guard: inc SIN numeroAutorizacion pero CON referenciaNumerica real (caso PDF real), cand con numeroAutorizacion real DISTINTO -> NO matchea por bnet (son transacciones distintas al mismo beneficiario)', () => {
+    // Bug real diagnosticado contra un estado de cuenta BBVA real (octubre 2026):
+    // "PAGO CUENTA DE TERCERO | BNET 0113353788 PAGO Ref. 0096149015/0076935026/
+    // 0054980015" — 3 depósitos DISTINTOS y reales al mismo beneficiario (mismo
+    // BNET), mismo monto exacto ($5,629.41), cada uno con su propio Ref. real.
+    // El parser PDF (bbva.estado-cuenta.js) no extrae numeroAutorizacion para este
+    // concepto (no tiene '/'): el valor real de Ref. SOLO vive en inc.referenciaNumerica.
+    // El guard de arriba (authsDiffer) solo miraba inc.numeroAutorizacion — como
+    // siempre era null del lado PDF, incRealAuth era SIEMPRE false y el guard nunca
+    // se activaba para este par, así que las 3 transacciones distintas colisionaban
+    // por el mismo BNET+monto -> "ambiguo" en la conciliación real, aunque cada una
+    // ya tenía su gemelo exacto e inequívoco vía Capa 1c (matchPorReferencia, cruce
+    // específico BBVA, línea.referenciaNumerica === cand.numeroAutorizacion).
+    const inc  = { banco: 'BBVA', deposito: 5629.41, concepto: 'PAGO CUENTA DE TERCERO | BNET 0113353788 PAGO Ref. 0096149015', referenciaNumerica: '96149015' };
+    const cand = { banco: 'BBVA', deposito: 5629.41, concepto: 'PAGO CUENTA DE TERCERO / 0076935026 BNET 0113353788 PAGO', numeroAutorizacion: '76935026', saldo: 50000 };
+    expect(matchSoft(inc, cand)).toBeNull();
   });
 
   test('Banamex saldo=null + auth coincidente (no pseudo) -> "banamex-auth"', () => {

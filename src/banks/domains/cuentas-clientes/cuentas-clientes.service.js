@@ -243,7 +243,7 @@ async function _clientesDeRemisiones(rems) {
 }
 
 /** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre o RFC. */
-async function listar({ q, tipo, limite = 200 } = {}) {
+async function listar({ q, tipo, limite = 200, pagina = 1 } = {}) {
   const filtro = {};
   if (tipo) filtro.tipo = tipo;
   const texto = String(q ?? '').trim();
@@ -262,8 +262,10 @@ async function listar({ q, tipo, limite = 200 } = {}) {
   const lista = [...grupos.values()];
   for (const g of lista) _marcarParticipacion(g.clientes);
   const tope = limite === Infinity ? lista.length : Math.min(Number(limite) || 200, 1000);
+  // Paginación (2026-12-15, pedido del usuario): antes solo se veían las primeras 200 cuentas.
+  const pag = limite === Infinity ? 1 : Math.max(Number(pagina) || 1, 1);
   const ultima = await OrdenanteCliente.findOne().sort({ actualizadoEn: -1 }).select('actualizadoEn').lean();
-  return { total: lista.length, cuentas: lista.slice(0, tope), actualizadoEn: ultima?.actualizadoEn ?? null };
+  return { total: lista.length, pagina: pag, limite: tope, cuentas: lista.slice((pag - 1) * tope, pag * tope), actualizadoEn: ultima?.actualizadoEn ?? null };
 }
 
 /**

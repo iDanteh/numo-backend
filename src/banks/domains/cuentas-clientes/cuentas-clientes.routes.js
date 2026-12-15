@@ -28,7 +28,7 @@ router.get('/cuentas', authenticate, permit(PERM), asyncHandler(async (req, res)
 
 // GET /api/cuentas-clientes/sugerencias?banco= — no identificados con cliente probable
 router.get('/sugerencias', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  res.json(await service.sugerencias({ banco: req.query.banco || null, todos: req.query.todos === '1' }));
+  res.json(await service.sugerencias({ banco: req.query.banco || null, todos: req.query.todos === '1', estatus: req.query.estatus || 'no_identificados' }));
 }));
 
 // POST /api/cuentas-clientes/sugerencias/:id/recalcular — venta sugerida en vivo de un depósito (al abrirlo)

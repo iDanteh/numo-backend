@@ -23,11 +23,13 @@ jest.mock('./bank.service', () => {
   return { _rangoAnioMesMexico: real._rangoAnioMesMexico };
 });
 
+const ExcelJS = require('exceljs');
 const BankMovement = require('./BankMovement.model');
 const ConciliacionRealRun = require('./ConciliacionRealRun.model');
 const { conTransaccion } = require('../../shared/utils/mongo-tx');
 const {
-  correrConciliacion, obtenerCorrida, listarCorridas, revertirCorrida, _clasificarCandidato,
+  correrConciliacion, obtenerCorrida, listarCorridas, revertirCorrida, exportarNoConciliados,
+  _clasificarCandidato,
 } = require('./conciliacion-real.service');
 
 const USER = { _id: 'user-1', nombre: 'Ana' };
@@ -194,7 +196,7 @@ describe('correrConciliacion — Capa A + Capa B (matching y clasificación)', (
     const resultado = await correrConciliacion('BBVA', 2026, 11, [linea], USER);
 
     expect(resultado.resumen).toEqual({
-      conciliado: 1, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0,
+      conciliado: 1, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0, porCapa: { '1b': 1 },
     });
     expect(resultado.lineas[0].resultado).toBe('conciliado');
     expect(resultado.lineas[0].capa).toBe('1b');
@@ -333,7 +335,7 @@ describe('correrConciliacion — Capa A + Capa B (matching y clasificación)', (
     expect(BankMovement.bulkWrite).not.toHaveBeenCalled();
   });
 
-  test('query de candidatos usa banco + isActive + ventana ±7d alrededor del mes exacto', async () => {
+  test('query de candidatos usa banco + isActive + ventana ±7d alrededor del mes exacto + oculto:{$ne:true}', async () => {
     mockCandidatos([]);
     await correrConciliacion('BBVA', 2026, 11, [], USER);
 
@@ -344,7 +346,43 @@ describe('correrConciliacion — Capa A + Capa B (matching y clasificación)', (
         $gte: new Date(Date.UTC(2026, 9, 25, 6, 0, 0)), // 1-nov 06:00 UTC - 7d
         $lt: new Date(Date.UTC(2026, 11, 8, 6, 0, 0)), // 1-dic 06:00 UTC + 7d
       },
+      oculto: { $ne: true },
     });
+  });
+
+  // CRITICAL de riesgo (revisión 4R, preexistente desde Fase 4 en producción):
+  // conciliacion-real.service.js nunca filtraba oculto/ocultoRoles, a diferencia
+  // de TODO el resto del módulo Bancos (bank.service.js).
+  test('CRITICAL: con rolActual, la query de candidatos agrega ocultoRoles:{$ne:rolActual}', async () => {
+    mockCandidatos([]);
+    await correrConciliacion('BBVA', 2026, 11, [], USER, null, 'colaborador');
+
+    expect(BankMovement.find).toHaveBeenCalledWith(expect.objectContaining({
+      oculto: { $ne: true },
+      ocultoRoles: { $ne: 'colaborador' },
+    }));
+  });
+
+  test('CRITICAL: sin rolActual (bypass banks:admin/ocultar-roles:bypass), la query NO agrega ocultoRoles', async () => {
+    mockCandidatos([]);
+    await correrConciliacion('BBVA', 2026, 11, [], USER, null, null);
+
+    const [filtro] = BankMovement.find.mock.calls[0];
+    expect(filtro).not.toHaveProperty('ocultoRoles');
+  });
+
+  test('CRITICAL: un candidato oculto para rolActual nunca es evaluado como match (no aparece en bulkWrite ni en resultado)', async () => {
+    // El movimiento oculto NUNCA llega a mockCandidatos porque, en Mongo real, la
+    // query ya lo excluye — este test confirma que, dado un candidato real que
+    // matchearía, si la query devuelve [] (simulando el filtro ya aplicado en
+    // Mongo), la línea correspondiente queda 'falta' en vez de 'conciliado'.
+    mockCandidatos([]); // simula: el único candidato real está oculto para este rol y Mongo ya lo excluyó
+    const linea = fakeLinea({ idx: 0, numeroAutorizacion: '123456', deposito: 1000 });
+
+    const resultado = await correrConciliacion('BBVA', 2026, 11, [linea], USER, null, 'colaborador');
+
+    expect(resultado.lineas[0].resultado).toBe('falta');
+    expect(BankMovement.bulkWrite).not.toHaveBeenCalled();
   });
 });
 
@@ -602,6 +640,196 @@ describe('obtenerCorrida / listarCorridas', () => {
     expect(sort).toHaveBeenCalledWith({ createdAt: -1 });
     expect(select).toHaveBeenCalledWith('-lineas -sobraIds');
     expect(resultado).toEqual([{ runId: 'r-2' }, { runId: 'r-1' }]);
+  });
+});
+
+describe('exportarNoConciliados', () => {
+  // WARNING de resiliencia/legibilidad (revisión 4R): la función ahora recibe el
+  // `run` YA OBTENIDO por el caller (bank.routes.js ya hizo su propio
+  // obtenerCorrida(runId) antes de invocarla) — ya no hace su propio
+  // ConciliacionRealRun.findOne ni lanza NotFoundError (eso lo cubre
+  // obtenerCorrida, ver describe de arriba); por eso el viejo test
+  // "runId inexistente -> NotFoundError" se elimina (quedaba duplicado contra
+  // la cobertura de obtenerCorrida y ya no aplica a la firma nueva).
+  function lineaFalta(overrides = {}) {
+    return {
+      idx: 0, resultado: 'falta',
+      fecha: new Date('2026-11-05T00:00:00.000Z'), concepto: 'SPEI ENTRANTE',
+      deposito: 1500, retiro: null, saldo: 9000,
+      numeroAutorizacion: 'AUT-1', referenciaNumerica: 'REF-1',
+      movementIds: [], capa: null, diferencia: null,
+      ...overrides,
+    };
+  }
+
+  function lineaAmbiguo(overrides = {}) {
+    return {
+      idx: 1, resultado: 'ambiguo',
+      fecha: new Date('2026-11-06T00:00:00.000Z'), concepto: 'TRANSFERENCIA',
+      deposito: null, retiro: 2000, saldo: 7000,
+      numeroAutorizacion: 'AUT-2', referenciaNumerica: 'REF-2',
+      movementIds: ['mov-a', 'mov-b'], capa: null, diferencia: null,
+      ...overrides,
+    };
+  }
+
+  test('3 hojas (Solo banco / Ambiguos / Solo Numo) con las líneas/ids correctos', async () => {
+    const run = {
+      runId: 'r-1', banco: 'BBVA', year: 2026, month: 11,
+      lineas: [
+        lineaFalta(),
+        lineaAmbiguo(),
+        { idx: 2, resultado: 'conciliado', fecha: new Date(), concepto: 'OK', deposito: 100, retiro: null, saldo: 1, numeroAutorizacion: null, referenciaNumerica: null, movementIds: ['mov-ok'], capa: 'A', diferencia: 0 },
+      ],
+      sobraIds: ['mov-sobra-1'],
+    };
+
+    BankMovement.find.mockImplementation((filter) => {
+      const ids = filter._id.$in;
+      let resultado = [];
+      if (ids.includes('mov-a') || ids.includes('mov-b')) {
+        resultado = [
+          { _id: 'mov-a', folio: 'F-A' },
+          { _id: 'mov-b', folio: 'F-B' },
+        ];
+      } else if (ids.includes('mov-sobra-1')) {
+        resultado = [{
+          _id: 'mov-sobra-1', folio: 'F-SOBRA', fecha: new Date('2026-11-07T00:00:00.000Z'),
+          concepto: 'EXTRA EN NUMO', deposito: 300, retiro: null, saldo: 500,
+          numeroAutorizacion: 'AUT-3', status: 'identificado',
+        }];
+      }
+      return { lean: jest.fn().mockResolvedValue(resultado) };
+    });
+
+    const buffer = await exportarNoConciliados(run);
+
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+
+    expect(wb.worksheets.map(ws => ws.name)).toEqual(['Solo banco', 'Ambiguos', 'Solo Numo']);
+
+    const soloBanco = wb.getWorksheet('Solo banco');
+    expect(soloBanco.getRow(1).getCell(1).value).toBe('Fecha');
+    expect(soloBanco.rowCount).toBe(2); // header + 1 línea 'falta'
+    expect(soloBanco.getRow(2).getCell(2).value).toBe('SPEI ENTRANTE');
+    expect(soloBanco.getRow(2).getCell(3).value).toBe(1500);
+
+    const ambiguos = wb.getWorksheet('Ambiguos');
+    expect(ambiguos.rowCount).toBe(2); // header + 1 línea 'ambiguo'
+    const headerAmbiguos = ambiguos.getRow(1).values.filter(Boolean);
+    expect(headerAmbiguos).toContain('Candidatos');
+    const candidatosCellIdx = ambiguos.getRow(1).values.findIndex(v => v === 'Candidatos');
+    expect(ambiguos.getRow(2).getCell(candidatosCellIdx).value).toBe('F-A, F-B');
+
+    const soloNumo = wb.getWorksheet('Solo Numo');
+    expect(soloNumo.rowCount).toBe(2); // header + 1 sobraId
+    expect(soloNumo.getRow(2).getCell(1).value).toBe('F-SOBRA');
+    expect(soloNumo.getRow(2).getCell(3).value).toBe('EXTRA EN NUMO');
+    expect(soloNumo.getRow(2).getCell(8).value).toBe('Identificado');
+
+    // BankMovement.find se llamó UNA vez por lado (ambiguos batched, sobra aparte),
+    // no una vez por línea ambigua.
+    expect(BankMovement.find).toHaveBeenCalledTimes(2);
+
+    // CRITICAL de riesgo (revisión 4R): sin rolActual, ninguna query agrega ocultoRoles,
+    // pero SIEMPRE agrega oculto:{$ne:true} (mismo patrón que el resto del módulo).
+    for (const [filtro] of BankMovement.find.mock.calls) {
+      expect(filtro.oculto).toEqual({ $ne: true });
+      expect(filtro).not.toHaveProperty('ocultoRoles');
+    }
+  });
+
+  test('sin líneas falta/ambiguo y sin sobraIds: las 3 hojas quedan solo con encabezado, sin llamar BankMovement.find', async () => {
+    const run = { runId: 'r-2', banco: 'Banamex', year: 2026, month: 11, lineas: [], sobraIds: [] };
+
+    const buffer = await exportarNoConciliados(run);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+
+    expect(wb.getWorksheet('Solo banco').rowCount).toBe(1);
+    expect(wb.getWorksheet('Ambiguos').rowCount).toBe(1);
+    expect(wb.getWorksheet('Solo Numo').rowCount).toBe(1);
+    expect(BankMovement.find).not.toHaveBeenCalled();
+  });
+
+  // CRITICAL de riesgo (revisión 4R, preexistente desde Fase 4 en producción):
+  // mismo filtro oculto/ocultoRoles aplicado a las queries de "Ambiguos"/"Solo Numo".
+  test('CRITICAL: con rolActual, las queries de ambiguos y sobra agregan ocultoRoles:{$ne:rolActual}', async () => {
+    const run = {
+      runId: 'r-3', banco: 'BBVA', year: 2026, month: 11,
+      lineas: [lineaAmbiguo()],
+      sobraIds: ['mov-sobra-1'],
+    };
+    BankMovement.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([]) });
+
+    await exportarNoConciliados(run, 'colaborador');
+
+    expect(BankMovement.find).toHaveBeenCalledTimes(2);
+    for (const [filtro] of BankMovement.find.mock.calls) {
+      expect(filtro.oculto).toEqual({ $ne: true });
+      expect(filtro.ocultoRoles).toEqual({ $ne: 'colaborador' });
+    }
+  });
+
+  test('CRITICAL: un movimiento oculto para rolActual no aparece como candidato ambiguo (Mongo ya lo excluyó) -> cae a ObjectId crudo, no a su folio', async () => {
+    const run = {
+      runId: 'r-4', banco: 'BBVA', year: 2026, month: 11,
+      lineas: [lineaAmbiguo({ movementIds: ['mov-oculto', 'mov-visible'] })],
+      sobraIds: [],
+    };
+    // Simula que Mongo, con ocultoRoles:{$ne:'colaborador'}, ya excluyó mov-oculto.
+    BankMovement.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([{ _id: 'mov-visible', folio: 'F-VISIBLE' }]) });
+
+    const buffer = await exportarNoConciliados(run, 'colaborador');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+
+    const ambiguos = wb.getWorksheet('Ambiguos');
+    const candidatosCellIdx = ambiguos.getRow(1).values.findIndex(v => v === 'Candidatos');
+    expect(ambiguos.getRow(2).getCell(candidatosCellIdx).value).toBe('mov-oculto, F-VISIBLE');
+  });
+
+  test('CRITICAL: con rolActual=null (bypass banks:admin/ocultar-roles:bypass), las queries NO agregan ocultoRoles', async () => {
+    const run = {
+      runId: 'r-5', banco: 'BBVA', year: 2026, month: 11,
+      lineas: [lineaAmbiguo()],
+      sobraIds: ['mov-sobra-1'],
+    };
+    BankMovement.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([]) });
+
+    await exportarNoConciliados(run, null);
+
+    for (const [filtro] of BankMovement.find.mock.calls) {
+      expect(filtro).not.toHaveProperty('ocultoRoles');
+    }
+  });
+
+  // CRITICAL de resiliencia (revisión 4R): tope explícito antes de armar el
+  // workbook, mismo criterio MAX_LINEAS=20000 ya acordado para correrConciliacion.
+  describe('tope de tamaño (MAX_LINEAS=20000)', () => {
+    function runConNLineasYSobra(nLineas, nSobra) {
+      return {
+        runId: 'r-limite', banco: 'BBVA', year: 2026, month: 11,
+        lineas: Array.from({ length: nLineas }, (_, i) => lineaFalta({ idx: i })),
+        sobraIds: Array.from({ length: nSobra }, (_, i) => `mov-sobra-${i}`),
+      };
+    }
+
+    test('justo en el límite (20,000 = lineas+sobraIds): exporta normalmente', async () => {
+      const run = runConNLineasYSobra(19999, 1);
+      BankMovement.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([]) });
+      // Armar un workbook real de ~20k filas es más lento que el timeout default de
+      // Jest (5s), sobre todo bajo la carga de correr la suite completa — no es un
+      // signo de regresión, solo de I/O/CPU real de ExcelJS a este volumen.
+      await expect(exportarNoConciliados(run)).resolves.toBeInstanceOf(Buffer);
+    }, 20000);
+
+    test('justo arriba del límite (20,001 = lineas+sobraIds): UnprocessableError, nunca arma el workbook', async () => {
+      const run = runConNLineasYSobra(20000, 1);
+      await expect(exportarNoConciliados(run)).rejects.toThrow(/excede el límite/);
+      expect(BankMovement.find).not.toHaveBeenCalled();
+    });
   });
 });
 

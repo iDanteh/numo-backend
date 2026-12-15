@@ -106,6 +106,22 @@ function buildSoftEnrich(inc, cand) {
 // numeroAutorizacion delante del token BNET.
 const BNET_RE = /\bBNET\s+0*(\d+)/i;
 
+// BBVA exporta depósitos en efectivo de sucursal con una "Ref." (slip bancario
+// de caja, ej. "DEPOSITO EN EFECTIVO | Ref. 297677") que el banco asigna él
+// solo al procesar el depósito físico. Numo jamás puede conocer ese número al
+// registrar el depósito (el cajero solo captura fecha+monto al momento de
+// depositar en ventanilla), así que el BankMovement correspondiente NUNCA trae
+// un referenciaNumerica comparable — a diferencia de otras "Ref." del estado de
+// cuenta (BBVA MORA SPEI, Banamex) que sí son un identificador de transacción
+// que ambos lados pueden llegar a tener. Confirmado contra un estado de cuenta
+// BBVA real (Conciliacion-BBVA-2026-10-NoMatcheados.xlsx, octubre 2026):
+// 386/386 depósitos en efectivo sin matchear tenían su gemelo exacto
+// fecha+monto del lado Numo, bloqueados únicamente porque esta Ref. del banco
+// los marcaba como "con identificador real" (_sinIdentificadorReal,
+// conciliacion-matching.pure.js) e impedía que Capa 1f (fallback orden del
+// día) los agrupara.
+const DEPOSITO_EFECTIVO_RE = /\bDEPOSITO EN EFECTIVO\b/i;
+
 // Ventana máxima entre fecha de operación y fecha de valor en extractos
 // bancarios. BBVA puede diferir 1-3 días hábiles; 7 días cubre cualquier caso
 // real y evita que un movimiento del mismo saldo+monto en un período distinto
@@ -189,19 +205,47 @@ function matchPorAuth(inc, ex) {
 
 // ── Capa 1c: dedup por referenciaNumerica (Banamex y BBVA MORA SPEI) ────────
 function matchPorReferencia(inc, ex) {
-  if (!ex.referenciaNumerica) return false;
   if (inc.banco !== ex.banco) return false;
-  if (!authMatch(inc.referenciaNumerica, ex.referenciaNumerica)) return false;
   if (!montoIgual(inc, ex)) return false;
-  // referenciaNumerica puede ser código de sucursal/ruta (no ID de transacción).
-  // Si ambos lados tienen numeroAutorizacion real, debe coincidir; de lo contrario
-  // dos transacciones distintas con misma ref+monto serían tratadas como duplicado.
-  const incomingHasAuth = tieneAuthReal(inc.banco, inc.numeroAutorizacion);
-  const existingHasAuth = tieneAuthReal(ex.banco, ex.numeroAutorizacion);
-  if (incomingHasAuth && existingHasAuth) {
-    return authMatch(inc.numeroAutorizacion, ex.numeroAutorizacion);
+
+  if (ex.referenciaNumerica && authMatch(inc.referenciaNumerica, ex.referenciaNumerica)) {
+    // referenciaNumerica puede ser código de sucursal/ruta (no ID de transacción).
+    // Si ambos lados tienen numeroAutorizacion real, debe coincidir; de lo contrario
+    // dos transacciones distintas con misma ref+monto serían tratadas como duplicado.
+    const incomingHasAuth = tieneAuthReal(inc.banco, inc.numeroAutorizacion);
+    const existingHasAuth = tieneAuthReal(ex.banco, ex.numeroAutorizacion);
+    if (incomingHasAuth && existingHasAuth) {
+      return authMatch(inc.numeroAutorizacion, ex.numeroAutorizacion);
+    }
+    return true;
   }
-  return true;
+
+  // Cruce específico BBVA (diagnóstico confirmado, no re-derivar): el import
+  // histórico por Excel guardó el valor real de la columna "Ref." del estado
+  // de cuenta en `numeroAutorizacion` (no en `referenciaNumerica`); el parser
+  // PDF real (bbva.estado-cuenta.js) extrae ese mismo valor de "Ref." pero lo
+  // coloca en `referenciaNumerica`. Sin este cruce, Capa 1c nunca matchea
+  // estos pares (0% de hit-rate medido contra un estado de cuenta real).
+  // `tieneAuthReal(ex.banco, ex.numeroAutorizacion)` evita cruzar contra una
+  // pseudo-auth BBVA (ej. "BNET"/"REFBNTC..."), que no es un identificador
+  // de transacción real.
+  // `!ex.referenciaNumerica` (fix CRITICAL, revisión 4R): este cruce es SOLO
+  // para `ex` LEGACY que nunca tuvo su propio campo "Ref." real. Sin este
+  // guard, un `ex` que SÍ tiene su propia referenciaNumerica real (pero
+  // DISTINTA de la de `inc`) igual matcheaba si su numeroAutorizacion
+  // coincidía por casualidad con inc.referenciaNumerica -- falso positivo
+  // real (dos transacciones distintas tratadas como duplicado/conciliado).
+  if (
+    inc.banco === 'BBVA' &&
+    inc.referenciaNumerica &&
+    !ex.referenciaNumerica &&
+    tieneAuthReal(ex.banco, ex.numeroAutorizacion) &&
+    authMatch(inc.referenciaNumerica, ex.numeroAutorizacion)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 // ── Capa 1d: soft dedup (mismo banco+fecha+importe + atajos de saldo/concepto) ─
@@ -296,6 +340,7 @@ const MATCH_LAYER = {
   REFERENCIA: '1c', // matchPorReferencia (referenciaNumerica)
   SOFT:       '1d', // matchSoft (saldo/concepto/BNET)
   CROSS_DATE: '1e', // matchCrossDate (saldo+monto sin ventana de fecha)
+  ORDEN_DIA:  '1f', // fallback: emparejado por día+tipo+monto+orden (conciliacion-matching.pure.js)
 };
 
 /**
@@ -342,6 +387,7 @@ function evaluarCandidato(linea, cand) {
 module.exports = {
   BBVA_PSEUDO_AUTH_RE,
   BNET_RE,
+  DEPOSITO_EFECTIVO_RE,
   CROSS_DATE_WINDOW_MS,
   AMOUNT_TOLERANCE,
   CONCEPTO_MIN_LEN_SOFT,

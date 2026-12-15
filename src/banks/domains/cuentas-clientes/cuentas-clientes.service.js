@@ -147,6 +147,55 @@ async function _clientesDeLoLigado(movs) {
     }
     if (lista.length) out.set(String(m._id), lista);
   }
+  // 2026-12-15 (pedido del usuario, BBVA 055323 $1,025 ligado a A0-260904555 de ROMEO LOPEZ TORRES):
+  // la factura de la cuenta está timbrada a PUBLICO EN GENERAL y la remisión no está en
+  // kore_remisiones → el cliente sale de la cuenta en Kore (PersonaId → catálogo de clientes).
+  const sinCliente = conResta.filter(m => !out.has(String(m._id)));
+  const porPersona = await _clientesDeCuentasKore(sinCliente.flatMap(m => (m.erpLinks ?? []).map(l => l.erpId).filter(Boolean)));
+  for (const m of sinCliente) {
+    const lista = [];
+    for (const l of m.erpLinks ?? []) {
+      const r = porPersona.get(String(l.erpId));
+      if (!r || lista.some(x => x.rfc === r.rfc)) continue;
+      const f = r.factura || rem(l);
+      lista.push({ rfc: r.rfc, nombre: r.nombre, factura: f, deLigado: f });
+    }
+    if (lista.length) out.set(String(m._id), lista);
+  }
+  return out;
+}
+
+// erpId de cuenta Kore → { rfc, nombre, factura } | null. El cliente de una cuenta no cambia: sin vencimiento.
+const _cacheClienteCuenta = new Map();
+
+/** Cliente de cuentas de Kore por su id (PersonaId → catálogo "Clientes-ids"); Kore solo para las no vistas. */
+async function _clientesDeCuentasKore(ids) {
+  const out = new Map();
+  const lista = [...new Set(ids.map(String))];
+  const faltan = lista.filter(id => !_cacheClienteCuenta.has(id));
+  if (faltan.length) {
+    try {
+      const { obtenerDetalleCuentasSistema } = require('../erp/kore-caja.service');
+      const raws = await obtenerDetalleCuentasSistema(faltan);
+      const kids = [...new Set(raws.map(r => String(r.PersonaId ?? '').trim()).filter(Boolean))];
+      const { ClienteCatalogo } = require('./ClienteCatalogo.model');
+      const porKid = new Map((kids.length ? await ClienteCatalogo.find({ kid: { $in: kids } }).select('kid nombre rfc').lean() : [])
+        .map(c => [String(c.kid), c]));
+      for (const r of raws) {
+        const c = porKid.get(String(r.PersonaId ?? '').trim());
+        const nombre = c ? _nombreNorm(c.nombre) : '';
+        let rfc = String(c?.rfc ?? '').trim().toUpperCase();
+        if (!nombre || /P[UÚ]BLICO EN GENERAL|MOSTRADOR/.test(nombre)) { _cacheClienteCuenta.set(String(r.Id), null); continue; }
+        if (!rfc || /^X[AE]XX/.test(rfc)) rfc = `NOMBRE:${nombre}`;
+        const factura = r.SerieFactura && r.FolioFactura ? `${r.SerieFactura}-${r.FolioFactura}` : null;
+        _cacheClienteCuenta.set(String(r.Id), { rfc, nombre, factura });
+      }
+      // Ids que Kore no regresó: se vuelven a pedir la próxima vez (no se guardan).
+    } catch (err) {
+      console.warn(`[CuentasClientes] No se pudo leer el cliente de cuentas en Kore: ${err.message}`);
+    }
+  }
+  for (const id of lista) { const v = _cacheClienteCuenta.get(id); if (v) out.set(id, v); }
   return out;
 }
 

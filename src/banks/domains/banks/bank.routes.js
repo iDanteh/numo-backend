@@ -1262,7 +1262,7 @@ router.get('/template', authenticate, asyncHandler(async (_req, res) => {
 // mapeo manual acá, mismo patrón que el resto de este módulo (y que ocr-engine.js).
 router.post('/conciliacion-real/correr',
   authenticate,
-  permit('banks:import'),
+  permit('banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL),
   uploadEstadoCuenta.single('pdf'),
   asyncHandler(async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No se envió ningún archivo PDF' });
@@ -1292,7 +1292,7 @@ router.post('/conciliacion-real/correr',
 // Express/qs (`?banco[$ne]=x`), mismo cuidado que `_resolverScopeUserIdBancos` con `userIds`.
 router.get('/conciliacion-real/corridas',
   authenticate,
-  permit(PERMISSIONS.BANKS_READ),
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
   asyncHandler(async (req, res) => {
     const banco = req.query.banco !== undefined ? String(req.query.banco) : undefined;
     const year = req.query.year !== undefined ? String(req.query.year) : undefined;
@@ -1304,7 +1304,7 @@ router.get('/conciliacion-real/corridas',
 // GET /api/banks/conciliacion-real/corridas/:runId  — detalle de una corrida puntual
 router.get('/conciliacion-real/corridas/:runId',
   authenticate,
-  permit(PERMISSIONS.BANKS_READ),
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
   asyncHandler(async (req, res) => {
     res.json(await conciliacionRealService.obtenerCorrida(req.params.runId));
   }),
@@ -1314,7 +1314,7 @@ router.get('/conciliacion-real/corridas/:runId',
 // "Permissions are banks:import to run and banks:admin to revert")
 router.post('/conciliacion-real/corridas/:runId/revertir',
   authenticate,
-  permit('banks:admin'),
+  permit('banks:admin', PERMISSIONS.BANKS_CONCILIACION_REAL),
   asyncHandler(async (req, res) => {
     res.json(await conciliacionRealService.revertirCorrida(req.params.runId, req.user));
   }),
@@ -1326,7 +1326,7 @@ router.post('/conciliacion-real/corridas/:runId/revertir',
 // /indicadores/reporte: BANKS_READ, NO 'banks:import' (eso es para subir/correr).
 router.get('/conciliacion-real/corridas/:runId/export',
   authenticate,
-  permit(PERMISSIONS.BANKS_READ),
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
   asyncHandler(async (req, res) => {
     // WARNING de resiliencia/legibilidad (revisión 4R): `run` se obtiene UNA sola
     // vez acá y se pasa completo a exportarNoConciliados() — antes esa función

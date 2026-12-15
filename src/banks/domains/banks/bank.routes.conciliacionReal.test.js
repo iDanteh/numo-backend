@@ -14,7 +14,10 @@
 // usa `[]`, igual que un caller sin credenciales nunca llegaría a pasar ningún gate de
 // permiso real), happy-path 200 en las 4 rutas (servicio mockeado, nunca una corrida
 // real) y rechazo de un upload que no sea application/pdf vía el multer dedicado
-// `uploadEstadoCuenta`.
+// `uploadEstadoCuenta`. Incluye además (2026-12-15) 403 con el permiso genérico
+// correspondiente (banks:import/banks:read/banks:admin) pero SIN banks:conciliacion-real
+// en las 5 rutas — segundo candado de sección (ver PERMISSIONS.BANKS_CONCILIACION_REAL en
+// rbac.js), exigido ADEMÁS del permiso genérico, no en su lugar.
 jest.mock('../../shared/middleware/auth.real', () => ({
   authenticate: (req, _res, next) => {
     req.user = {
@@ -104,10 +107,24 @@ describe('POST /conciliacion-real/correr', () => {
     expect(conciliacionRealService.correrConciliacion).not.toHaveBeenCalled();
   });
 
-  test('rechaza un upload que no sea application/pdf (uploadEstadoCuenta dedicado)', async () => {
+  test('403 con banks:import pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
     const res = await request(app)
       .post('/conciliacion-real/correr')
       .set('x-test-permissions', JSON.stringify(['banks:import']))
+      .field('banco', 'BBVA')
+      .field('year', '2026')
+      .field('month', '10')
+      .attach('pdf', PDF_MINIMO, { filename: 'estado.pdf', contentType: 'application/pdf' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.required).toEqual(['banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL]);
+    expect(conciliacionRealService.correrConciliacion).not.toHaveBeenCalled();
+  });
+
+  test('rechaza un upload que no sea application/pdf (uploadEstadoCuenta dedicado)', async () => {
+    const res = await request(app)
+      .post('/conciliacion-real/correr')
+      .set('x-test-permissions', JSON.stringify(['banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL]))
       .field('banco', 'BBVA')
       .field('year', '2026')
       .field('month', '10')
@@ -130,7 +147,7 @@ describe('POST /conciliacion-real/correr', () => {
   test('responde 400 si no se envía ningún archivo', async () => {
     const res = await request(app)
       .post('/conciliacion-real/correr')
-      .set('x-test-permissions', JSON.stringify(['banks:import']))
+      .set('x-test-permissions', JSON.stringify(['banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL]))
       .field('banco', 'BBVA')
       .field('year', '2026')
       .field('month', '10');
@@ -148,7 +165,7 @@ describe('POST /conciliacion-real/correr', () => {
 
     const res = await request(app)
       .post('/conciliacion-real/correr')
-      .set('x-test-permissions', JSON.stringify(['banks:import']))
+      .set('x-test-permissions', JSON.stringify(['banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL]))
       .field('banco', 'BBVA')
       .field('year', '2026')
       .field('month', '10')
@@ -184,7 +201,7 @@ describe('POST /conciliacion-real/correr', () => {
 
     await request(app)
       .post('/conciliacion-real/correr')
-      .set('x-test-permissions', JSON.stringify(['banks:import']))
+      .set('x-test-permissions', JSON.stringify(['banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL]))
       .field('banco', 'BBVA')
       .field('year', '2026')
       .field('month', '10')
@@ -210,13 +227,23 @@ describe('GET /conciliacion-real/corridas', () => {
     expect(conciliacionRealService.listarCorridas).not.toHaveBeenCalled();
   });
 
+  test('403 con banks:read pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/corridas')
+      .query({ banco: 'BBVA', year: 2026, month: 10 })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.listarCorridas).not.toHaveBeenCalled();
+  });
+
   test('happy path: delega en listarCorridas con los query params', async () => {
     conciliacionRealService.listarCorridas.mockResolvedValue([{ runId: 'run-1', estado: 'aplicada' }]);
 
     const res = await request(app)
       .get('/conciliacion-real/corridas')
       .query({ banco: 'BBVA', year: '2026', month: '10' })
-      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual([{ runId: 'run-1', estado: 'aplicada' }]);
@@ -239,12 +266,21 @@ describe('GET /conciliacion-real/corridas/:runId', () => {
     expect(conciliacionRealService.obtenerCorrida).not.toHaveBeenCalled();
   });
 
+  test('403 con banks:read pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/run-1')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCorrida).not.toHaveBeenCalled();
+  });
+
   test('happy path: delega en obtenerCorrida con el runId', async () => {
     conciliacionRealService.obtenerCorrida.mockResolvedValue({ runId: 'run-1', estado: 'aplicada', lineas: [] });
 
     const res = await request(app)
       .get('/conciliacion-real/corridas/run-1')
-      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ runId: 'run-1', estado: 'aplicada', lineas: [] });
@@ -273,7 +309,16 @@ describe('POST /conciliacion-real/corridas/:runId/revertir', () => {
       .set('x-test-permissions', JSON.stringify(['banks:import']));
 
     expect(res.status).toBe(403);
-    expect(res.body.required).toEqual(['banks:admin']);
+    expect(res.body.required).toEqual(['banks:admin', PERMISSIONS.BANKS_CONCILIACION_REAL]);
+    expect(conciliacionRealService.revertirCorrida).not.toHaveBeenCalled();
+  });
+
+  test('403 con banks:admin pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .post('/conciliacion-real/corridas/run-1/revertir')
+      .set('x-test-permissions', JSON.stringify(['banks:admin']));
+
+    expect(res.status).toBe(403);
     expect(conciliacionRealService.revertirCorrida).not.toHaveBeenCalled();
   });
 
@@ -282,7 +327,7 @@ describe('POST /conciliacion-real/corridas/:runId/revertir', () => {
 
     const res = await request(app)
       .post('/conciliacion-real/corridas/run-1/revertir')
-      .set('x-test-permissions', JSON.stringify(['banks:admin']));
+      .set('x-test-permissions', JSON.stringify(['banks:admin', PERMISSIONS.BANKS_CONCILIACION_REAL]));
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ runId: 'run-1', estado: 'revertida' });
@@ -314,9 +359,19 @@ describe('GET /conciliacion-real/corridas/:runId/export', () => {
 
     const res = await request(app)
       .get('/conciliacion-real/corridas/no-existe/export')
-      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
 
     expect(res.status).toBe(404);
+    expect(conciliacionRealService.exportarNoConciliados).not.toHaveBeenCalled();
+  });
+
+  test('403 con banks:read pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/run-1/export')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCorrida).not.toHaveBeenCalled();
     expect(conciliacionRealService.exportarNoConciliados).not.toHaveBeenCalled();
   });
 
@@ -327,7 +382,7 @@ describe('GET /conciliacion-real/corridas/:runId/export', () => {
 
     const res = await request(app)
       .get('/conciliacion-real/corridas/run-1/export')
-      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
 
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -346,7 +401,7 @@ describe('GET /conciliacion-real/corridas/:runId/export', () => {
 
     await request(app)
       .get('/conciliacion-real/corridas/run-1/export')
-      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
 
     expect(conciliacionRealService.exportarNoConciliados).toHaveBeenCalledWith(run, null);
   });

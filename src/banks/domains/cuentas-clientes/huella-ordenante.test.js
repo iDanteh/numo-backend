@@ -284,3 +284,19 @@ test('extraerHuella: TRANSFER BBVA trae la cuenta que paga', () => {
   expect(extraerHuella('BBVA', 'TRANSFER BBVA 00742112 L / NC 0142953528 PAGO').valor).toBe('0142953528');
   expect(extraerHuella('Santander', 'TRANSFER BBVA 00742112 L / 29 0142953528 X')).toBeNull();
 });
+
+// 2026-12-15: BanCoppel pone la fecha + un dígito como referencia; queda el texto si distingue a alguien.
+test('BBVA SPEI con referencia-fecha: rastro por banco de origen + texto distintivo', () => {
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANCOPPEL / 0165044898 137 1512260Material Vicaf'))
+    .toEqual({ tipo: 'referencia', valor: 'BANCOPPEL MATERIAL VICAF', clave: 'SPEI:BANCOPPEL MATERIAL VICAF' });
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANCOPPEL / 0137221441 137 2711261Material VICAF').clave).toBe('SPEI:BANCOPPEL MATERIAL VICAF');
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANCOPPEL / 0137221441 137 2711261pago de material')).toBeNull();
+  expect(extraerHuella('BBVA', 'SPEI RECIBIDOBANORTE / 0164678724 072 0261002pago de material')).toBeNull();
+});
+
+// 2026-12-15: BBVA "SITC… / <número> <NOMBRE> PROMO…" (transferencias en lote de GRUPO CHILI GUAJILI).
+test('BBVA SITC: nombre del ordenante', () => {
+  const h = extraerHuella('BBVA', 'SITC2C1 / 540739606357750 GRUPO CHILI GUAJILI S A PROMO2182246');
+  expect(h).toEqual({ tipo: 'ordenante', valor: 'GRUPO CHILI GUAJILI S A PROMO2182246', clave: 'ORDENANTE:GRUPO CHILI GUAJILI S A PROMO2182246' });
+  expect(extraerHuella('BBVA', 'SITC2CAR4 / 532690367368060 GRUPO CHILI GUAJILI S A PROMO2182246').clave).toBe(h.clave);
+});

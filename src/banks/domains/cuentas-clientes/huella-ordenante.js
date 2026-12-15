@@ -50,6 +50,13 @@ function extraerHuella(banco, concepto) {
     const v = _norm(m[1]);
     if (v.length >= 4) return { tipo: 'emisor', valor: v, clave: `EMISOR:${v}` };
   }
+  // 2026-12-15 (pedido del usuario): BBVA "SITC2C1 / 540739606357750 GRUPO CHILI GUAJILI S A PROMO2182246"
+  // (transferencias en lote, una por nota): después del número viene el nombre de quien paga y su
+  // referencia fija. 348 depósitos así, todos del mismo cliente.
+  if (banco === 'BBVA' && (m = t.match(/^SITC\S* \/ \d{10,20} (.+)$/i))) {
+    const v = _norm(m[1]);
+    if (v.replace(/[^A-Z]/g, '').length >= 4) return { tipo: 'ordenante', valor: v, clave: `ORDENANTE:${v}` };
+  }
   // 2026-12-14 (pedido del usuario): BBVA "SPEI RECIBIDO<BANCO> / <aut> <clave> <referencia 7><concepto>"
   // no trae quién pagó; el rastro (débil) es banco de origen + referencia numérica + concepto que
   // escribe el cliente (suelen repetirlos). Se aprende cuando un depósito así se liga en Bancos.
@@ -58,9 +65,15 @@ function extraerHuella(banco, concepto) {
     const origen = _norm(m[1]) || BANCOS_CLABE[m[2]] || m[2];
     const ref = m[3];
     const texto = _norm(m[4]);
-    // Referencia que es la FECHA del SPEI (BANORTE 0AAMMDD "0261002", BANAMEX 0DDMMAA "0121226"):
-    // la ponen igual a todos los que pagan ese día → no identifica a nadie (2026-12-14, 050501).
-    if (_esFechaRef(ref)) return null;
+    // Referencia que es la FECHA del SPEI (BANORTE 0AAMMDD "0261002", BANAMEX 0DDMMAA "0121226",
+    // BANCOPPEL DDMMAA+dígito "1512260"): la ponen igual a todos los que pagan ese día → no identifica
+    // a nadie (2026-12-14, 050501). Queda solo el texto, si trae una palabra que distinga a quien paga
+    // (2026-12-15, 065447 "Material Vicaf" = FELIPE DE JESUS VICENTE CASTILLO, 7 pagos así).
+    if (_esFechaRef(ref)) {
+      if (!_textoDistintivo(texto)) return null;
+      const v = `${origen} ${texto}`;
+      return { tipo: 'referencia', valor: v, clave: `SPEI:${v}` };
+    }
     const refTrivial = /^0*\d?$/.test(ref);
     if (refTrivial && texto.replace(/\s/g, '').length < 6) return null;
     const v = `${origen} ${ref}${texto ? ` ${texto}` : ''}`;
@@ -69,12 +82,28 @@ function extraerHuella(banco, concepto) {
   return null;
 }
 
-/** ¿La referencia de 7 dígitos es una fecha 0AAMMDD o 0DDMMAA (años 2024–2029)? */
+/** ¿La referencia de 7 dígitos es una fecha 0AAMMDD, 0DDMMAA o DDMMAA+dígito (años 2024–2029)? */
 function _esFechaRef(ref) {
-  const m = String(ref).match(/^0(\d{2})(\d{2})(\d{2})$/);
-  if (!m) return false;
   const ok = (aa, mm, dd) => +aa >= 24 && +aa <= 29 && +mm >= 1 && +mm <= 12 && +dd >= 1 && +dd <= 31;
-  return ok(m[1], m[2], m[3]) || ok(m[3], m[2], m[1]);
+  let m = String(ref).match(/^0(\d{2})(\d{2})(\d{2})$/);
+  if (m && (ok(m[1], m[2], m[3]) || ok(m[3], m[2], m[1]))) return true;
+  // BANCOPPEL (2026-12-15): DDMMAA + un dígito ("1512260", "2711261").
+  m = String(ref).match(/^(\d{2})(\d{2})(\d{2})\d$/);
+  return !!m && ok(m[3], m[2], m[1]);
+}
+
+// Palabras que escribe cualquiera: solas no distinguen a quien paga.
+const PALABRAS_GENERICAS = new Set(('PAGO PAGOS PAG FACTURA FACTURAS FACT FACTS FAC MATERIAL MATERIALES MATERIA ELECTRICO '
+  + 'ELECTRICOS ELECTRICA COMPRA COMPRAS ABONO ABONOS NOTA NOTAS COTIZACION COT TRANSFERENCIA TRANSF SPEI ENVIO VARIOS '
+  + 'VARIAS PEDIDO REMISION TUBERIA PLOMERIA CLIENTE MERCANCIA PRODUCTO PRODUCTOS SERVICIO DEPOSITO CUENTA PARA '
+  + 'CON DEL LOS LAS UNA OBRA FOLIO TICKET VENTA RESTO SALDO TOTAL ANTICIPO LIQUIDACION FINIQUITO GRACIAS '
+  // El nombre de la propia empresa y los textos que pone el banco cuando no hay concepto.
+  + 'CAR COMERCIALIZADORA COMERCIALIZ TUBOS CONEXIONES TUBO INFORMACION INFORMACI INFORMADO DATO DATOS '
+  + 'INTERBANCARIO INTERBANCARIA TERMINACION CABLE CONCEPTO REFERENCIA').split(' '));
+
+/** ¿El texto trae alguna palabra (4+ letras) que no sea genérica? ("MATERIAL VICAF" sí, "PAGO DE MATERIAL" no). */
+function _textoDistintivo(texto) {
+  return String(texto ?? '').split(' ').some(p => /^[A-Z]{4,}$/.test(p) && !PALABRAS_GENERICAS.has(p));
 }
 
 // Plataformas / agregadores: el mismo concepto lo usan muchos clientes.

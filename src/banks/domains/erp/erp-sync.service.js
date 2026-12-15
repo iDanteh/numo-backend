@@ -585,6 +585,59 @@ async function obtenerCuentaTicket({ rfc, serie, folio, fechaCreacion }) {
   return info;
 }
 
+/**
+ * UNA cuenta de Kore por serie y folio cuando no se sabe el día (2026-12-15, Cuentas y clientes:
+ * "pago nota A0261005401" en el concepto del depósito). El folio dice año y mes (26 10 …): se busca
+ * en ese mes y, si no está, el día 1 del siguiente (desfase de fin de mes del reloj de Kore).
+ * Una sola llamada por rango (sin la verificación cruzada de las descargas masivas). Kore no
+ * devuelve las ya liquidadas: null. Lanza si Kore no responde (el llamador decide).
+ */
+async function obtenerCuentaPorSerieFolio({ serie, folio }) {
+  const s = String(serie ?? '').trim().toUpperCase();
+  const f = String(folio ?? '').trim();
+  const m = /^(\d{2})(\d{2})\d+$/.exec(f);
+  if (!s || !m || Number(m[2]) < 1 || Number(m[2]) > 12) return null;
+  const anio = 2000 + Number(m[1]);
+  const mes = Number(m[2]);
+  const rangos = [
+    { fechaDesde: new Date(Date.UTC(anio, mes - 1, 1)).toISOString(), fechaHasta: new Date(Date.UTC(anio, mes, 0, 23, 59, 59)).toISOString() },
+    { fechaDesde: new Date(Date.UTC(anio, mes, 1)).toISOString(), fechaHasta: new Date(Date.UTC(anio, mes, 1, 23, 59, 59)).toISOString() },
+  ];
+  for (const rango of rangos) {
+    let response;
+    const inicio = Date.now();
+    for (let intento = 1; ; intento++) {
+      try {
+        response = await axios.get(`${await _cuentasPendientesUrl()}/cuentas-pendientes`, {
+          params: { ...rango, serieExterna: s, folioExterno: f },
+          headers: { Authorization: `Bearer ${await _token()}` },
+          timeout: 20000,
+        });
+        break;
+      } catch (axErr) {
+        if (axErr.response?.status !== 429 || intento >= MAX_INTENTOS_429) throw axErr;
+        const match = /retry after:\s*([\d.]+)/i.exec(String(axErr.response?.data?.Data ?? ''));
+        await new Promise(r => setTimeout(r, Math.min((match ? Number(match[1]) : 10) + 1, 60) * 1000));
+      }
+    }
+    _registrarLlamadaErp('/cuentas-pendientes (nota por folio)', Date.now() - inicio);
+    const cuenta = (response.data?.Data?.cuentas ?? [])
+      .find(c => String(c.serieExterna).trim().toUpperCase() === s && String(c.folioExterno).trim() === f);
+    if (cuenta) {
+      return {
+        nombre:               (cuenta.nombrePersona ?? '').trim() || null,
+        personaId:            cuenta.personaId != null ? String(cuenta.personaId) : null,
+        tipoPago:             cuenta.tipoPago ?? null,
+        nombreTipoMovimiento: cuenta.nombreTipoMovimiento ? String(cuenta.nombreTipoMovimiento).trim().toUpperCase() : null,
+        saldoActual:          Number(cuenta.saldoActual),
+        factura:              cuenta.serieFactura ? `${cuenta.serieFactura}-${cuenta.folioFactura ?? ''}` : null,
+        liquidadaEl:          _liquidadaEl(cuenta),
+      };
+    }
+  }
+  return null;
+}
+
 // Cuándo quedó en saldo 0 la cuenta (2026-10-30, reporte "Por facturar"):
 // fecha del último movimiento que la llevó de un saldo a 0 — p. ej. el RET
 // del 30-oct de A0-260902996 (depósito 053049 del 15-oct). null si debe algo.
@@ -635,7 +688,7 @@ async function obtenerNombrePersonaTicket(params) {
 }
 
 module.exports = {
-  sincronizarCuentasPendientes, obtenerDesglosesCobroAlmacen, obtenerDesglosesCobroPorFactura, obtenerSaldosFavor, obtenerNombrePersonaTicket, obtenerCuentaTicket,
+  sincronizarCuentasPendientes, obtenerDesglosesCobroAlmacen, obtenerDesglosesCobroPorFactura, obtenerSaldosFavor, obtenerNombrePersonaTicket, obtenerCuentaTicket, obtenerCuentaPorSerieFolio,
   obtenerDesglosesCobroAlmacenPorCentro, obtenerSaldosFavorPorCentro,
   obtenerDesglosesSalidasCajaPorAlmacen,
 };

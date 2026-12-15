@@ -20,10 +20,10 @@ const upload = multer({
 const router = express.Router();
 const PERM = 'reportes:cuentas-clientes';
 
-// GET /api/cuentas-clientes/cuentas?q=&tipo= — cuentas / CLABEs / emisores y sus clientes
+// GET /api/cuentas-clientes/cuentas?q=&tipo=&pagina=&limite= — cuentas / CLABEs / emisores y sus clientes
 router.get('/cuentas', authenticate, permit(PERM), asyncHandler(async (req, res) => {
-  const { q, tipo, limite } = req.query;
-  res.json(await service.listar({ q, tipo, limite }));
+  const { q, tipo, limite, pagina } = req.query;
+  res.json(await service.listar({ q, tipo, limite, pagina }));
 }));
 
 // GET /api/cuentas-clientes/sugerencias?banco= — no identificados con cliente probable

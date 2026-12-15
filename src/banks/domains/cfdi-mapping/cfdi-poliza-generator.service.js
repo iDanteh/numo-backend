@@ -6359,7 +6359,20 @@ function _userLabel(user) {
 const _generacionesEnCurso = new Set();
 
 function _claveGeneracion({ rfc, tipoCfdi, ejercicio, periodo, centroCostoId, fechaInicio, fechaFin }) {
-  return [rfc, tipoCfdi, ejercicio, periodo, centroCostoId ?? 'todas', fechaInicio ?? '', fechaFin ?? ''].join('|');
+  // Normalizada (2026-12-15): número o texto y fechaFin omitida = misma póliza.
+  const t = v => String(v ?? '').trim();
+  return [t(rfc).toUpperCase(), t(tipoCfdi), Number(ejercicio) || t(ejercicio), Number(periodo) || t(periodo),
+    centroCostoId == null || centroCostoId === '' ? 'todas' : t(centroCostoId), t(fechaInicio), t(fechaFin || fechaInicio)].join('|');
+}
+
+const candadoCompartido = require('./poliza-candado');
+
+/** Mensaje cuando la misma póliza ya se está generando (en este u otro proceso). */
+function _mensajeEnCurso(ocupadoPor) {
+  if (!ocupadoPor) return 'Ya se está generando esta póliza (misma sucursal y fecha) — espera a que termine antes de intentar de nuevo.';
+  const hora = new Date(ocupadoPor.desde).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City', hour: '2-digit', minute: '2-digit' });
+  return `Esta póliza (misma sucursal y fecha) ya se está generando${ocupadoPor.usuario ? ` por ${ocupadoPor.usuario}` : ''} desde las ${hora}. `
+    + 'Espera a que termine: aparecerá en la lista de pólizas.';
 }
 
 // Tiempos por fase de la generación (solo log, no cambia la póliza) — para
@@ -6392,8 +6405,18 @@ function _crearMedidorFases() {
 async function generarYGuardar(params) {
   const clave = _claveGeneracion(params);
   if (_generacionesEnCurso.has(clave)) {
-    throw new ConflictError('Ya se está generando esta póliza (misma sucursal y fecha) — espera a que termine antes de intentar de nuevo.');
+    throw new ConflictError(_mensajeEnCurso(null));
   }
+  // Candado compartido entre los procesos del cluster (2026-12-15, REFORMA 14-dic generada 2 veces).
+  // Si Mongo falla, se sigue solo con el de memoria (como antes) para no bloquear la generación.
+  let compartido = null;
+  try {
+    compartido = await candadoCompartido.tomar(clave, params.user ? _userLabel(params.user) : null);
+  } catch (err) {
+    const { logger } = require('../../../shared/utils/logger');
+    logger.warn(`[Poliza] candado compartido no disponible (${err.message}); solo candado en memoria`);
+  }
+  if (compartido && !compartido.soltar) throw new ConflictError(_mensajeEnCurso(compartido.ocupadoPor));
   _generacionesEnCurso.add(clave);
   const medidor = params.tipoCfdi === 'P' ? null : _crearMedidorFases();
   let resultadoLog = 'ok';
@@ -6404,6 +6427,7 @@ async function generarYGuardar(params) {
     throw err;
   } finally {
     _generacionesEnCurso.delete(clave);
+    if (compartido?.soltar) await compartido.soltar();
     if (medidor) {
       const { logger } = require('../../../shared/utils/logger');
       const { tipoCfdi, centroCostoId, fechaInicio, fechaFin } = params;
@@ -6582,8 +6606,11 @@ async function _regenerarPolizaIngresoCore(polizaId, user) {
     centroCostoId: params.centroCostoId, fechaInicio: params.fechaInicio, fechaFin: params.fechaFin,
   });
   if (_generacionesEnCurso.has(clave)) {
-    throw new ConflictError('Ya se está generando esta póliza (misma sucursal y fecha) — espera a que termine antes de intentar de nuevo.');
+    throw new ConflictError(_mensajeEnCurso(null));
   }
+  // Otro proceso del cluster generando la misma póliza: no cancelar la actual (2026-12-15).
+  const enOtro = await candadoCompartido.ocupado(clave).catch(() => null);
+  if (enOtro) throw new ConflictError(_mensajeEnCurso(enOtro));
 
   const uuidsAntes = await _uuidsDePoliza(poliza.id);
   const anterior = {

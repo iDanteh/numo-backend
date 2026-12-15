@@ -6575,7 +6575,41 @@ function _userLabel(user) {
  *
  * Devuelve: { polizaId, totalCfdis, sinRegla, advertencias }
  */
-async function generarYGuardar({ rfc, ejercicio, periodo, tipoPropuesta = 'D', tipoCfdi, centroCostoId, fechaInicio, fechaFin, formaPagoFiltro, user }) {
+// Candado COMPARTIDO entre los procesos del cluster (2026-12-15, pedido del usuario: REFORMA 14-dic se
+// generó dos veces en paralelo — pólizas 2146 y 2147 idénticas). La MISMA póliza (rfc + tipo +
+// ejercicio/periodo + sucursal + rango de fechas) no se genera dos veces a la vez. Las rutas por
+// sucursal / día llaman a esta función, así que el candado las cubre todas. Ver poliza-candado.js.
+const candadoCompartido = require('./poliza-candado');
+
+function _claveGeneracion({ rfc, tipoCfdi, ejercicio, periodo, centroCostoId, fechaInicio, fechaFin }) {
+  const t = v => String(v ?? '').trim();
+  return [t(rfc).toUpperCase(), t(tipoCfdi), Number(ejercicio) || t(ejercicio), Number(periodo) || t(periodo),
+    centroCostoId == null || centroCostoId === '' ? 'todas' : t(centroCostoId), t(fechaInicio), t(fechaFin || fechaInicio)].join('|');
+}
+
+function _mensajeEnCurso(ocupadoPor) {
+  const hora = ocupadoPor?.desde ? new Date(ocupadoPor.desde).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City', hour: '2-digit', minute: '2-digit' }) : null;
+  return `Esta póliza (misma sucursal y fecha) ya se está generando${ocupadoPor?.usuario ? ` por ${ocupadoPor.usuario}` : ''}${hora ? ` desde las ${hora}` : ''}. `
+    + 'Espera a que termine: aparecerá en la lista de pólizas.';
+}
+
+async function generarYGuardar(params) {
+  let compartido = null;
+  try {
+    compartido = await candadoCompartido.tomar(_claveGeneracion(params), params.user ? _userLabel(params.user) : null);
+  } catch (err) {
+    const { logger } = require('../../../shared/utils/logger');
+    logger.warn(`[Poliza] candado compartido no disponible (${err.message}); se genera sin candado`);
+  }
+  if (compartido && !compartido.soltar) throw new ConflictError(_mensajeEnCurso(compartido.ocupadoPor));
+  try {
+    return await _generarYGuardarCore(params);
+  } finally {
+    if (compartido?.soltar) await compartido.soltar();
+  }
+}
+
+async function _generarYGuardarCore({ rfc, ejercicio, periodo, tipoPropuesta = 'D', tipoCfdi, centroCostoId, fechaInicio, fechaFin, formaPagoFiltro, user }) {
   if (!rfc)       throw new BadRequestError('RFC requerido');
   if (!ejercicio) throw new BadRequestError('Ejercicio requerido');
   if (!periodo)   throw new BadRequestError('Periodo requerido');

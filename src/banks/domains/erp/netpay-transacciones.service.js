@@ -26,15 +26,39 @@ const PAGE_SIZE_MAX = 100;
 // transacciones, muy por encima de cualquier volumen real esperado en esta vista.
 const MAX_PAGINAS = 50;
 
+// 429 de Kore (2026-12-15, pedido del usuario: póliza de Ingreso ATZOMPA 14-dic descargada a las
+// 10:25 MX sin el asiento de comisiones NetPay — "too many requests, retry after: 3.65s" y NetPay
+// se omitía). Se espera lo que Kore indica (tope 60 s) y se reintenta hasta 3 veces.
+const REINTENTOS_429 = 3;
+function _esperaPor429(err) {
+  const texto = `${err?.message ?? ''} ${JSON.stringify(err?.response?.data ?? '')}`;
+  if (err?.response?.status !== 429 && !/too many requests/i.test(texto)) return null;
+  const m = texto.match(/retry after:?\s*([\d.]+)\s*s/i);
+  const seg = m ? Number(m[1]) : (Number(err?.response?.headers?.['retry-after']) || 5);
+  return Math.min(60, Math.max(1, seg)) * 1000 + 500;
+}
+async function _conReintento429(fn) {
+  for (let intento = 1; ; intento++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const espera = _esperaPor429(err);
+      if (espera == null || intento > REINTENTOS_429) throw err;
+      console.warn(`[consultarTransaccionesNetpay] 429 de Kore, reintento ${intento}/${REINTENTOS_429} en ${Math.round(espera / 1000)} s`);
+      await new Promise(r => setTimeout(r, espera));
+    }
+  }
+}
+
 async function _traerTodasLasPaginas({ responseCode, almacenes, dateFrom, dateTo, withAccountInfo }) {
   const transacciones = [];
   let page = 1;
   let totalPages = 1;
 
   do {
-    const { raw } = await buscarTransaccionesNetpay({
+    const { raw } = await _conReintento429(() => buscarTransaccionesNetpay({
       responseCode, almacenes, dateFrom, dateTo, withAccountInfo, page, pageSize: PAGE_SIZE_MAX,
-    });
+    }));
     const data = raw?.Data ?? {};
     transacciones.push(...(data.transactions ?? []));
     totalPages = data.totalPages || 1;

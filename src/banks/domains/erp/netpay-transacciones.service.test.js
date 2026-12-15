@@ -154,3 +154,36 @@ describe('paginación de Kore — recorre TODAS las páginas antes de agregar to
     expect(resultado.transacciones.length).toBe(50);
   });
 });
+
+// 2026-12-15 (pedido del usuario, póliza ATZOMPA 14-dic sin asiento de comisiones): un 429 de Kore
+// ("too many requests, retry after: Xs") se reintenta esperando lo indicado; otro error no.
+describe('429 de Kore', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  test('reintenta tras el 429 y regresa las transacciones', async () => {
+    buscarTransaccionesNetpay
+      .mockRejectedValueOnce(new Error('too many requests, retry after: 3.658437001s'))
+      .mockResolvedValueOnce(fakePage([{ ID: 1, amount: 100, commission: 1, almacen: 'E0' }]));
+    const p = consultarTransaccionesNetpay({ almacenes: 'E0' });
+    await jest.advanceTimersByTimeAsync(4200);
+    const r = await p;
+    expect(r.transacciones).toHaveLength(1);
+    expect(buscarTransaccionesNetpay).toHaveBeenCalledTimes(2);
+  });
+
+  test('después de 3 reintentos con 429 se rinde y lanza el error', async () => {
+    buscarTransaccionesNetpay.mockRejectedValue(Object.assign(new Error('Request failed'), { response: { status: 429, headers: { 'retry-after': '1' } } }));
+    const p = consultarTransaccionesNetpay({ almacenes: 'E0' });
+    const espera = expect(p).rejects.toThrow('Request failed');
+    await jest.advanceTimersByTimeAsync(10000);
+    await espera;
+    expect(buscarTransaccionesNetpay).toHaveBeenCalledTimes(4);
+  });
+
+  test('otro error no se reintenta', async () => {
+    buscarTransaccionesNetpay.mockRejectedValue(new Error('No existe la configuración kore.CAJA_BASE_URL'));
+    await expect(consultarTransaccionesNetpay({})).rejects.toThrow('CAJA_BASE_URL');
+    expect(buscarTransaccionesNetpay).toHaveBeenCalledTimes(1);
+  });
+});

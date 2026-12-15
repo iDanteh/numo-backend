@@ -639,9 +639,13 @@ async function construirNetpayInfo(movimientos, fechaFinal) {
     try {
       resultado = await consultarTransaccionesNetpay({ responseCode: '00', almacenes: clave, dateFrom, dateTo, withAccountInfo: true });
     } catch (err) {
+      // 2026-12-15 (pedido del usuario, ATZOMPA 14-dic): antes se omitía NetPay en silencio y la póliza
+      // salía sin el asiento de comisiones; ahora (ya con reintentos por 429) se detiene la descarga.
       const { logger } = require('../../../shared/utils/logger');
-      logger.warn(`[Poliza] NetPay no disponible para ${clave} ${dia}, se omite (Tarjeta sigue en consolidado genérico): ${err.message}`);
-      return;
+      logger.warn(`[Poliza] NetPay no disponible para ${clave} ${dia}, se detiene la descarga: ${err.message}`);
+      throw new ValidationError(`Kore no respondió las ventas con tarjeta (NetPay) de ${centroCostoObj.sucursal || clave} del ${dia} `
+        + `(${/too many requests/i.test(err.message) ? 'demasiadas consultas' : err.message}). Vuelve a descargar la póliza en un par de minutos `
+        + 'para que salga con el asiento de comisiones.');
     }
 
     // Se consumen conforme matchean — nunca se usa el mismo ticket dos veces

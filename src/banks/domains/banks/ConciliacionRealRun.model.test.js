@@ -63,6 +63,18 @@ describe('ConciliacionRealRun schema', () => {
     expect(doc.resumen.fueraDeMes).toBe(0);
   });
 
+  // WARNING de resiliencia (revisión 4R): desglose por capa de match, poblado por
+  // conciliacion-matching.pure.js#calcularMatching junto al resto de `resumen`.
+  test('resumen.porCapa: objeto vacío por default, acepta {[capa]: count} arbitrario', () => {
+    const doc = new ConciliacionRealRun(baseDocData());
+    expect(doc.resumen.porCapa).toEqual({});
+
+    const docConDatos = new ConciliacionRealRun(baseDocData({
+      resumen: { conciliado: 2, porCapa: { '1a': 1, '1f': 1 } },
+    }));
+    expect(docConDatos.resumen.porCapa).toEqual({ '1a': 1, '1f': 1 });
+  });
+
   test('lineas[]: default [], resultado requerido con el enum de 5 resultados', () => {
     const doc = new ConciliacionRealRun(baseDocData());
     expect(doc.lineas).toEqual([]);

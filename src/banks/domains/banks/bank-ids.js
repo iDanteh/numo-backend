@@ -33,6 +33,31 @@ function normalizeAuthNum(val) {
  * @param {string} concepto
  * @returns {{ numeroAutorizacion: string|null, referenciaNumerica: string|null }}
  */
+// Familia de conceptos BBVA donde el token tras '/' es un folio de
+// contrato/programa/terminal FIJO, compartido entre transacciones DISTINTAS —
+// nunca un identificador de transacción real. Nombradas como constantes (en vez
+// de regex inline como antes) para poder derivar CONCEPTO_FOLIO_FIJO_RE de las
+// mismas fuentes sin duplicar los patrones a mano: conciliacion-matching.pure.js
+// necesita el MISMO criterio para decidir elegibilidad de Capa 1f (ver ahí,
+// _sinIdentificadorReal) sobre referenciaNumerica, un campo que bbva.estado-cuenta.js
+// parsea de forma INDEPENDIENTE del "Ref." propio del PDF (RE_REF) y que NUNCA pasa
+// por estas guardas — sin esto, un token como "175092773" (terminal TPV) o "500224"
+// (contrato SICOCO) sigue bloqueando el fallback aunque numeroAutorizacion ya salga
+// null correctamente. Mantenerlas como una sola fuente evita que una guarda nueva
+// agregada acá quede desincronizada de CONCEPTO_FOLIO_FIJO_RE (bug real histórico de
+// este tipo, ver tieneAuthReal en bank-match.predicates.js).
+const FUNDACION_BBVA_MEXIC_RE = /\bFUNDACION\s+BBVA\s+MEXIC/i;
+const TERMINALES_PUNTO_DE_VENTA_RE = /\bTERMINALES\s+PUNTO\s+DE\s+VENTA\b/i;
+const SICOCO_RE = /\bSICOCO\b/i;
+const TARJETAS_BANCARIAS_RE = /\bTARJETAS\s+BANCARIAS\b|\bCONTRATO\s+RECEPCION\s+TARJETAS\b/i;
+
+const CONCEPTO_FOLIO_FIJO_RE = new RegExp(
+  [FUNDACION_BBVA_MEXIC_RE, TERMINALES_PUNTO_DE_VENTA_RE, SICOCO_RE, TARJETAS_BANCARIAS_RE]
+    .map((re) => re.source)
+    .join('|'),
+  'i',
+);
+
 function derivarIdsBBVA(concepto) {
   // Extraer autorización: primer bloque numérico después del '/'
   // Se toma solo la parte numérica inicial del token para evitar que
@@ -85,7 +110,7 @@ function derivarIdsBBVA(concepto) {
   // 2026-10-01 porque ya existía un cargo de $4000 con el mismo token en junio. Mismo
   // guard que el de cuenta enmascarada de arriba: null es más honesto que un "auth"
   // que en realidad es un código de programa compartido entre transacciones distintas.
-  if (/\bFUNDACION\s+BBVA\s+MEXIC/i.test(concepto)) {
+  if (FUNDACION_BBVA_MEXIC_RE.test(concepto)) {
     numeroAutorizacion = null;
   }
 
@@ -98,7 +123,7 @@ function derivarIdsBBVA(concepto) {
   // archivo como "ya existían" y ninguno se insertó, aunque no estaban en la base. Mismo
   // guard que los de arriba: null es más honesto que un "auth" que en realidad identifica
   // la terminal, no la transacción.
-  if (/\bTERMINALES\s+PUNTO\s+DE\s+VENTA\b/i.test(concepto)) {
+  if (TERMINALES_PUNTO_DE_VENTA_RE.test(concepto)) {
     numeroAutorizacion = null;
   }
 
@@ -114,7 +139,7 @@ function derivarIdsBBVA(concepto) {
   // "ya existía" — se perdieron 2 movimientos reales. Mismo guard que los de
   // arriba: null es más honesto que un "auth" que en realidad identifica el
   // contrato, no la transacción.
-  if (/\bSICOCO\b/i.test(concepto)) {
+  if (SICOCO_RE.test(concepto)) {
     numeroAutorizacion = null;
   }
 
@@ -124,7 +149,28 @@ function derivarIdsBBVA(concepto) {
   // El token tras '/' ("005092781") es el número de contrato, no de transacción
   // (confirmado contra BD: mismo token repetido en cargos del mismo contrato).
   // Mismo riesgo de falso positivo en Capa 1b que el guard de SICOCO de arriba.
-  if (/\bTARJETAS\s+BANCARIAS\b|\bCONTRATO\s+RECEPCION\s+TARJETAS\b/i.test(concepto)) {
+  if (TARJETAS_BANCARIAS_RE.test(concepto)) {
+    numeroAutorizacion = null;
+  }
+
+  // Caso real 2026-12-14: "DEPOSITO EN EFECTIVO | Ref. 297677 | Estado de Cuenta |
+  // CENTRALIZADORA DEBITO EMPR C I | PAGINA 11 / 244 | No. Cuenta 0109031014 | No.
+  // Cliente B7022027" — bbva.estado-cuenta.js concatena este bloque de pie de página
+  // al concepto de la PRIMERA línea de cada página nueva (el concepto se mantiene a
+  // través de saltos de página, ver cabecera de ese archivo). El '/' de "PAGINA N /
+  // 244" puede ser el ÚNICO '/' del concepto, así que la extracción genérica de
+  // arriba capturaba "244" (total de páginas de TODO el estado de cuenta, idéntico en
+  // cualquier línea del documento) como si fuera un número de autorización real. Se
+  // compara contra el denominador de "PAGINA N / M" (no solo la presencia del texto)
+  // para no anular un numeroAutorizacion real que haya aparecido ANTES en el mismo
+  // concepto (si el primer '/' es uno real, la extracción de arriba ya lo capturó a
+  // él, no a "244", y la igualdad de abajo no se cumple). Confirmado contra un estado
+  // de cuenta BBVA real de 244 páginas (octubre 2026): 22 depósitos en efectivo
+  // distintos, cada uno primera línea de una página nueva, compartían el mismo
+  // numeroAutorizacion="244" — bloqueaba Capa 1f (fallback orden del día,
+  // conciliacion-matching.pure.js) para los 22.
+  const paginaMatch = concepto.match(/\bPAGINA\s+\d+\s*\/\s*(\d+)\b/i);
+  if (paginaMatch && numeroAutorizacion === paginaMatch[1]) {
     numeroAutorizacion = null;
   }
 
@@ -207,4 +253,5 @@ module.exports = {
   derivarIdsBBVA,
   derivarIdsBanamex,
   normalizeAuthNum,
+  CONCEPTO_FOLIO_FIJO_RE,
 };

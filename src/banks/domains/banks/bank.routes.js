@@ -1272,10 +1272,16 @@ router.post('/conciliacion-real/correr',
       nombre: req.file.originalname,
       sha256: crypto.createHash('sha256').update(req.file.buffer).digest('hex'),
     };
+    // CRITICAL de riesgo (revisión 4R) — mismo patrón que el resto del módulo
+    // (hasOcultoRolesBypass/rolActual): solo banks:admin o
+    // banks:ocultar-roles:bypass ven candidatos ocultos-por-rol para otros roles.
+    const hasAdminAccess = await hasOcultoRolesBypass(req.user);
+    const rolActual = hasAdminAccess ? null : req.user.role;
     const result = await conciliacionRealService.correrConciliacion(
       banco, year, month, lineas,
       { _id: req.user._id, nombre: req.user.nombre },
       archivo,
+      rolActual,
     );
     res.json(result);
   }),
@@ -1311,6 +1317,29 @@ router.post('/conciliacion-real/corridas/:runId/revertir',
   permit('banks:admin'),
   asyncHandler(async (req, res) => {
     res.json(await conciliacionRealService.revertirCorrida(req.params.runId, req.user));
+  }),
+);
+
+// GET /api/banks/conciliacion-real/corridas/:runId/export  — Excel de las líneas
+// NO matcheadas de esta corrida puntual (Solo banco / Ambiguos / Solo Numo).
+// Solo lectura (no sube ni corre nada) — mismo criterio de permiso que
+// /indicadores/reporte: BANKS_READ, NO 'banks:import' (eso es para subir/correr).
+router.get('/conciliacion-real/corridas/:runId/export',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ),
+  asyncHandler(async (req, res) => {
+    // WARNING de resiliencia/legibilidad (revisión 4R): `run` se obtiene UNA sola
+    // vez acá y se pasa completo a exportarNoConciliados() — antes esa función
+    // volvía a buscar el mismo documento (lineas[] puede tener miles de filas)
+    // solo para leerlo de nuevo, duplicando el fetch pesado en cada export.
+    const run = await conciliacionRealService.obtenerCorrida(req.params.runId);
+    // CRITICAL de riesgo (revisión 4R) — mismo patrón que /correr arriba.
+    const hasAdminAccess = await hasOcultoRolesBypass(req.user);
+    const rolActual = hasAdminAccess ? null : req.user.role;
+    const buffer = await conciliacionRealService.exportarNoConciliados(run, rolActual);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Conciliacion-${run.banco}-${run.year}-${run.month}-NoMatcheados.xlsx"`);
+    res.send(Buffer.from(buffer));
   }),
 );
 

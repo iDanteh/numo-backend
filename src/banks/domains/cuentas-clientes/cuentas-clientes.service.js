@@ -319,10 +319,18 @@ function _montoPorAplicar(m) {
  * 'sin_dato' (el concepto no trae quién pagó) o 'sin_historial' (la cuenta nunca
  * se ha ligado a una factura).
  */
-async function sugerencias({ banco, todos = false } = {}) {
+// Qué depósitos entran (2026-12-15, pedido del usuario): los "Por conciliar" de Bancos (status
+// 'reclasificado') tienen su propia pestaña; el cálculo de ventas sugeridas y abrir un depósito usan 'ambos'.
+const STATUS_POR_ESTATUS = {
+  no_identificados: ['no_identificado', 'nuevo'],
+  por_conciliar: ['reclasificado'],
+  ambos: ['no_identificado', 'nuevo', 'reclasificado'],
+};
+
+async function sugerencias({ banco, todos = false, estatus = 'no_identificados' } = {}) {
   const BankMovement = require('../banks/BankMovement.model');
   // 'nuevo' = recién cargado y aún sin identificar (2026-12-10: también se sugiere; son los más recientes).
-  const filtro = { status: { $in: ['no_identificado', 'nuevo'] }, deposito: { $gt: 0 }, isActive: { $ne: false } };
+  const filtro = { status: { $in: STATUS_POR_ESTATUS[estatus] ?? STATUS_POR_ESTATUS.no_identificados }, deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
   const movs = await BankMovement.find(filtro)
     .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.folioFiscal erpLinks.saldoPagado erpLinks.total')
@@ -482,7 +490,7 @@ const _cachePlataforma = new Map();
  * La plataforma deposita la suma de varios días ya sin su comisión, así que no cuadra exacto.
  */
 async function ventasPlataforma(id) {
-  const { depositos } = await sugerencias({ todos: true });
+  const { depositos } = await sugerencias({ todos: true, estatus: 'ambos' });
   const d = depositos.find(x => x.id === String(id));
   const r = d ? await _calcPlataforma(d) : null;
   if (!r) return null;
@@ -972,7 +980,7 @@ function calcularTrasCarga(origen = 'tras cargar estado de cuenta') {
 async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
-  let { depositos } = await sugerencias({});
+  let { depositos } = await sugerencias({ estatus: 'ambos' });
   let plataformas = depositos.filter(d => !d.candidatos.length && d.clase === 'plataforma' && CLIENTE_PLATAFORMA[d.claseDetalle]);
   depositos = depositos.filter(d => d.candidatos.length);
   // Cálculos viejos (antes del 14-dic: sin ventas sugeridas ni "posible anticipo"): se rehacen de
@@ -1017,7 +1025,7 @@ async function _calcularVentas({ soloNuevos }) {
  */
 async function recalcularVentaDeposito(id) {
   const VentaSugerida = require('./VentaSugerida.model');
-  const { depositos } = await sugerencias({ todos: true });
+  const { depositos } = await sugerencias({ todos: true, estatus: 'ambos' });
   const d = depositos.find(x => x.id === String(id));
   if (!d) return null; // ya se identificó
   const liquidacion = _liquidacionLigadas(d);
@@ -1248,7 +1256,8 @@ async function pendientesCliente({ nombre, rfc = null, meses = MESES_PENDIENTES,
 /** Excel: hoja de cuentas → clientes (con los filtros de la pantalla) y hoja de no identificados con sugerencia. */
 async function excel({ q, tipo, banco } = {}) {
   const ExcelJS = require('exceljs');
-  const [ctas, sug] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco })]);
+  const [ctas, sug, sugPc] = await Promise.all([listar({ q, tipo, limite: Infinity }), sugerencias({ banco }),
+    sugerencias({ banco, estatus: 'por_conciliar' })]);
   const ETQ = { cuenta: 'Cuenta BBVA', clabe: 'CLABE', emisor: 'Emisor (Banamex)', referencia: 'Referencia SPEI (BBVA)', netcash: 'Net Cash BBVA' };
   const wb = new ExcelJS.Workbook();
   const MONEDA = '"$"#,##0.00';
@@ -1283,55 +1292,60 @@ async function excel({ q, tipo, banco } = {}) {
   }
   _encabezado(ws1);
 
-  const ws2 = wb.addWorksheet('No identificados sugeridos');
-  ws2.columns = [
-    { header: 'Fecha', key: 'fecha', width: 12, style: { numFmt: FECHA } }, { header: 'Banco', key: 'banco', width: 11 },
-    { header: 'Folio', key: 'folio', width: 14 }, { header: 'Autorización', key: 'aut', width: 14 },
-    { header: 'Depósito', key: 'dep', width: 14, style: { numFmt: MONEDA } }, { header: 'Clase', key: 'clase', width: 22 },
-    { header: 'Tipo', key: 'tipo', width: 16 },
-    { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 30 }, { header: 'Cliente probable', key: 'nombre', width: 42 },
-    { header: 'RFC', key: 'rfc', width: 15 }, { header: '% de los pagos de la cuenta', key: 'part', width: 12 },
-    { header: 'Pagos desde la cuenta', key: 'pagos', width: 10 }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
-    { header: 'Venta sugerida', key: 'venta', width: 40 },
-    { header: 'Cómo cuadra', key: 'como', width: 16 },
-    { header: 'Concepto', key: 'concepto', width: 70 },
-  ];
-  const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago' };
-  const _textoPlataforma = v => {
-    const pl = v.plataforma ?? {};
-    const que = v.cuentas.length ? v.cuentas.map(k => k.remision).join(' + ') : (pl.tramo ? `ventas del ${pl.tramo.desde} al ${pl.tramo.hasta}` : '');
-    return `${que} (comisión ${pl.pct ?? '?'} %)${v.alternativas ? ` · ⚠ +${v.alternativas} opciones` : ''}`;
+  // 2026-12-15: misma hoja para los No identificados y para los Por conciliar de Bancos.
+  const _hojaSugeridos = (nombre, depositos) => {
+    const ws2 = wb.addWorksheet(nombre);
+    ws2.columns = [
+      { header: 'Fecha', key: 'fecha', width: 12, style: { numFmt: FECHA } }, { header: 'Banco', key: 'banco', width: 11 },
+      { header: 'Folio', key: 'folio', width: 14 }, { header: 'Autorización', key: 'aut', width: 14 },
+      { header: 'Depósito', key: 'dep', width: 14, style: { numFmt: MONEDA } }, { header: 'Clase', key: 'clase', width: 22 },
+      { header: 'Tipo', key: 'tipo', width: 16 },
+      { header: 'Cuenta / CLABE / Emisor', key: 'valor', width: 30 }, { header: 'Cliente probable', key: 'nombre', width: 42 },
+      { header: 'RFC', key: 'rfc', width: 15 }, { header: '% de los pagos de la cuenta', key: 'part', width: 12 },
+      { header: 'Pagos desde la cuenta', key: 'pagos', width: 10 }, { header: 'Último pago', key: 'ultimo', width: 12, style: { numFmt: FECHA } },
+      { header: 'Venta sugerida', key: 'venta', width: 40 },
+      { header: 'Cómo cuadra', key: 'como', width: 16 },
+      { header: 'Concepto', key: 'concepto', width: 70 },
+    ];
+    const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago' };
+    const _textoPlataforma = v => {
+      const pl = v.plataforma ?? {};
+      const que = v.cuentas.length ? v.cuentas.map(k => k.remision).join(' + ') : (pl.tramo ? `ventas del ${pl.tramo.desde} al ${pl.tramo.hasta}` : '');
+      return `${que} (comisión ${pl.pct ?? '?'} %)${v.alternativas ? ` · ⚠ +${v.alternativas} opciones` : ''}`;
+    };
+    const CLASE = { variacion: 'Con variación', efectivo: 'Efectivo', plataforma: 'Plataforma', otros: 'Otros (no es cliente)', cliente: 'Cliente' };
+    for (const d of depositos) {
+      const v = d.ventaSugerida;
+      const clase = `${CLASE[d.clase] ?? ''}${d.claseDetalle ? ` · ${d.claseDetalle}` : ''}`;
+      if (!d.candidatos.length) {
+        ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
+          tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : '', valor: d.huella?.valor ?? '', concepto: d.concepto,
+          venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}`
+            : (v?.tipo === 'plataforma' ? _textoPlataforma(v) : '')) });
+        continue;
+      }
+      for (const cl of d.candidatos) {
+        const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
+          tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : (cl.deFolio ? 'Folio en concepto' : cl.deLigado ? 'Ya ligado en Bancos' : ''), valor: d.huella?.valor ?? cl.deFolio ?? cl.deLigado ?? '',
+          nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion != null ? cl.participacion / 100 : null,
+          pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
+          venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')
+            : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ')
+              : (v?.sinPendientes ? 'Posible anticipo' : '')),
+          // 2026-12-14 (pedido del usuario): las aproximadas se llaman solo "Venta sugerida".
+          como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : (v?.aproximadas?.length && v.rfc === cl.rfc ? 'Venta sugerida'
+            : (v?.sinPendientes ? 'Sin cuentas pendientes en Kore' : '')) });
+        row.getCell('part').numFmt = '0.0%';
+        if (v?.tipo && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; }
+        else if (v?.aproximadas?.length && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; }
+        else if (v?.sinPendientes) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBAE6FD' } }; }
+        if (cl.principal) row.getCell('nombre').font = { bold: true };
+      }
+    }
+    _encabezado(ws2);
   };
-  const CLASE = { variacion: 'Con variación', efectivo: 'Efectivo', plataforma: 'Plataforma', otros: 'Otros (no es cliente)', cliente: 'Cliente' };
-  for (const d of sug.depositos) {
-    const v = d.ventaSugerida;
-    const clase = `${CLASE[d.clase] ?? ''}${d.claseDetalle ? ` · ${d.claseDetalle}` : ''}`;
-    if (!d.candidatos.length) {
-      ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
-        tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : '', valor: d.huella?.valor ?? '', concepto: d.concepto,
-        venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}`
-          : (v?.tipo === 'plataforma' ? _textoPlataforma(v) : '')) });
-      continue;
-    }
-    for (const cl of d.candidatos) {
-      const row = ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
-        tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : (cl.deFolio ? 'Folio en concepto' : cl.deLigado ? 'Ya ligado en Bancos' : ''), valor: d.huella?.valor ?? cl.deFolio ?? cl.deLigado ?? '',
-        nombre: cl.nombre, rfc: cl.rfc, part: cl.participacion != null ? cl.participacion / 100 : null,
-        pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
-        venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')
-          : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ')
-            : (v?.sinPendientes ? 'Posible anticipo' : '')),
-        // 2026-12-14 (pedido del usuario): las aproximadas se llaman solo "Venta sugerida".
-        como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : (v?.aproximadas?.length && v.rfc === cl.rfc ? 'Venta sugerida'
-          : (v?.sinPendientes ? 'Sin cuentas pendientes en Kore' : '')) });
-      row.getCell('part').numFmt = '0.0%';
-      if (v?.tipo && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; }
-      else if (v?.aproximadas?.length && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; }
-      else if (v?.sinPendientes) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBAE6FD' } }; }
-      if (cl.principal) row.getCell('nombre').font = { bold: true };
-    }
-  }
-  _encabezado(ws2);
+  _hojaSugeridos('No identificados sugeridos', sug.depositos);
+  _hojaSugeridos('Por conciliar', sugPc.depositos);
 
   const hoy = new Date().toISOString().slice(0, 10);
   return { buffer: await wb.xlsx.writeBuffer(), filename: `cuentas-y-clientes-${hoy}.xlsx` };

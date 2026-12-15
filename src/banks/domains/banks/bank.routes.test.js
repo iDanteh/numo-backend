@@ -25,6 +25,18 @@ jest.mock('../../shared/middleware/auth.real', () => ({
     }
     next();
   },
+  // permitAny (addendum solicitud-cobro-numo-shopify) — requerido solo porque este archivo
+  // termina cargando erp.routes.js (bank.routes.js lo requiere); ninguna ruta de ESTE test
+  // ejercita permitAny directamente, así que basta con el mismo header x-test-permissions en
+  // modo OR para no divergir del resto del mock.
+  permitAny: (...perms) => (req, res, next) => {
+    const granted = JSON.parse(req.headers['x-test-permissions'] || '[]');
+    const ok = perms.some(p => granted.includes(p));
+    if (!ok) {
+      return res.status(403).json({ error: 'Permisos insuficientes para esta acción.', required: perms });
+    }
+    next();
+  },
 }));
 
 // CFDI (dominio visor) mockeado — límite de I/O real de este endpoint. El mock

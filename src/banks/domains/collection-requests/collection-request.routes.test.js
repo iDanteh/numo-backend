@@ -84,6 +84,17 @@ jest.mock('../../shared/middleware/auth.real', () => ({
     }
     next();
   },
+  // permitAny (addendum solicitud-cobro-numo-shopify) — requerido solo porque este archivo
+  // automockea erp.routes.js (jest.mock('../erp/erp.routes') más abajo necesita cargar el
+  // módulo real para derivar el automock); mismo header x-test-permissions, OR.
+  permitAny: (...perms) => (req, res, next) => {
+    const granted = JSON.parse(req.headers['x-test-permissions'] || '[]');
+    const ok = perms.some(p => granted.includes(p));
+    if (!ok) {
+      return res.status(403).json({ error: 'Permisos insuficientes para esta acción.', required: perms });
+    }
+    next();
+  },
 }));
 
 const express = require('express');

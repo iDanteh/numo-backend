@@ -29,6 +29,21 @@ describe('isBBVAPseudoAuth / authMatch / buildSoftEnrich (movidas verbatim)', ()
     expect(isBBVAPseudoAuth('BBVA', '1234567')).toBe(false);
   });
 
+  test('isBBVAPseudoAuth: token puramente numérico de 1-2 dígitos es pseudo-auth (fragmento de corte, no folio real)', () => {
+    // Caso real confirmado contra producción (2026-12-15): "TRANSFER BBVA 00742112 L /
+    // 29 0142953528 MAB0101138L5 FACTURA ..." — el extractor genérico (primer token tras
+    // '/') agarra "29", un fragmento de 2 dígitos que precede al verdadero número de
+    // rastreo de 10 dígitos. En TODA la base BBVA (37k+ docs) el mínimo real confirmado
+    // de un numeroAutorizacion genuino es 4 dígitos — ningún caso legítimo de 1-3
+    // dígitos existe. Sin este guard, "29" colisiona en Capa 1b del dedup (banco+auth+
+    // monto, sin ventana de fecha) entre transacciones TRANSFER BBVA distintas que
+    // comparten monto — mismo riesgo ya corregido para BMRCASH/SICOCO/TPV.
+    expect(isBBVAPseudoAuth('BBVA', '29')).toBe(true);
+    expect(isBBVAPseudoAuth('BBVA', '5')).toBe(true);
+    // No debe afectar auth reales de 4+ dígitos (el mínimo real observado)
+    expect(isBBVAPseudoAuth('BBVA', '1234')).toBe(false);
+  });
+
   test('authMatch compara numérico ignorando ceros iniciales y alfanumérico exacto', () => {
     expect(authMatch('0067446012', '67446012')).toBe(true);
     expect(authMatch('ALPHA', 'ALPHA')).toBe(true);
@@ -176,6 +191,99 @@ describe('matchPorReferencia (Capa 1c)', () => {
     const inc = { banco: 'Banamex', referenciaNumerica: '12345', deposito: 100 };
     const ex  = { banco: 'Banamex', referenciaNumerica: '12345', deposito: 999 };
     expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
+});
+
+describe('matchPorReferencia (Capa 1c) — cruce específico BBVA: Ref. real en numeroAutorizacion', () => {
+  // Diagnóstico confirmado: el import histórico por Excel de BBVA guardó el
+  // valor real de la columna "Ref." del estado de cuenta en `numeroAutorizacion`
+  // (no en `referenciaNumerica`). El parser PDF real (bbva.estado-cuenta.js)
+  // extrae ese mismo valor de "Ref." pero lo coloca en `referenciaNumerica`.
+  // Sin este cruce, estos pares nunca matchean por Capa 1c (0% medido contra
+  // un estado de cuenta real; con el cruce: 77.6%, 2917/3760).
+
+  test('BBVA: inc.referenciaNumerica === ex.numeroAutorizacion (ex sin referenciaNumerica), mismo monto -> match', () => {
+    const inc = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const ex  = { banco: 'BBVA', referenciaNumerica: null, numeroAutorizacion: '0154927272', deposito: 1000 };
+    expect(matchPorReferencia(inc, ex)).toBe(true);
+  });
+
+  test('distinto banco (uno BBVA, otro no) -> no match aunque los valores crudos coincidirían', () => {
+    const inc = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const ex  = { banco: 'Banamex', referenciaNumerica: null, numeroAutorizacion: '154927272', deposito: 1000 };
+    expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
+
+  test('monto distinto -> no match', () => {
+    const inc = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const ex  = { banco: 'BBVA', referenciaNumerica: null, numeroAutorizacion: '154927272', deposito: 9999 };
+    expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
+
+  test('ex.numeroAutorizacion es pseudo-auth BBVA (BNET) -> no cruza (no es identificador real)', () => {
+    const inc = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const ex  = { banco: 'BBVA', referenciaNumerica: null, numeroAutorizacion: 'BNET', deposito: 1000 };
+    expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
+
+  test('ambos bancos Banamex (no BBVA) con los mismos valores crudos -> la rama de cruce NO se activa', () => {
+    const inc = { banco: 'Banamex', referenciaNumerica: '154927272', deposito: 1000 };
+    const ex  = { banco: 'Banamex', referenciaNumerica: null, numeroAutorizacion: '154927272', deposito: 1000 };
+    expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
+
+  // BUG CRITICAL 1 (revisión 4R, falso positivo confirmado): la rama de cruce
+  // BBVA arriba solo debe aplicar a `ex` LEGACY que nunca tuvo su propio campo
+  // "Ref." real (ex.referenciaNumerica vacío). Sin ese guard, un `ex` que SÍ
+  // tiene su propia referenciaNumerica real (pero DISTINTA de la de `inc`)
+  // igual matcheaba si su numeroAutorizacion coincidía por casualidad con
+  // inc.referenciaNumerica -- dos transacciones DISTINTAS tratadas como la misma.
+  test('REGRESIÓN: ex con su propia referenciaNumerica real y DISTINTA de inc, pero ex.numeroAutorizacion coincide por casualidad con inc.referenciaNumerica -> NO debe matchear', () => {
+    const inc = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const ex  = { banco: 'BBVA', referenciaNumerica: '999999999', numeroAutorizacion: '154927272', deposito: 1000 };
+    expect(matchPorReferencia(inc, ex)).toBe(false);
+  });
+
+  test('REGRESIÓN: en un lote con 2+ candidatos, solo el candidato con la MISMA referenciaNumerica real debe matchear; el que coincide por casualidad en numeroAutorizacion no debe colar como duplicado', () => {
+    const inc = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const exCorrecto = { banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 }; // mismo movimiento real
+    const exFalsoPositivo = { banco: 'BBVA', referenciaNumerica: '888888888', numeroAutorizacion: '154927272', deposito: 1000 }; // movimiento DISTINTO
+    expect(matchPorReferencia(inc, exCorrecto)).toBe(true);
+    expect(matchPorReferencia(inc, exFalsoPositivo)).toBe(false);
+  });
+});
+
+describe('Integración ligera — call site de bank.service.js (~línea 907, dedup de import en vivo)', () => {
+  // Documenta que el cruce BBVA agregado arriba es intencionalmente INALCANZABLE
+  // en el dedup de import en vivo (bank.service.js#importFile(), Capa 1c): el
+  // query a Mongo que construye los candidatos (`refConditions`, ~líneas 889-897)
+  // filtra exclusivamente por `referenciaNumerica` del lado existente, y el loop
+  // que lo consume tiene además un guard explícito (~línea 902:
+  // `if (!existing.referenciaNumerica) continue;`). No se mockea Mongo completo
+  // (no existe un harness para eso en este módulo): se replica la condición de
+  // filtrado real, mismo patrón ya usado en bank.service.isBBVAPseudoAuth.test.js
+  // para probar lógica inline de importFile sin extraerla a una función propia.
+  function existingSeriaCandidato(existing, refNumMovs) {
+    if (!existing.referenciaNumerica) return false; // Mongo $regex/igualdad nunca matchea null
+    const uniqueRefNums = [...new Set(refNumMovs.map((m) => m.referenciaNumerica))];
+    return uniqueRefNums.some((n) =>
+      /^\d+$/.test(n)
+        ? new RegExp(`^0*${n}$`).test(existing.referenciaNumerica)
+        : existing.referenciaNumerica === n,
+    );
+  }
+
+  test('BBVA: existente con Ref. real en numeroAutorizacion (sin referenciaNumerica) nunca es candidato del query -> comportamiento del import en vivo SIN CAMBIOS', () => {
+    const incoming = { hash: 'h1', banco: 'BBVA', referenciaNumerica: '154927272', deposito: 1000 };
+    const existing = { banco: 'BBVA', referenciaNumerica: null, numeroAutorizacion: '0154927272', deposito: 1000 };
+
+    // 1. El query de Mongo (refConditions) jamás traería a `existing` como candidato.
+    expect(existingSeriaCandidato(existing, [incoming])).toBe(false);
+
+    // 2. matchPorReferencia en sí SÍ detecta el match (por diseño: beneficia a
+    //    conciliacion-real.service.js, que fetchea candidatos sin este filtro
+    //    de campo — ver evaluarCandidato()/conciliacion-real.service.js).
+    expect(matchPorReferencia(incoming, existing)).toBe(true);
   });
 });
 

@@ -66,6 +66,33 @@ describe('derivarIdsBBVA', () => {
     expect(b).toBeNull();
   });
 
+  test('guard PAGINA N / M (boilerplate de pie de página en salto de página): numeroAutorizacion sale null', () => {
+    // Diagnóstico real (Conciliacion-BBVA-2026-10-NoMatcheados.xlsx, octubre 2026):
+    // bbva.estado-cuenta.js concatena el texto de pie de página "Estado de Cuenta |
+    // CENTRALIZADORA DEBITO EMPR C I | PAGINA N / 244 | No. Cuenta... | No. Cliente..."
+    // al concepto de la primera línea de cada página nueva. El '/' de "PAGINA N / 244"
+    // es el ÚNICO '/' del concepto en estos casos, así que la extracción genérica de
+    // arriba capturaba "244" (total de páginas del documento, fijo para TODO el
+    // estado de cuenta) como si fuera un número de autorización real — 22 depósitos
+    // en efectivo distintos (cada uno primera línea de una página nueva) quedaban con
+    // el mismo numeroAutorizacion="244" idéntico, bloqueando Capa 1f
+    // (conciliacion-matching.pure.js) para todos ellos.
+    const { numeroAutorizacion } = derivarIdsBBVA(
+      'DEPOSITO EN EFECTIVO | Ref. 297677 | Estado de Cuenta | CENTRALIZADORA DEBITO EMPR C I | PAGINA 11 / 244 | No. Cuenta 0109031014 | No. Cliente B7022027',
+    );
+    expect(numeroAutorizacion).toBeNull();
+  });
+
+  test('guard PAGINA N / M no anula un numeroAutorizacion real que aparece ANTES en el concepto', () => {
+    // El guard compara el valor YA EXTRAÍDO contra el denominador de "PAGINA N / M",
+    // no la sola presencia del texto — si el primer '/' del concepto es uno real
+    // (auth genuina antes del bloque de pie de página), el guard no debe tocarlo.
+    const { numeroAutorizacion } = derivarIdsBBVA(
+      'SPEI RECIBIDO / 1234567 PAGINA 11 / 244 Estado de Cuenta',
+    );
+    expect(numeroAutorizacion).toBe('1234567');
+  });
+
   test('referenciaNumerica: clave de rastreo SPEI tras "COMPENSACION DE" (MORA SPEI NORMABANXICO)', () => {
     const { referenciaNumerica } = derivarIdsBBVA(
       'MORA SPEI NORMABANXICO / COMPENSACION DE 8846APR1202605085280762645',

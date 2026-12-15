@@ -24,7 +24,10 @@
 // orden de pasadas, mismos predicados (bank-match.predicates.js#evaluarCandidato,
 // erp-cuadre.util.js#erpDiferencia), mismo criterio de ambigüedad.
 
-const { evaluarCandidato } = require('./bank-match.predicates');
+const {
+  evaluarCandidato, tieneAuthReal, BNET_RE, DEPOSITO_EFECTIVO_RE, MATCH_LAYER,
+} = require('./bank-match.predicates');
+const { CONCEPTO_FOLIO_FIJO_RE } = require('./bank-ids');
 const { erpDiferencia } = require('./erp-cuadre.util');
 
 /**
@@ -71,6 +74,175 @@ function _snapshotLinea(linea, resultado, movementIds, capa, diferencia) {
     capa,
     diferencia,
   };
+}
+
+// ── Capa 1f (fallback "orden del día") ──────────────────────────────────────
+//
+// Para BBVA, el saldo del PDF se propaga desde el último movimiento del día
+// hacia atrás (estado-cuenta-pdf/bbva.estado-cuenta.js#_propagarSaldoDiario,
+// porque BBVA solo imprime saldo en la última línea de cada día): un día con
+// 2+ movimientos reales queda con el MISMO saldo repetido en todos menos el
+// último, lo que rompe matchSoft/matchCrossDate (Capa 1d/1e) para cualquier
+// línea de ese día que además no traiga numeroAutorizacion/referenciaNumerica/
+// BNET real — conclusión operativa confirmada contra un estado de cuenta BBVA
+// real (cifras puntuales en Engram/memoria del proyecto, no acá): un día con
+// 2+ movimientos sin último-del-día rompe 1d/1e para las líneas sin
+// identificador real, aunque la mayoría ya matchea por identificador real
+// pese al mismo bug de saldo.
+//
+// Reconstruir el saldo real por aritmética inversa (saldo de cierre conocido
+// menos los movimientos posteriores del día) se probó contra un PDF real y se
+// DESCARTÓ: funciona para SALDO OPERACIÓN (28/28 cruces de día validados) pero
+// NO para SALDO LIQUIDACIÓN (solo 3/28, la columna que de hecho usa este
+// matching, con diferencias de hasta ~$1.79M) — BBVA desacopla fecha de
+// operación de fecha de liquidación por transacción, así que ninguna fórmula
+// de reconstrucción hacia atrás es confiable para `saldo`.
+//
+// Última red: agrupar por (día calendario, depósito/retiro, monto) y emparejar
+// por ORDEN de aparición (idx de la línea, folio del candidato) únicamente
+// cuando la cantidad de líneas sin identificador y candidatos sin reclamar de
+// ese grupo coincide exactamente 1 a 1. Si no coincide, NO se adivina: se
+// marca 'ambiguo' para revisión manual (misma representación que ya usa el
+// Pass 3 de arriba para ambigüedad — marcarAmbiguo, no un resultado nuevo).
+//
+// Ancla de día: tanto bank.parser.js#normalizeExcelDate (import Excel) como
+// estado-cuenta-pdf/bbva.estado-cuenta.js (`new Date(Date.UTC(anio, mes-1,
+// dia, 12))`) anclan `fecha` a las 12:00:00.000 UTC del día calendario — NO a
+// medianoche CDMX/6:00 UTC como el rango de mes de
+// conciliacion-real.service.js#_rangoAnioMesMexico (ese anclaje a 6:00 UTC es
+// correcto ahí porque solo delimita un rango, nunca agrupa por día exacto).
+// Por eso la clave de día de abajo usa los componentes UTC de `fecha`
+// directamente (getUTCFullYear/Month/Date) en vez de un offset horario: se
+// verificó contra el código real de ambos parsers antes de asumir la fórmula
+// de _rangoAnioMesMexico, que NO aplica acá.
+
+// Renombrada de _esFaltaSinIdentificador (WARNING de legibilidad, revisión 4R):
+// el nombre anterior sugería que esta función también verificaba
+// `resultado==='falta'` — ese chequeo vive (y se queda) en el caller, acá solo
+// se decide si la línea carece de un identificador real (auth/referencia/BNET).
+//
+// Excepción DEPOSITO EN EFECTIVO (diagnóstico real, ver DEPOSITO_EFECTIVO_RE en
+// bank-match.predicates.js): la "Ref." que BBVA imprime para estos depósitos es
+// un slip de caja que Numo nunca puede capturar, así que `referenciaNumerica`
+// truthy en ESTA línea no significa "tiene identificador real" — significa
+// "el banco trae un dato que del lado Numo nunca va a existir". Se chequea
+// ANTES del `if (linea.referenciaNumerica)` de abajo para que ese dato no
+// descalifique al depósito del fallback.
+//
+// Excepción CONCEPTO_FOLIO_FIJO_RE (diagnóstico real, generalización del caso
+// anterior, ver bank-ids.js): TERMINALES PUNTO DE VENTA, SICOCO, TARJETAS
+// BANCARIAS y FUNDACION BBVA MEXIC ya están reconocidos ahí como "el token
+// tras '/' es un folio de contrato/terminal fijo, no transaccional" para
+// numeroAutorizacion — pero referenciaNumerica se parsea aparte (RE_REF en
+// bbva.estado-cuenta.js) y nunca pasaba por esa guarda. Confirmado contra un
+// estado de cuenta BBVA real (octubre 2026, tras el fix de depósitos en
+// efectivo): 56/57 movimientos que deberían matchear y no matcheaban eran
+// TERMINALES PUNTO DE VENTA bloqueados por esta misma causa.
+function _sinIdentificadorReal(linea) {
+  if (tieneAuthReal(linea.banco, linea.numeroAutorizacion)) return false;
+  if (
+    linea.banco === 'BBVA' &&
+    (DEPOSITO_EFECTIVO_RE.test(linea.concepto || '') || CONCEPTO_FOLIO_FIJO_RE.test(linea.concepto || ''))
+  ) return true;
+  if (linea.referenciaNumerica) return false;
+  if (linea.banco === 'BBVA' && BNET_RE.test(linea.concepto || '')) return false;
+  return true;
+}
+
+function _folioNum(cand) {
+  if (cand.folio == null) return null;
+  const n = parseInt(cand.folio, 10);
+  return Number.isNaN(n) ? null : n;
+}
+
+function _claveDia(fecha) {
+  return fecha.getUTCFullYear() * 10000 + (fecha.getUTCMonth() + 1) * 100 + fecha.getUTCDate();
+}
+
+function _claveBucket(fecha, deposito, retiro) {
+  const tipo = (deposito ?? 0) > 0 ? 'deposito' : 'retiro';
+  const monto = tipo === 'deposito' ? (deposito ?? 0) : (retiro ?? 0);
+  return `${_claveDia(fecha)}|${tipo}|${Math.round(monto * 100)}`;
+}
+
+/**
+ * Capa 1f (fallback "orden del día") — ver el comentario de cabecera de esta
+ * sección para el diagnóstico completo. Extraída de calcularMatching (WARNING
+ * de legibilidad, revisión 4R: antes vivía inline dentro de calcularMatching)
+ * para poder testearla en aislamiento. Muta `lineasFinal` (in place, por
+ * posición) y `movUpdates`/`resumen` — mismo patrón de mutación por closure
+ * que ya usa Pass 3 de calcularMatching vía `marcarAmbiguo` — no devuelve
+ * nada nuevo que el caller no tenga ya por referencia.
+ *
+ * @param {Array} lineasProcesadas - líneas con `.fecha`/`.dentroDeMes` ya resueltos.
+ * @param {Array} lineasFinal - snapshots ya emitidos por Pass 3, 1:1 por posición.
+ * @param {Array} candidatos - BankMovement candidatos (`.lean()`).
+ * @param {Map<string, object>} movUpdates - acumulador de conciliacionReal por candId (mutado).
+ * @param {{conciliado:number, diferencia:number, ambiguo:number, falta:number}} resumen - contador mutable.
+ * @param {{$gte:Date, $lt:Date}} rangoMesDates
+ * @param {string} runId
+ * @param {Date} now
+ * @param {(cand:object, lineaIdx:number) => void} marcarAmbiguo
+ */
+function _aplicarFallbackOrdenDia({
+  lineasProcesadas, lineasFinal, candidatos, movUpdates, resumen, rangoMesDates, runId, now, marcarAmbiguo,
+}) {
+  const faltaPorBucket = new Map(); // bucketKey -> [{pos, linea}, ...]
+  lineasProcesadas.forEach((linea, pos) => {
+    if (!linea.dentroDeMes || !linea.fecha) return;
+    if (lineasFinal[pos].resultado !== 'falta') return;
+    if (!_sinIdentificadorReal(linea)) return;
+    const key = _claveBucket(linea.fecha, linea.deposito, linea.retiro);
+    if (!faltaPorBucket.has(key)) faltaPorBucket.set(key, []);
+    faltaPorBucket.get(key).push({ pos, linea });
+  });
+
+  if (faltaPorBucket.size === 0) return;
+
+  const candPorBucket = new Map(); // bucketKey -> [{cand, folioNum}, ...]
+  for (const cand of candidatos) {
+    if (movUpdates.has(String(cand._id))) continue;
+    if (!(cand.fecha >= rangoMesDates.$gte && cand.fecha < rangoMesDates.$lt)) continue;
+    const folioNum = _folioNum(cand);
+    if (folioNum == null) continue; // sin folio numérico: no participa del fallback
+    const key = _claveBucket(cand.fecha, cand.deposito, cand.retiro);
+    if (!faltaPorBucket.has(key)) continue; // nadie espera este bucket
+    if (!candPorBucket.has(key)) candPorBucket.set(key, []);
+    candPorBucket.get(key).push({ cand, folioNum });
+  }
+
+  for (const [key, entradas] of faltaPorBucket) {
+    const candEntradas = candPorBucket.get(key) || [];
+    if (candEntradas.length === 0) continue; // sin candidatos: 'falta' queda intacto
+
+    const lineasOrdenadas = [...entradas].sort((a, b) => a.linea.idx - b.linea.idx);
+    const candsOrdenados = [...candEntradas]
+      .sort((a, b) => a.folioNum - b.folioNum)
+      .map((e) => e.cand);
+
+    if (lineasOrdenadas.length === candsOrdenados.length) {
+      // Conteo 1 a 1: emparejar por orden de aparición.
+      lineasOrdenadas.forEach(({ pos, linea }, i) => {
+        const cand = candsOrdenados[i];
+        const candId = String(cand._id);
+        const { resultado, conciliado, diferencia } = _clasificarCandidato(cand);
+        resumen.falta--;
+        resumen[resultado]++;
+        lineasFinal[pos] = _snapshotLinea(linea, resultado, [cand._id], MATCH_LAYER.ORDEN_DIA, diferencia);
+        movUpdates.set(candId, {
+          estado: resultado, conciliado, conciliadoEn: conciliado ? now : null, runId, capa: MATCH_LAYER.ORDEN_DIA, diferencia, lineaIdx: [linea.idx],
+        });
+      });
+    } else {
+      // Conteo no coincide: ambigüedad real, no se adivina el orden.
+      for (const { pos, linea } of lineasOrdenadas) {
+        resumen.falta--;
+        resumen.ambiguo++;
+        lineasFinal[pos] = _snapshotLinea(linea, 'ambiguo', candsOrdenados.map((c) => c._id), null, null);
+        for (const cand of candsOrdenados) marcarAmbiguo(cand, linea.idx);
+      }
+    }
+  }
 }
 
 /**
@@ -195,6 +367,16 @@ function calcularMatching({
     });
   }
 
+  // Pass 4 (Capa 1f, fallback "orden del día" — ver comentario de cabecera de
+  // esta sección para el diagnóstico completo), extraída a
+  // _aplicarFallbackOrdenDia (WARNING de legibilidad, revisión 4R). lineasFinal[pos]
+  // corresponde 1:1 a lineasProcesadas[pos] (Pass 3 empuja exactamente una
+  // entrada por línea, en el mismo orden), así que no hace falta un índice
+  // adicional por idx.
+  _aplicarFallbackOrdenDia({
+    lineasProcesadas, lineasFinal, candidatos, movUpdates, resumen, rangoMesDates, runId, now, marcarAmbiguo,
+  });
+
   // "Sobra" (extra en Numo): candidatos DENTRO DEL MES EXACTO (no de la ventana
   // ampliada ±7d, que es solo para encontrar candidatos cross-date) que ninguna
   // línea reclamó. Los candidatos de la ventana ampliada que nadie tocó quedan
@@ -211,6 +393,20 @@ function calcularMatching({
   }
   resumen.sobra = sobraIds.length;
 
+  // WARNING de resiliencia (revisión 4R): desglose por capa de match
+  // (MATCH_LAYER, bank-match.predicates.js) de las líneas efectivamente
+  // matcheadas (conciliado/diferencia) — para que el panel pueda distinguir
+  // un match determinístico (1a-1e) de uno heurístico (1f, "orden del día")
+  // de un vistazo. Solo cuenta líneas con capa no-null (ambiguo/falta/
+  // fuera_mes siempre tienen capa:null, ver _snapshotLinea).
+  const porCapa = {};
+  for (const l of lineasFinal) {
+    if ((l.resultado === 'conciliado' || l.resultado === 'diferencia') && l.capa != null) {
+      porCapa[l.capa] = (porCapa[l.capa] || 0) + 1;
+    }
+  }
+  resumen.porCapa = porCapa;
+
   return {
     lineasFinal, resumen, movUpdates, sobraIds,
   };
@@ -219,4 +415,9 @@ function calcularMatching({
 module.exports = {
   calcularMatching,
   _clasificarCandidato,
+  // Exportadas para testear la Capa 1f en aislamiento (WARNING de legibilidad,
+  // revisión 4R) — no usadas por ningún caller de producción fuera de este archivo.
+  _aplicarFallbackOrdenDia,
+  _sinIdentificadorReal,
+  _snapshotLinea,
 };

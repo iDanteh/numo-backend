@@ -96,6 +96,18 @@ const conciliacionRealRunSchema = new mongoose.Schema({
     falta:       { type: Number, default: 0 },
     sobra:       { type: Number, default: 0 },
     fueraDeMes:  { type: Number, default: 0 },
+
+    // WARNING de resiliencia (revisión 4R): desglose por capa de match
+    // (MATCH_LAYER) de las líneas conciliadas/con diferencia — poblado por
+    // conciliacion-matching.pure.js#calcularMatching junto al resto de
+    // `resumen`. Objeto plano `{[capa]: count}` (Mixed, no Map): un Map de
+    // Mongoose serializa distinto en JSON por default (necesitaría
+    // {flattenMaps:true} en cada .lean()/toJSON para verse como objeto plano),
+    // y las claves ya son un conjunto fijo y acotado (MATCH_LAYER). Solo cuenta
+    // líneas con `resultado` en conciliado/diferencia que tengan `capa` no-null
+    // — permite al panel distinguir un match determinístico (1a-1e) de uno
+    // heurístico (1f, "orden del día") sin recorrer `lineas[]` en el frontend.
+    porCapa: { type: mongoose.Schema.Types.Mixed, default: {} },
   },
 
   // Una entrada por cada línea del estado de cuenta real subido (incluidas las que no

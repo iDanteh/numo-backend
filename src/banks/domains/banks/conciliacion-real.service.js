@@ -176,8 +176,15 @@ function _detenerHeartbeat(timer) {
  * @param {{nombre:?string, sha256:?string}} [archivo] - metadata del archivo
  *   subido; opcional porque Fase 4 no invoca el parser (no hay buffer acá
  *   todavía) — el caller de Fase 5 podrá pasarla cuando conecte el parser real.
+ * @param {string|null} [rolActual] - rol del usuario que corre la conciliación;
+ *   si viene (no tiene banks:ocultar-roles:bypass/banks:admin), excluye de los
+ *   candidatos los BankMovement ocultos-por-regla para ese rol (mismo patrón
+ *   que getStatusStats/getAvailableYears/listMovimientosAuxiliar en
+ *   bank.service.js). CRITICAL de riesgo (revisión 4R): este módulo nunca
+ *   aplicaba este filtro desde Fase 4 (en producción) — este fix NO recalcula
+ *   corridas YA EXISTENTES en BD, solo aplica a corridas NUEVAS desde ahora.
  */
-async function correrConciliacion(banco, year, month, lineas, usuario, archivo = null) {
+async function correrConciliacion(banco, year, month, lineas, usuario, archivo = null, rolActual = null) {
   if (!banco) throw new BadRequestError('banco es requerido');
   const y = parseInt(year, 10);
   const m = parseInt(month, 10);
@@ -193,9 +200,13 @@ async function correrConciliacion(banco, year, month, lineas, usuario, archivo =
     $lt: new Date(rangoMes.$lt.getTime() + CROSS_DATE_WINDOW_MS),
   };
 
-  const candidatos = await BankMovement.find({
-    banco, isActive: true, fecha: rangoAmpliado,
-  }).lean();
+  // CRITICAL de riesgo (revisión 4R, preexistente desde Fase 4 en producción):
+  // igual que el resto del módulo Bancos (ver getStatusStats/getAvailableYears/
+  // listMovimientosAuxiliar en bank.service.js), los candidatos deben excluir
+  // movimientos ocultos-por-regla para el rol que corre la conciliación.
+  const candidatoFilter = { banco, isActive: true, fecha: rangoAmpliado, oculto: { $ne: true } };
+  if (rolActual) candidatoFilter.ocultoRoles = { $ne: rolActual };
+  const candidatos = await BankMovement.find(candidatoFilter).lean();
   const candidatosPorId = new Map(candidatos.map((c) => [String(c._id), c]));
 
   const runId = randomUUID();
@@ -540,11 +551,206 @@ async function revertirCorrida(runId, usuario) {
   return runActualizado?.toObject ? runActualizado.toObject() : runActualizado;
 }
 
+// ── exportarNoConciliados ────────────────────────────────────────────────────
+
+/**
+ * Exporta a Excel las líneas NO matcheadas de una corrida (una corrida puntual,
+ * no el histórico del banco+mes): "Solo banco" (resultado 'falta' — líneas del
+ * estado de cuenta sin BankMovement que las reclame), "Ambiguos" (resultado
+ * 'ambiguo', con sus candidatos de movementIds resueltos a `folio` en vez de
+ * ObjectId crudo) y "Solo Numo" (sobraIds — BankMovement que ninguna línea del
+ * archivo referenció). Mismo estilo visual que exportMovements()
+ * (bank.service.js) — encabezado oscuro FF1E1B4B, filas pares FFF8FAFF, formato
+ * numérico '#,##0.00', encabezado congelado — para no inventar un patrón nuevo.
+ *
+ * @param {object} run - documento de corrida YA OBTENIDO por el caller (p.ej.
+ *   `obtenerCorrida(runId)` en bank.routes.js) — WARNING de resiliencia/
+ *   legibilidad (revisión 4R): antes esta función re-buscaba el MISMO
+ *   documento completo (lineas[] puede tener miles de filas) que el caller ya
+ *   había traído solo para leer banco/year/month del nombre de archivo. Recibir
+ *   el `run` ya resuelto evita el doble fetch sin duplicar el NotFoundError de
+ *   `obtenerCorrida` (que el caller ya debe invocar antes).
+ * @param {string|null} [rolActual] - mismo criterio que correrConciliacion:
+ *   si viene, excluye de "Ambiguos"/"Solo Numo" los BankMovement ocultos-por-
+ *   regla para ese rol. CRITICAL de riesgo (revisión 4R): este fix NO
+ *   recalcula corridas YA EXISTENTES, solo exports hechos desde ahora.
+ */
+async function exportarNoConciliados(run, rolActual = null) {
+  const lineas  = run.lineas || [];
+  const sobraIds = run.sobraIds || [];
+
+  // CRITICAL de resiliencia (revisión 4R): mismo tope ya acordado para
+  // correrConciliacion (MAX_LINEAS, ver comentario de cabecera de ese
+  // archivo) — sin esto, una corrida con mucho volumen (recordar: esta misma
+  // feature ya documentó estados de cuenta reales de hasta 3760 líneas)
+  // podría intentar armar un workbook gigante síncrono dentro del request
+  // HTTP, bloqueando el event loop de TODO el backend.
+  if (lineas.length + sobraIds.length > MAX_LINEAS) {
+    throw new UnprocessableError(
+      `El export excede el límite de ${MAX_LINEAS} filas. Contacta a soporte para exportar este volumen.`,
+    );
+  }
+
+  const lineasFalta    = lineas.filter(l => l.resultado === 'falta');
+  const lineasAmbiguo  = lineas.filter(l => l.resultado === 'ambiguo');
+
+  // Candidatos de TODAS las líneas ambiguas resueltos en una sola consulta
+  // (no una por línea) — mismo criterio de batching que el resto del módulo.
+  const ambiguoIds = [...new Set(
+    lineasAmbiguo.flatMap(l => (l.movementIds || []).map(id => String(id))),
+  )];
+  // CRITICAL de riesgo (revisión 4R, preexistente desde Fase 4 en producción):
+  // mismo filtro oculto/ocultoRoles que el resto del módulo Bancos.
+  const ambiguoFilter = { _id: { $in: ambiguoIds }, oculto: { $ne: true } };
+  if (rolActual) ambiguoFilter.ocultoRoles = { $ne: rolActual };
+  const candidatosAmbiguo = ambiguoIds.length
+    ? await BankMovement.find(ambiguoFilter).lean()
+    : [];
+  const folioPorId = new Map(candidatosAmbiguo.map(m => [String(m._id), m.folio]));
+
+  const sobraFilter = { _id: { $in: sobraIds }, oculto: { $ne: true } };
+  if (rolActual) sobraFilter.ocultoRoles = { $ne: rolActual };
+  const movsSobra = sobraIds.length
+    ? await BankMovement.find(sobraFilter).lean()
+    : [];
+
+  const ExcelJS  = require('exceljs');
+  const workbook = new ExcelJS.Workbook();
+
+  const formatUTCDate = (raw) => {
+    if (!raw) return null;
+    const d = new Date(raw);
+    return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
+  };
+
+  const HEADER_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E1B4B' } };
+  const HEADER_FONT = { bold: true, color: { argb: 'FFE0E7FF' }, size: 10 };
+  const EVEN_FILL   = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFF' } };
+  const NUM_FMT     = '#,##0.00';
+
+  // Mismo bloque de estilos que exportMovements() (bank.service.js), factorizado
+  // acá porque esta función escribe 3 hojas en vez de 1. IMPORTANTE (mismo orden
+  // que exportMovements(), bank.service.js:2290+): `sheet.columns` se asigna
+  // ANTES de `addRow()` en cada hoja — ExcelJS solo mapea los objetos de
+  // addRow() a las columnas por `key` si las columnas ya están definidas; si se
+  // asignan después, los valores ya insertados quedan huérfanos (confirmado
+  // empíricamente: con el orden invertido, `sheet.rowCount` quedaba en 1 pese a
+  // haber llamado addRow()). Por eso esta función SOLO estiliza — no toca
+  // `sheet.columns` — y se invoca después del loop de addRow(), nunca antes.
+  function estilizarHoja(sheet, columns, numKeys) {
+    const headerRow = sheet.getRow(1);
+    headerRow.height = 22;
+    headerRow.font   = HEADER_FONT;
+    headerRow.fill   = HEADER_FILL;
+    headerRow.alignment = { vertical: 'middle', horizontal: 'center' };
+    headerRow.eachCell(cell => {
+      cell.border = { bottom: { style: 'medium', color: { argb: 'FF4F46E5' } } };
+    });
+
+    sheet.eachRow((row, rowNumber) => {
+      if (rowNumber === 1) return;
+      const isEven = rowNumber % 2 === 0;
+      for (let col = 1; col <= columns.length; col++) {
+        const cell   = row.getCell(col);
+        const colKey = columns[col - 1].key;
+        const isNum  = numKeys.has(colKey);
+        if (isEven) cell.fill = EVEN_FILL;
+        cell.alignment = { vertical: 'middle', horizontal: isNum ? 'right' : 'left' };
+        if (isNum && cell.value != null) cell.numFmt = NUM_FMT;
+      }
+    });
+
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+  }
+
+  // ── "Solo banco" (resultado === 'falta') ────────────────────────────────────
+  const colsSoloBanco = [
+    { header: 'Fecha',          key: 'fecha',              width: 13 },
+    { header: 'Concepto',       key: 'concepto',           width: 48 },
+    { header: 'Depósito',       key: 'deposito',           width: 16 },
+    { header: 'Retiro',         key: 'retiro',             width: 16 },
+    { header: 'Saldo',          key: 'saldo',              width: 16 },
+    { header: 'Aut. Bancaria',  key: 'numeroAutorizacion', width: 20 },
+    { header: 'Referencia',     key: 'referenciaNumerica', width: 20 },
+  ];
+  const soloBancoSheet = workbook.addWorksheet('Solo banco');
+  soloBancoSheet.columns = colsSoloBanco;
+  for (const l of lineasFalta) {
+    soloBancoSheet.addRow({
+      fecha:               formatUTCDate(l.fecha),
+      concepto:            l.concepto ?? null,
+      deposito:            l.deposito ?? null,
+      retiro:              l.retiro ?? null,
+      saldo:               l.saldo ?? null,
+      numeroAutorizacion:  l.numeroAutorizacion ?? null,
+      referenciaNumerica:  l.referenciaNumerica ?? null,
+    });
+  }
+  estilizarHoja(soloBancoSheet, colsSoloBanco, new Set(['deposito', 'retiro', 'saldo']));
+
+  // ── "Ambiguos" (resultado === 'ambiguo', + columna de candidatos) ───────────
+  const colsAmbiguos = [...colsSoloBanco, { header: 'Candidatos', key: 'candidatos', width: 30 }];
+  const ambiguosSheet = workbook.addWorksheet('Ambiguos');
+  ambiguosSheet.columns = colsAmbiguos;
+  for (const l of lineasAmbiguo) {
+    const candidatos = (l.movementIds || [])
+      .map(id => folioPorId.get(String(id)) ?? String(id))
+      .join(', ') || null;
+    ambiguosSheet.addRow({
+      fecha:               formatUTCDate(l.fecha),
+      concepto:            l.concepto ?? null,
+      deposito:            l.deposito ?? null,
+      retiro:              l.retiro ?? null,
+      saldo:               l.saldo ?? null,
+      numeroAutorizacion:  l.numeroAutorizacion ?? null,
+      referenciaNumerica:  l.referenciaNumerica ?? null,
+      candidatos,
+    });
+  }
+  estilizarHoja(ambiguosSheet, colsAmbiguos, new Set(['deposito', 'retiro', 'saldo']));
+
+  // ── "Solo Numo" (sobraIds resueltos contra BankMovement) ────────────────────
+  const STATUS_LABELS = {
+    no_identificado: 'No identificado',
+    identificado:    'Identificado',
+    otros:           'Otros',
+    reclasificado:   'Reclasificado',
+  };
+  const colsSoloNumo = [
+    { header: 'Folio',          key: 'folio',              width: 12 },
+    { header: 'Fecha',          key: 'fecha',              width: 13 },
+    { header: 'Concepto',       key: 'concepto',           width: 48 },
+    { header: 'Depósito',       key: 'deposito',           width: 16 },
+    { header: 'Retiro',         key: 'retiro',             width: 16 },
+    { header: 'Saldo',          key: 'saldo',              width: 16 },
+    { header: 'Aut. Bancaria',  key: 'numeroAutorizacion', width: 20 },
+    { header: 'Estado',         key: 'status',             width: 17 },
+  ];
+  const soloNumoSheet = workbook.addWorksheet('Solo Numo');
+  soloNumoSheet.columns = colsSoloNumo;
+  for (const m of movsSobra) {
+    soloNumoSheet.addRow({
+      folio:               m.folio ?? null,
+      fecha:               formatUTCDate(m.fecha),
+      concepto:            m.concepto ?? null,
+      deposito:            m.deposito ?? null,
+      retiro:              m.retiro ?? null,
+      saldo:               m.saldo ?? null,
+      numeroAutorizacion:  m.numeroAutorizacion ?? null,
+      status:              STATUS_LABELS[m.status] ?? m.status,
+    });
+  }
+  estilizarHoja(soloNumoSheet, colsSoloNumo, new Set(['deposito', 'retiro', 'saldo']));
+
+  return workbook.xlsx.writeBuffer();
+}
+
 module.exports = {
   correrConciliacion,
   obtenerCorrida,
   listarCorridas,
   revertirCorrida,
+  exportarNoConciliados,
   // Exportado para los tests del clasificador (RED, Fase 4.1) — función pura, sin I/O.
   _clasificarCandidato,
 };

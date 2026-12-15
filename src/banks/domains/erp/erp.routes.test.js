@@ -29,6 +29,17 @@ jest.mock('../../shared/middleware/auth.real', () => ({
     }
     next();
   },
+  // permitAny — OR en vez de AND (addendum PR2, permitAny compartido): GET /cuenta-por-serie-folio
+  // la usa para aceptar banks:cfdi:read O collections:shopify:write O collections:shopify:confirm.
+  // Mismo header x-test-permissions que permit() arriba, para no cambiar el estilo de este archivo.
+  permitAny: (...perms) => (req, res, next) => {
+    const granted = JSON.parse(req.headers['x-test-permissions'] || '[]');
+    const ok = perms.some(p => granted.includes(p));
+    if (!ok) {
+      return res.status(403).json({ error: 'Permisos insuficientes para esta acción.', required: perms });
+    }
+    next();
+  },
 }));
 
 jest.mock('../../../shared/services/rbac-store', () => ({
@@ -2090,15 +2101,47 @@ describe('GET /cuenta-por-serie-folio', () => {
     app.use(router);
   });
 
-  test('responde 403 sin banks:cfdi:read', async () => {
+  // Addendum PR2 (permitAny compartido + fix de permiso): esta ruta ahora acepta
+  // banks:cfdi:read O collections:shopify:write O collections:shopify:confirm (OR) — el
+  // create-dialog de Numo-Shopify llama este endpoint directo sin tener (ni deber tener)
+  // banks:cfdi:read, ver design.md "RBAC" y apply-progress "Open Question 2".
+  test('responde 403 sin NINGUNO de los 3 permisos aceptados (banks:cfdi:read / collections:shopify:write / collections:shopify:confirm)', async () => {
     const res = await request(app)
       .get('/cuenta-por-serie-folio')
       .query({ serie: 'A0', folio: '260800216' })
       .set('x-test-permissions', JSON.stringify([]));
 
     expect(res.status).toBe(403);
-    expect(res.body.required).toEqual([PERMISSIONS.BANKS_CFDI_READ]);
+    expect(res.body.required).toEqual([
+      PERMISSIONS.BANKS_CFDI_READ,
+      PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE,
+      PERMISSIONS.COLLECTIONS_SHOPIFY_CONFIRM,
+    ]);
     expect(sincronizarCuentasPendientes).not.toHaveBeenCalled();
+  });
+
+  test('autoriza con SOLO collections:shopify:write (sin banks:cfdi:read) — create-dialog Numo-Shopify', async () => {
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+
+    const res = await request(app)
+      .get('/cuenta-por-serie-folio')
+      .query({ serie: 'A0', folio: '260800216' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE]));
+
+    expect(res.status).toBe(404); // pasó el gate de permiso, llegó a la lógica (sin match en Kore)
+    expect(sincronizarCuentasPendientes).toHaveBeenCalled();
+  });
+
+  test('autoriza con SOLO collections:shopify:confirm (sin banks:cfdi:read)', async () => {
+    sincronizarCuentasPendientes.mockResolvedValue({ raw: [] });
+
+    const res = await request(app)
+      .get('/cuenta-por-serie-folio')
+      .query({ serie: 'A0', folio: '260800216' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.COLLECTIONS_SHOPIFY_CONFIRM]));
+
+    expect(res.status).toBe(404);
+    expect(sincronizarCuentasPendientes).toHaveBeenCalled();
   });
 
   test('responde 400 sin serie o sin folio', async () => {

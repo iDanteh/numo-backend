@@ -33,18 +33,36 @@ jest.mock('../../shared/middleware/auth.real', () => ({
     }
     next();
   },
+  // permitAny (addendum solicitud-cobro-numo-shopify) — requerido solo porque este archivo
+  // termina cargando erp.routes.js vía bank.routes.js; mismo header x-test-permissions, OR.
+  permitAny: (...perms) => (req, res, next) => {
+    const granted = JSON.parse(req.headers['x-test-permissions'] || '[]');
+    const ok = perms.some(p => granted.includes(p));
+    if (!ok) {
+      return res.status(403).json({ error: 'Permisos insuficientes para esta acción.', required: perms });
+    }
+    next();
+  },
 }));
 
 jest.mock('./conciliacion-real.service', () => ({
-  correrConciliacion: jest.fn(),
-  obtenerCorrida:     jest.fn(),
-  listarCorridas:     jest.fn(),
-  revertirCorrida:    jest.fn(),
+  correrConciliacion:     jest.fn(),
+  obtenerCorrida:         jest.fn(),
+  listarCorridas:         jest.fn(),
+  revertirCorrida:        jest.fn(),
+  exportarNoConciliados:  jest.fn(),
 }));
 
 jest.mock('./estado-cuenta-pdf', () => ({
   parseEstadoCuentaReal: jest.fn(),
 }));
+
+// CRITICAL de riesgo (revisión 4R): /correr y /export ahora calculan `rolActual`
+// vía hasOcultoRolesBypass(req.user) (mismo patrón que el resto de bank.routes.js,
+// ver /auxiliar ~línea 892) — necesita rbac-store mockeado, igual que
+// bank.routes.test.js (jest.mock('../../../shared/services/rbac-store')), para no
+// golpear Postgres real desde este archivo de test.
+jest.mock('../../../shared/services/rbac-store');
 
 const express = require('express');
 const request = require('supertest');
@@ -52,6 +70,8 @@ const router  = require('./bank.routes');
 const conciliacionRealService = require('./conciliacion-real.service');
 const { parseEstadoCuentaReal } = require('./estado-cuenta-pdf');
 const { PERMISSIONS } = require('../../../shared/config/rbac');
+const { NotFoundError } = require('../../shared/errors/AppError');
+const rbacStore = require('../../../shared/services/rbac-store');
 
 const PDF_MINIMO = Buffer.from('%PDF-1.4 contenido de prueba');
 
@@ -67,6 +87,7 @@ describe('POST /conciliacion-real/correr', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    rbacStore.hasPermission = jest.fn().mockResolvedValue(false); // sin banks:admin/bypass por defecto
     app = appConRouter();
   });
 
@@ -142,7 +163,7 @@ describe('POST /conciliacion-real/correr', () => {
     expect(banco).toBe('BBVA');
 
     expect(conciliacionRealService.correrConciliacion).toHaveBeenCalledTimes(1);
-    const [bancoArg, yearArg, monthArg, lineasArg, usuarioArg, archivoArg] = conciliacionRealService.correrConciliacion.mock.calls[0];
+    const [bancoArg, yearArg, monthArg, lineasArg, usuarioArg, archivoArg, rolActualArg] = conciliacionRealService.correrConciliacion.mock.calls[0];
     expect(bancoArg).toBe('BBVA');
     expect(yearArg).toBe('2026');
     expect(monthArg).toBe('10');
@@ -151,6 +172,26 @@ describe('POST /conciliacion-real/correr', () => {
     expect(archivoArg.nombre).toBe('estado.pdf');
     expect(typeof archivoArg.sha256).toBe('string');
     expect(archivoArg.sha256).toHaveLength(64);
+    // CRITICAL de riesgo (revisión 4R): sin banks:admin/bypass, rolActual = rol real.
+    expect(rolActualArg).toBe('test-role');
+  });
+
+  test('CRITICAL (revisión 4R): con banks:admin (bypass de oculto-por-rol), rolActual viaja null', async () => {
+    rbacStore.hasPermission.mockImplementation(async (_role, perm) => perm === PERMISSIONS.BANKS_ADMIN);
+    const lineasParseadas = [{ idx: 1, fecha: new Date('2026-10-05'), concepto: 'SPEI', deposito: 1000, retiro: null, saldo: 5000, numeroAutorizacion: null, referenciaNumerica: '123456789' }];
+    parseEstadoCuentaReal.mockResolvedValue({ lineas: lineasParseadas, meta: {} });
+    conciliacionRealService.correrConciliacion.mockResolvedValue({ runId: 'run-2', resumen: {} });
+
+    await request(app)
+      .post('/conciliacion-real/correr')
+      .set('x-test-permissions', JSON.stringify(['banks:import']))
+      .field('banco', 'BBVA')
+      .field('year', '2026')
+      .field('month', '10')
+      .attach('pdf', PDF_MINIMO, { filename: 'estado.pdf', contentType: 'application/pdf' });
+
+    const [, , , , , , rolActualArg] = conciliacionRealService.correrConciliacion.mock.calls[0];
+    expect(rolActualArg).toBeNull();
   });
 });
 
@@ -246,5 +287,67 @@ describe('POST /conciliacion-real/corridas/:runId/revertir', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ runId: 'run-1', estado: 'revertida' });
     expect(conciliacionRealService.revertirCorrida).toHaveBeenCalledWith('run-1', expect.objectContaining({ _id: 'user-test', nombre: 'Usuario de Prueba' }));
+  });
+});
+
+describe('GET /conciliacion-real/corridas/:runId/export', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    rbacStore.hasPermission = jest.fn().mockResolvedValue(false); // sin banks:admin/bypass por defecto
+    app = appConRouter();
+  });
+
+  test('403 sin ningún permiso otorgado (simula no autenticado)', async () => {
+    const res = await request(app).get('/conciliacion-real/corridas/run-1/export');
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCorrida).not.toHaveBeenCalled();
+    expect(conciliacionRealService.exportarNoConciliados).not.toHaveBeenCalled();
+  });
+
+  // Solo lectura: BANKS_READ alcanza, a diferencia de /correr (banks:import) y
+  // /revertir (banks:admin) — mismo criterio que /indicadores/reporte.
+  test('404 cuando el runId no existe', async () => {
+    conciliacionRealService.obtenerCorrida.mockRejectedValue(new NotFoundError('Corrida de conciliación'));
+
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/no-existe/export')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(404);
+    expect(conciliacionRealService.exportarNoConciliados).not.toHaveBeenCalled();
+  });
+
+  test('happy path: delega en exportarNoConciliados con el `run` ya obtenido (sin doble fetch) y responde el xlsx con headers de descarga', async () => {
+    const run = { runId: 'run-1', banco: 'BBVA', year: 2026, month: 10 };
+    conciliacionRealService.obtenerCorrida.mockResolvedValue(run);
+    conciliacionRealService.exportarNoConciliados.mockResolvedValue(Buffer.from('xlsx-fake'));
+
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/run-1/export')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    expect(res.headers['content-disposition']).toBe('attachment; filename="Conciliacion-BBVA-2026-10-NoMatcheados.xlsx"');
+    expect(conciliacionRealService.obtenerCorrida).toHaveBeenCalledWith('run-1');
+    expect(conciliacionRealService.obtenerCorrida).toHaveBeenCalledTimes(1); // WARNING resiliencia/legibilidad: un solo fetch del documento
+    // WARNING (revisión 4R): exportarNoConciliados recibe el `run` ya obtenido, no el runId crudo.
+    expect(conciliacionRealService.exportarNoConciliados).toHaveBeenCalledWith(run, 'test-role');
+  });
+
+  test('CRITICAL (revisión 4R): con banks:admin (bypass de oculto-por-rol), rolActual viaja null al export', async () => {
+    rbacStore.hasPermission.mockImplementation(async (_role, perm) => perm === PERMISSIONS.BANKS_ADMIN);
+    const run = { runId: 'run-1', banco: 'BBVA', year: 2026, month: 10 };
+    conciliacionRealService.obtenerCorrida.mockResolvedValue(run);
+    conciliacionRealService.exportarNoConciliados.mockResolvedValue(Buffer.from('xlsx-fake'));
+
+    await request(app)
+      .get('/conciliacion-real/corridas/run-1/export')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(conciliacionRealService.exportarNoConciliados).toHaveBeenCalledWith(run, null);
   });
 });

@@ -4,7 +4,7 @@
 // de cada sucursal / día que indican.
 jest.mock('../../../visor/models/CFDI', () => ({ find: jest.fn() }));
 jest.mock('../centros-costo/centros-costo.service', () => ({ resolveBySerieMap: jest.fn() }));
-jest.mock('../erp/erp-sync.service', () => ({ obtenerDesglosesCobroAlmacenPorCentro: jest.fn(), obtenerDesglosesSalidasCajaPorAlmacen: jest.fn(), obtenerDesglosesCobroPorFactura: jest.fn(async () => []), obtenerCuentaTicket: jest.fn(async () => null), obtenerSaldosFavorPorCentro: jest.fn(async () => []) }));
+jest.mock('../erp/erp-sync.service', () => ({ obtenerDesglosesCobroAlmacenPorCentro: jest.fn(), obtenerDesglosesSalidasCajaPorAlmacen: jest.fn(), obtenerDesglosesCobroPorFactura: jest.fn(async () => []), obtenerCuentaTicket: jest.fn(async () => null), obtenerSaldosFavorPorCentro: jest.fn(async () => []), obtenerSaldosFavor: jest.fn(async () => []), obtenerDesglosesCobroAlmacen: jest.fn(async () => []) }));
 jest.mock('../banks/BankMovement.model', () => ({ distinct: jest.fn() }));
 jest.mock('../banks/repositories/bank-config.repository', () => ({ findAllAsMap: jest.fn() }));
 jest.mock('../erp/KoreRemision.model', () => ({ find: jest.fn(() => ({ select: () => ({ lean: async () => [{ serie: 'C0', folio: '2', nombre: 'JUAN PEREZ' }] }) })) }));
@@ -443,6 +443,38 @@ test('_mostradorKoreEfectivo: saldo a favor se resta salvo lo compensado con APA
   ]);
   await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle, propias: new Set(['A0']) });
   expect(filas[0].mostradorKoreEfectivo).toBe(1774.61); // 10,000 − (1,767.11 + 6,388.28) − puntos 70
+});
+
+// 2026-12-15 (pedido del usuario; revisión 1–14 dic, 39 casos): saldo a favor de una DEV hecha ANTES de
+// timbrar la venta original (o sin factura), cobrada en EFECTIVO y de otra global → no se resta (B0 11-dic
+// B0-261203466 $244.01 → B0-261203474). Si la venta original se pagó con tarjeta, se resta como antes.
+test('_mostradorKoreEfectivo: saldo a favor de devolución antes de timbrar, pagada en efectivo, no se resta', async () => {
+  const filas = [{ serie: 'B0', dia: '2026-12-11' }];
+  const detalle = [{ serie: 'B0', dia: '2026-12-11', concepto: 'efectivoFacturado', factura: 'B0-G3' }];
+  CFDI.find.mockReturnValue(lean([{ uuid: 'U3', serie: 'B0', folio: 'G3', total: 1000, receptor: { rfc: 'XAXX010101000' }, global: true, source: 'ERP' }]));
+  const fp = (nombre, claveSat, monto) => ({ nombre, claveSat, monto });
+  erp.obtenerDesglosesCobroPorFactura.mockResolvedValueOnce([
+    { serieVenta: 'B0', folioVenta: '474', cobros: [{ serieOrigen: 'CBT', fecha: '2026-12-11T22:43:25Z', monto: -324.68, formasPago: [fp('SALDO A FAVOR', '30', 244.01), fp('EFECTIVO', '01', 80.67)] }] },
+    { serieVenta: 'B0', folioVenta: '475', cobros: [{ serieOrigen: 'CBT', fecha: '2026-12-11T23:00:00Z', monto: -100, formasPago: [fp('SALDO A FAVOR', '30', 100)] }] },
+  ]);
+  erp.obtenerSaldosFavor
+    .mockResolvedValueOnce([
+      { serieVenta: 'B0', folioVenta: '474', saldosFavorUsados: [{ serieVenta: 'B0', folioVenta: '466', serieOrigen: 'DEV', folioOrigen: '060419', montoUsado: 244.01 }] },
+      { serieVenta: 'B0', folioVenta: '475', saldosFavorUsados: [{ serieVenta: 'B0', folioVenta: '467', serieOrigen: 'DEV', folioOrigen: '060420', montoUsado: 100 }] },
+    ])
+    .mockResolvedValueOnce([
+      { serieVenta: 'B0', folioVenta: '466', saldosFavorGenerados: [{ serieOrigen: 'DEV', folioOrigen: '060419', fecha: '2026-12-11T22:38:33Z' }] },
+      { serieVenta: 'B0', folioVenta: '467', saldosFavorGenerados: [{ serieOrigen: 'DEV', folioOrigen: '060420', fecha: '2026-12-11T22:50:00Z' }] },
+    ]);
+  erp.obtenerDesglosesCobroAlmacen.mockResolvedValueOnce([
+    { serieVenta: 'B0', folioVenta: '466', cobros: [{ serieOrigen: 'CBT', fecha: '2026-12-11T22:26:54Z', monto: -244.01, formasPago: [fp('EFECTIVO', '01', 244.01)] }] },
+    { serieVenta: 'B0', folioVenta: '467', cobros: [{ serieOrigen: 'CBT', fecha: '2026-12-11T22:30:00Z', monto: -100, formasPago: [fp('TARJETA DE DEBITO', '28', 100)] }] },
+  ]);
+  const avisos = await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle, propias: new Set(['B0']) });
+  expect(avisos).toEqual([]);
+  expect(filas[0].mostradorKoreEfectivo).toBe(900); // 1,000 − 100 (el de tarjeta); los 244.01 de efectivo no se restan
+  expect(filas[0].mostradorGlobales[0]).toEqual(expect.objectContaining({ saldoFavorNoRestado: 244.01,
+    saldoFavorNoRestadoDe: [{ remision: 'B0-474', origen: 'B0-466', devolucion: 'DEV-060419', monto: 244.01 }] }));
 });
 
 // 2026-11-30 (pedido del usuario, CEDIS 21-nov): hoja CONTADO FACTURADO = efectivo del día con factura

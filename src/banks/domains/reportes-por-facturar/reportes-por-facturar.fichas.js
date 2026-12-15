@@ -47,7 +47,8 @@
 
 const CFDI       = require('../../../visor/models/CFDI');
 const centrosSvc = require('../centros-costo/centros-costo.service');
-const { obtenerDesglosesCobroAlmacenPorCentro, obtenerDesglosesSalidasCajaPorAlmacen, obtenerDesglosesCobroPorFactura, obtenerCuentaTicket, obtenerSaldosFavorPorCentro } = require('../erp/erp-sync.service');
+const { obtenerDesglosesCobroAlmacenPorCentro, obtenerDesglosesSalidasCajaPorAlmacen, obtenerDesglosesCobroPorFactura, obtenerCuentaTicket, obtenerSaldosFavorPorCentro,
+  obtenerSaldosFavor, obtenerDesglosesCobroAlmacen } = require('../erp/erp-sync.service');
 const { traerFacturasRecientes } = require('./reportes-por-facturar.facturas-kore');
 const { infoRemisiones } = require('../erp/kore-remisiones.service');
 const { BadRequestError } = require('../../shared/errors/AppError');
@@ -896,17 +897,104 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
         noEfectivo += montoDe(fp);
       }
     }
-    noEfectivo += Math.max(0, saldoFavor - saldoFavorApa);
+    let sfDevPrevia = { monto: 0, casos: [] };
+    if (saldoFavor > 0.005) {
+      try { sfDevPrevia = await _saldoFavorDevolucionPrevia({ rfc, factura, cuentas }); }
+      catch (e) { avisos.push(`No se pudo revisar en Kore de qué devolución viene el saldo a favor de la global ${factura} (${e.message}); se resta todo.`); }
+    }
+    noEfectivo += Math.max(0, saldoFavor - sfDevPrevia.monto - saldoFavorApa);
     // Día de la global: el de más cobros (empate → el más reciente); va en la caja de ese día.
     const diaGlobal = [...porDia].sort(([a, n], [b, m]) => m - n || b.localeCompare(a))[0]?.[0];
     const caja = cajas.find(x => x.dia === diaGlobal);
     const f = caja && filas.find(x => x.serie === caja.serie && x.dia === caja.dia);
     if (f) {
       f.mostradorKoreEfectivo = _r2(f.mostradorKoreEfectivo + totalDe.get(factura) - noEfectivo);
-      f.mostradorGlobales.push({ factura, total: _r2(totalDe.get(factura)), noEfectivo: _r2(noEfectivo), efectivo: _r2(totalDe.get(factura) - noEfectivo) });
+      f.mostradorGlobales.push({ factura, total: _r2(totalDe.get(factura)), noEfectivo: _r2(noEfectivo), efectivo: _r2(totalDe.get(factura) - noEfectivo),
+        ...(sfDevPrevia.monto > 0.005 ? { saldoFavorNoRestado: _r2(sfDevPrevia.monto), saldoFavorNoRestadoDe: sfDevPrevia.casos } : {}) });
     }
   }
   return avisos;
+}
+
+/**
+ * Saldo a favor de la global `factura` que NO se resta en "Mostrador Kore - Efectivo" (2026-12-15,
+ * pedido del usuario; revisión 1–14 dic: 39 casos $17,445.96). Venta cobrada en EFECTIVO → devolución
+ * (DEV) ANTES de timbrar su factura (o nunca se facturó) → su factura ampara solo lo neto y el efectivo
+ * devuelto no está en ninguna global; si ese saldo a favor paga una venta de OTRA global y ahí se
+ * restara, ese efectivo nunca saldría como por entregar (B0 11-dic: B0-261203466 $244.01 efectivo,
+ * DEV-060419, paga B0-261203474 de la global B0-261201476; C0 14-dic C0-261202765 $81.27 → C0-261202795).
+ * Si la venta original está en la MISMA global, ya se compensa con su APA (como antes).
+ * Consultas a Kore (con caché): saldos a favor usados de las ventas destino, y de las ventas origen
+ * sus saldos generados (fecha de la DEV, factura) y sus cobros (efectivo).
+ * @returns {Promise<{monto:number, casos:Array<{remision, origen, devolucion, monto}>}>}
+ */
+async function _saldoFavorDevolucionPrevia({ rfc, factura, cuentas }) {
+  const res = { monto: 0, casos: [] };
+  const rem = (s, f) => `${_serie(s)}-${String(f ?? '').trim()}`;
+  const enGlobal = new Set((cuentas ?? []).filter(c => c.serieVenta).map(c => rem(c.serieVenta, c.folioVenta)));
+  // Ventas de la global pagadas (no por APA) con saldo a favor.
+  const destinos = [];
+  for (const c of cuentas ?? []) {
+    if (!c.serieVenta) continue;
+    const sf = (c.cobros ?? []).filter(k => _serie(k.serieOrigen) !== 'APA')
+      .some(k => (k.formasPago ?? []).some(fp => _forma(fp) === 'saldoFavor'));
+    if (sf) destinos.push(c);
+  }
+  if (!destinos.length) return res;
+  const lote = async (fn, ventas) => {
+    const out = [];
+    for (let i = 0; i < ventas.length; i += 40) {
+      const parte = ventas.slice(i, i + 40);
+      // Kore pide series y folios en pares (misma cantidad de elementos).
+      out.push(...(await fn({ rfc, series: parte.map(v => v.serie), folios: parte.map(v => v.folio) }) ?? []));
+    }
+    return out;
+  };
+  const unicas = vs => [...new Map(vs.map(v => [`${v.serie}-${v.folio}`, v])).values()];
+  const usados = await lote(obtenerSaldosFavor, unicas(destinos.map(c => ({ serie: _serie(c.serieVenta), folio: String(c.folioVenta).trim() }))));
+  const usos = [];
+  for (const c of usados) {
+    const destino = rem(c.serieVenta, c.folioVenta);
+    if (!destinos.some(d => rem(d.serieVenta, d.folioVenta) === destino)) continue; // el lote cruza series × folios
+    for (const u of c.saldosFavorUsados ?? []) {
+      if (_serie(u.serieOrigen) !== 'DEV' || !u.serieVenta) continue;
+      const origen = rem(u.serieVenta, u.folioVenta);
+      if (enGlobal.has(origen)) continue; // misma global: lo compensa su APA
+      usos.push({ destino, origen, devolucion: rem(u.serieOrigen, u.folioOrigen), monto: Math.abs(Number(u.montoUsado) || 0) });
+    }
+  }
+  if (!usos.length) return res;
+  const origenes = [...new Set(usos.map(u => u.origen))].map(o => { const i = o.indexOf('-'); return { serie: o.slice(0, i), folio: o.slice(i + 1) }; });
+  const [generados, cobrosOrigen] = await Promise.all([lote(obtenerSaldosFavor, origenes), lote(obtenerDesglosesCobroAlmacen, origenes)]);
+  const genDe = new Map(generados.filter(c => c.serieVenta).map(c => [rem(c.serieVenta, c.folioVenta), c]));
+  const cobDe = new Map(cobrosOrigen.filter(c => c.serieVenta).map(c => [rem(c.serieVenta, c.folioVenta), c]));
+  const facturaDe = o => {
+    const c = genDe.get(o) ?? cobDe.get(o);
+    return c?.serieFactura && c?.folioFactura ? rem(c.serieFactura, c.folioFactura) : null;
+  };
+  const timbrado = await _timbradoDeFacturas(rfc, origenes.map(o => facturaDe(`${o.serie}-${o.folio}`)).filter(Boolean));
+  const efectivoUsado = new Map(); // origen → efectivo que ya se tomó (una venta puede pagar varias)
+  for (const u of usos) {
+    const g = (genDe.get(u.origen)?.saldosFavorGenerados ?? [])
+      .find(x => rem(x.serieOrigen, x.folioOrigen) === u.devolucion);
+    if (!g?.fecha) continue;
+    const tDev = new Date(g.fecha).getTime();
+    const fo = facturaDe(u.origen);
+    const tf = fo ? timbrado.get(fo) : null;
+    if (fo && (!tf || tf.getTime() <= tDev)) continue; // factura timbrada antes de la DEV (o NUMO no la tiene): se resta
+    // Efectivo con que se pagó la venta original antes de la devolución.
+    let efectivo = 0;
+    for (const k of cobDe.get(u.origen)?.cobros ?? []) {
+      if (_serie(k.serieOrigen) === 'APA' || !k.fecha || new Date(k.fecha).getTime() > tDev) continue;
+      for (const fp of k.formasPago ?? []) if (_forma(fp) === 'efectivo') efectivo += Number(fp.monto) || 0;
+    }
+    const monto = _r2(Math.min(u.monto, efectivo - (efectivoUsado.get(u.origen) ?? 0)));
+    if (!(monto > 0.005)) continue;
+    efectivoUsado.set(u.origen, (efectivoUsado.get(u.origen) ?? 0) + monto);
+    res.monto = _r2(res.monto + monto);
+    res.casos.push({ remision: u.destino, origen: u.origen, devolucion: u.devolucion, monto });
+  }
+  return res;
 }
 
 /**

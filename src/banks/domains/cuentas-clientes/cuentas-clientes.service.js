@@ -51,7 +51,10 @@ async function _reconstruir() {
     for (const l of m.erpLinks ?? []) {
       const rem = l.serie && l.folioExterno ? `${String(l.serie).trim().toUpperCase()}-${String(l.folioExterno).trim()}` : null;
       if (!l.folioFiscal && !rem) continue;
-      g.links.push({ uuid: l.folioFiscal ? String(l.folioFiscal).toUpperCase() : null, rem: l.folioFiscal ? null : rem,
+      // La remisión también cuando tiene factura (2026-12-15): si la factura es a Público en general
+      // (global), el cliente sale de la remisión (BBVA 050881 "AZTECA 2512013 ABONO" = JOSE DIAZ MARTINEZ,
+      // 17 notas suyas facturadas en globales).
+      g.links.push({ uuid: l.folioFiscal ? String(l.folioFiscal).toUpperCase() : null, rem,
         movId: String(m._id), fecha: m.fecha, deposito: Number(m.deposito) || 0, factura: rem });
     }
   }
@@ -76,7 +79,7 @@ async function _reconstruir() {
   for (const [clave, g] of porClave) {
     const porRfc = new Map();
     for (const l of g.links) {
-      const r = l.uuid ? receptor.get(l.uuid) : deRemision.get(l.rem);
+      const r = (l.uuid ? receptor.get(l.uuid) : null) ?? (l.rem ? deRemision.get(l.rem) : null);
       if (!r) continue;
       if (!porRfc.has(r.rfc)) porRfc.set(r.rfc, { nombre: r.nombre, movs: new Map(), facturas: new Map() });
       const x = porRfc.get(r.rfc);

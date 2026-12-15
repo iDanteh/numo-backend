@@ -38,6 +38,10 @@
 // banca en línea BMRCASH, no un folio por transacción. Sin este guard, Capa 1b del dedup
 // (banco+numeroAutorizacion+monto, sin ventana de fecha) perdería una transferencia real
 // el día que otra transferencia distinta, en otro mes, coincida en el monto exacto.
+// bank-ids.js no tiene dependencias propias (confirmado: cero `require` en ese
+// archivo), así que importarlo acá no introduce un ciclo.
+const { CONCEPTO_FOLIO_FIJO_RE } = require('./bank-ids');
+
 const BBVA_PSEUDO_AUTH_RE = /^(BNET|REFBNTC\d*|COMPENSACION|\*+\d+)$/i;
 
 function isBBVAPseudoAuth(banco, auth) {
@@ -248,10 +252,20 @@ function matchPorReferencia(inc, ex) {
   // DISTINTA de la de `inc`) igual matcheaba si su numeroAutorizacion
   // coincidía por casualidad con inc.referenciaNumerica -- falso positivo
   // real (dos transacciones distintas tratadas como duplicado/conciliado).
+  // `!CONCEPTO_FOLIO_FIJO_RE.test(inc.concepto)` (fix real, octubre 2026): TPV/
+  // SICOCO/TARJETAS/FUNDACION comparten un número de terminal/contrato FIJO,
+  // IDÉNTICO en cada cargo de ese tipo — pasa el chequeo de "suficientes dígitos"
+  // de tieneAuthReal (9 dígitos), pero NO es un identificador único de
+  // transacción. Sin este guard, dos cargos realmente distintos del mismo
+  // terminal/contrato (días distintos) que coinciden por casualidad en el monto
+  // exacto (comisiones/IVA de centavos, rango angosto) cruzaban como si fueran
+  // la misma transacción. Mismo criterio que ya usa _sinIdentificadorReal
+  // (conciliacion-matching.pure.js) para excluir estos conceptos de Capa 1f.
   if (
     inc.banco === 'BBVA' &&
     inc.referenciaNumerica &&
     !ex.referenciaNumerica &&
+    !CONCEPTO_FOLIO_FIJO_RE.test(inc.concepto || '') &&
     tieneAuthReal(ex.banco, ex.numeroAutorizacion) &&
     authMatch(inc.referenciaNumerica, ex.numeroAutorizacion)
   ) {
@@ -284,9 +298,23 @@ function matchSoft(inc, cand) {
       // compartido entre múltiples pagos al mismo destinatario, NO un ID único
       // de transacción. Si ambos lados tienen auth real y distinto, el BNET es
       // cuenta destino; dejar pasar al chequeo de saldo que los distinguirá.
-      const incRealAuth = tieneAuthReal(inc.banco, inc.numeroAutorizacion);
+      //
+      // `inc.referenciaNumerica` como identificador alterno del lado entrante
+      // (bug real, octubre 2026, 3 pagos BNET distintos al mismo beneficiario,
+      // mismo monto exacto, falsamente "ambiguos"): el parser PDF real
+      // (bbva.estado-cuenta.js) NUNCA extrae numeroAutorizacion para este
+      // concepto ("PAGO CUENTA DE TERCERO | BNET ... Ref. N" no tiene '/'), así
+      // que incRealAuth era SIEMPRE false del lado PDF y este guard nunca podía
+      // activarse para distinguir transacciones reales distintas — el Ref. real
+      // (único por transacción) vive en `referenciaNumerica`, no en
+      // `numeroAutorizacion`, exactamente el mismo cruce de campos que ya
+      // reconoce matchPorReferencia (Capa 1c) para BBVA.
+      const incIdent = tieneAuthReal(inc.banco, inc.numeroAutorizacion)
+        ? inc.numeroAutorizacion
+        : (tieneAuthReal(inc.banco, inc.referenciaNumerica) ? inc.referenciaNumerica : null);
+      const incRealAuth = incIdent != null;
       const cndRealAuth = tieneAuthReal(cand.banco, cand.numeroAutorizacion);
-      const authsDiffer = incRealAuth && cndRealAuth && !authMatch(inc.numeroAutorizacion, cand.numeroAutorizacion);
+      const authsDiffer = incRealAuth && cndRealAuth && !authMatch(incIdent, cand.numeroAutorizacion);
       if (!authsDiffer) return 'bnet';
       // authsDiffer=true → BNET es cuenta destino, no ID de transacción.
       // Continuar al chequeo de saldo.

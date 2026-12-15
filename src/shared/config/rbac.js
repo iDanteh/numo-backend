@@ -68,6 +68,16 @@ const PERMISSIONS = Object.freeze({
   // siguen siendo los que protegen las rutas reales. Permiso nuevo, sin asignar a ningún rol.
   BANKS_CATEGORIZACION: 'banks:categorizacion',
 
+  // Conciliación contra el estado de cuenta real (Fase 5, ver bank.routes.js
+  // "Conciliación contra el estado de cuenta real" y conciliacion-real.service.js) — correr una
+  // corrida, ver el historial/detalle, revertir y exportar no-matcheados. Permiso propio y
+  // exclusivo (2026-12-15, mismo criterio que BANKS_SHOPIFY/BANKS_NETPAY/
+  // BANKS_TRANSFERENCIAS_CAJA): sin asignar a ningún rol todavía, admin lo tiene por el
+  // wildcard '*'. Se exige ADEMÁS de banks:import/banks:read/banks:admin en cada ruta (no los
+  // reemplaza) — gatea la sección completa como un segundo candado, sin perder la distinción
+  // fina ya existente entre correr/revertir/leer.
+  BANKS_CONCILIACION_REAL: 'banks:conciliacion-real',
+
   // Catálogo de cuentas contables
   ACCOUNT_PLAN_READ:   'account-plan:read',
   ACCOUNT_PLAN_WRITE:  'account-plan:write',
@@ -201,16 +211,6 @@ const PERMISSIONS = Object.freeze({
   // wildcard '*'. Gatea el panel completo (carga, listado, candidatos, resolver, descartar,
   // eliminar, restaurar) y la fuente "Shopify" dentro de la pestaña Reportes.
   BANKS_SHOPIFY: 'banks:shopify',
-
-  // Conciliación contra el estado de cuenta real (Fase 5, ver bank.routes.js
-  // "Conciliación contra el estado de cuenta real" y conciliacion-real.service.js) — correr una
-  // corrida, ver el historial/detalle, revertir y exportar no-matcheados. Permiso propio y
-  // exclusivo (2026-12-15, mismo criterio que BANKS_SHOPIFY/BANKS_NETPAY/
-  // BANKS_TRANSFERENCIAS_CAJA): sin asignar a ningún rol todavía, admin lo tiene por el
-  // wildcard '*'. Se exige ADEMÁS de banks:import/banks:read/banks:admin en cada ruta (no los
-  // reemplaza) — gatea la sección completa como un segundo candado, sin perder la distinción
-  // fina ya existente entre correr/revertir/leer.
-  BANKS_CONCILIACION_REAL: 'banks:conciliacion-real',
 
   // Solicitudes de cobro Shopify Payments registradas DESDE Numo (bandeja propia,
   // independiente de collections:write/collections:read — spec.md "Permissions",

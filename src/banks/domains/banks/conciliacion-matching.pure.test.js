@@ -224,6 +224,34 @@ describe('Capa 1f — elegibilidad: solo líneas realmente sin identificador', (
     expect(resumen.falta).toBe(0);
   });
 
+  test('referenciaNumerica de 1-2 dígitos BBVA ("29", mismo patrón pseudo que numeroAutorizacion): SI entra al fallback', () => {
+    // Bug real diagnosticado contra un estado de cuenta BBVA real (octubre 2026, archivo
+    // Conciliacion-BBVA-2026-10-NoMatcheados.xlsx): "TRANSFER BBVA 00742112 L | MAB0101138L5
+    // FACTURA 900130 Ref. 29 0142953528" — RE_REF (bbva.estado-cuenta.js) captura solo el
+    // primer token tras "Ref." ("29"), un fragmento de 1-2 dígitos que precede al verdadero
+    // número de rastreo (10 dígitos), exactamente el mismo patrón ya reconocido como pseudo
+    // para numeroAutorizacion (ver isBBVAPseudoAuth, caso "TRANSFER BBVA .../29 014...").
+    // El check `if (linea.referenciaNumerica) return false` era ciego a esto: cualquier valor
+    // truthy, aunque fuera "29", se consideraba "identificador real" y excluía la línea del
+    // fallback — 19/19 movimientos de este patrón quedaban en "Solo banco"/"Solo Numo" aunque
+    // su gemelo exacto por fecha+monto existiera del otro lado.
+    const linea = fakeLinea({
+      idx: 0, deposito: 1425.68, retiro: null,
+      concepto: 'TRANSFER BBVA 00742112 L | MAB0101138L5 FACTURA 900130 Ref. 29 0142953528',
+      referenciaNumerica: '29',
+    });
+    const cand = fakeCand({
+      _id: 'mov-transfer-bbva', folio: '000001', deposito: 1425.68, retiro: null,
+      numeroAutorizacion: '29', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand]);
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-transfer-bbva']);
+    expect(resumen.falta).toBe(0);
+  });
+
   test('linea BBVA con BNET real en el concepto: NO entra al fallback aunque no haya numeroAutorizacion/referenciaNumerica parseados', () => {
     const linea = fakeLinea({
       idx: 0, retiro: 100, concepto: 'TRASPASO A TERCEROS / BNET 0012345678 PAGO',

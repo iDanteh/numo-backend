@@ -144,7 +144,14 @@ function _sinIdentificadorReal(linea) {
     linea.banco === 'BBVA' &&
     (DEPOSITO_EFECTIVO_RE.test(linea.concepto || '') || CONCEPTO_FOLIO_FIJO_RE.test(linea.concepto || ''))
   ) return true;
-  if (linea.referenciaNumerica) return false;
+  // tieneAuthReal (no un truthy check ciego): referenciaNumerica de BBVA se parsea SIEMPRE
+  // como dígitos puros (RE_REF en bbva.estado-cuenta.js), así que el mismo umbral de 1-2
+  // dígitos de isBBVAPseudoAuth aplica igual acá. Bug real (octubre 2026): "TRANSFER BBVA
+  // 00742112 L | ... Ref. 29 0142953528" — RE_REF capturaba solo "29" (el fragmento previo
+  // al verdadero número de rastreo de 10 dígitos); un truthy check trataba ese "29" como
+  // identificador real y excluía 19/19 líneas de este patrón del fallback, aunque su gemelo
+  // exacto por fecha+monto existiera del otro lado.
+  if (linea.referenciaNumerica && tieneAuthReal(linea.banco, linea.referenciaNumerica)) return false;
   if (linea.banco === 'BBVA' && BNET_RE.test(linea.concepto || '')) return false;
   return true;
 }

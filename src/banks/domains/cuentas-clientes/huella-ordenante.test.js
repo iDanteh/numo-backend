@@ -300,3 +300,17 @@ test('BBVA SITC: nombre del ordenante', () => {
   expect(h).toEqual({ tipo: 'ordenante', valor: 'GRUPO CHILI GUAJILI S A PROMO2182246', clave: 'ORDENANTE:GRUPO CHILI GUAJILI S A PROMO2182246' });
   expect(extraerHuella('BBVA', 'SITC2CAR4 / 532690367368060 GRUPO CHILI GUAJILI S A PROMO2182246').clave).toBe(h.clave);
 });
+
+test('estado de cuenta en PDF: CLABE de quien pagó cuando el concepto no la trae', () => {
+  const spei = 'SPEI RECIBIDOBANORTE / 0164678724 072 0261002pago de material';
+  // BBVA trae la CLABE con "00" adelante (20 dígitos)
+  expect(extraerHuella('BBVA', spei, { nombre: 'JOSE LUIS MARTINEZ DOLORES', cuenta: '00072610011679023252' }))
+    .toEqual({ tipo: 'clabe', valor: '072610011679023252', clave: 'CLABE:072610011679023252', dePdf: true });
+  // Sin PDF sigue igual (la referencia que es fecha no da huella)
+  expect(extraerHuella('BBVA', spei)).toBeNull();
+  // Si el concepto ya trae cuenta / emisor, se queda la del concepto
+  expect(extraerHuella('BBVA', 'PAGO CUENTA DE TERCERO / 0012345 BNET 0479381945 PAGO', { cuenta: '012610001090310145' }).clave).toBe('BBVA-CTA:0479381945');
+  // Cuenta Azteca de 14 dígitos; cuentas raras no
+  expect(extraerHuella('Azteca', 'Envio', { cuenta: '58241389897484' }).clave).toBe('CLABE:58241389897484');
+  expect(extraerHuella('Azteca', 'Envio', { cuenta: '1234' })).toBeNull();
+});

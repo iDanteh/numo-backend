@@ -476,7 +476,7 @@ async function obtenerCruceConPolizas(runId) {
     lineas.flatMap((l) => (l.movementIds || []).map((id) => String(id))),
   )];
   const movimientos = movementIds.length
-    ? await BankMovement.find({ _id: { $in: movementIds } }, 'erpLinks').lean()
+    ? await BankMovement.find({ _id: { $in: movementIds } }, 'erpLinks folio ficha saldoErp').lean()
     : [];
   const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
 
@@ -502,6 +502,11 @@ async function obtenerCruceConPolizas(runId) {
     fecha: linea.fecha,
     concepto: linea.concepto,
     deposito: linea.deposito,
+    retiro: linea.retiro,
+    // Snapshot de erpDiferencia(mov) ya persistido en la línea (erp-cuadre.util.js) --
+    // junto a movimientos[].saldoErp, es lo que arma el modal "detalle de la
+    // diferencia" cuando resultado==='diferencia' (pedido explícito del usuario).
+    diferencia: linea.diferencia,
     movimientos: (linea.movementIds || []).map((movId) => {
       const mov = movimientoPorId.get(String(movId));
       const cxcs = (mov?.erpLinks || []).map((link) => {
@@ -513,7 +518,16 @@ async function obtenerCruceConPolizas(runId) {
           polizas: serieFolio ? (polizasPorSerieFolio.get(serieFolio) ?? []) : [],
         };
       });
-      return { movementId: String(movId), cxcs };
+      return {
+        movementId: String(movId),
+        folioNumo: mov?.folio ?? null,
+        // Identificado por ficha física (BankMovement.model.js#ficha) en vez de CxC --
+        // sin esto, la UI no podía distinguir "sin CxC vinculadas" de "identificado,
+        // pero con ficha" (ver conciliacion-matching.pure.js, misma noción de ficha).
+        ficha: mov?.ficha ?? null,
+        saldoErp: mov?.saldoErp ?? null,
+        cxcs,
+      };
     }),
   }));
 

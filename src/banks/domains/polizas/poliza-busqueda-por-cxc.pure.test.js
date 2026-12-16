@@ -21,12 +21,17 @@ describe('construirSerieFolio', () => {
 });
 
 describe('elegirFolioContpaq', () => {
+  // Devuelve { folio, tipo } (no un número pelado) para que la UI pueda aclarar si
+  // el folio mostrado es de contado o de crédito -- CONTPAQ los lleva en columnas
+  // separadas y un folio sin esa etiqueta es ambiguo (pedido explícito del usuario).
   it('prefiere el folio de contado si existe', () => {
-    expect(elegirFolioContpaq({ contpaqFolioContado: 802, contpaqFolioCredito: 15 })).toBe(802);
+    expect(elegirFolioContpaq({ contpaqFolioContado: 802, contpaqFolioCredito: 15 }))
+      .toEqual({ folio: 802, tipo: 'contado' });
   });
 
   it('usa el de crédito si no hay de contado', () => {
-    expect(elegirFolioContpaq({ contpaqFolioContado: null, contpaqFolioCredito: 15 })).toBe(15);
+    expect(elegirFolioContpaq({ contpaqFolioContado: null, contpaqFolioCredito: 15 }))
+      .toEqual({ folio: 15, tipo: 'credito' });
   });
 
   it('devuelve null si no hay ninguno', () => {

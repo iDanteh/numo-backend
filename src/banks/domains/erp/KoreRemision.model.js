@@ -22,6 +22,9 @@ const koreRemisionSchema = new mongoose.Schema({
   // Historial de abonos (2026-11-10, reporte "Por facturar"): ya liquidada no
   // cambia → no se vuelve a pedir. [{ fecha, movimiento, forma, importe, saldo, idNumo, … }]
   abonos:               { type: [mongoose.Schema.Types.Mixed], default: undefined },
+  // Factura de Kore 'SERIE-FOLIO' (2026-12-16, reporte "Por facturar"): ya facturada no cambia → las
+  // saldadas de días anteriores que siguen sin factura se arrastran sin volver a preguntar las facturadas.
+  factura:              { type: String, default: null },
 }, { timestamps: true, collection: 'kore_remisiones' });
 
 koreRemisionSchema.index({ rfc: 1, serie: 1, folio: 1 }, { unique: true });

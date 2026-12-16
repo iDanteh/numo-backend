@@ -7,6 +7,11 @@
 jest.mock('../../../shared/models/postgres', () => ({ ReportePorFacturar: { create: jest.fn(), findByPk: jest.fn(), findOne: jest.fn(async () => null), findAndCountAll: jest.fn(), update: jest.fn(async () => [1]), sequelize: { transaction: jest.fn(async fn => fn({})), query: jest.fn(async () => []) } }, User: {} }));
 jest.mock('../../../visor/models/CFDI', () => ({ find: jest.fn() }));
 jest.mock('../banks/BankMovement.model', () => ({ find: jest.fn() }));
+jest.mock('../erp/KoreRemision.model', () => ({
+  find: jest.fn(() => ({ select: () => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) }) })),
+  countDocuments: jest.fn(async () => 0),
+  bulkWrite: jest.fn(async () => ({})),
+}));
 jest.mock('../centros-costo/centros-costo.service', () => ({ resolveBySerieMap: jest.fn() }));
 jest.mock('../cfdi-mapping/cfdi-poliza-generator.service', () => ({ _uuidsPorFechaEfectiva: jest.fn() }));
 jest.mock('./reportes-por-facturar.otra-caja', () => ({ cobrosEnOtraCaja: jest.fn(async () => ({ cobros: [], sinRespuesta: 0 })) }));
@@ -470,6 +475,33 @@ test('S/R de Kore: sin los cobros desde el inicio → importe del rango y advert
   const { datos, advertencias } = terminado();
   expect(datos.depositosPendientesFactura.filter(d => d.idNumo === 'S/R').map(d => d.importe)).toEqual([802.63]);
   expect(advertencias.join(' ')).toMatch('Kore no respondió los cobros desde el inicio de 1 remisión(es) sin depósito en Bancos (A0-261003399)');
+  erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);
+});
+
+// 2026-12-16 (usuario: "si sigue por facturar debería mostrarlo el 16" → "que salgan dentro de lo del
+// día"): la remisión saldada antes del rango y todavía sin factura sale en el reporte del día con lo
+// pagado desde el inicio y la fecha de su último cobro; la que ya se facturó no, y se guarda su factura.
+test('S/R de Kore: saldadas en días anteriores sin factura salen en el día; las facturadas no', async () => {
+  const KoreRemision = require('../erp/KoreRemision.model');
+  const ef = monto => ({ claveSat: '01', nombre: 'EFECTIVO', monto });
+  const cobro = (fecha, monto) => ({ fecha, monto, serieOrigen: 'CPF', formasPago: [ef(-monto)] });
+  const memoria = [
+    { serie: 'A0', folio: '261003399', nombre: 'MATERIALES', tipoPago: 'PPD', nombreTipoMovimiento: 'CONSIGNACION', liquidadaEl: new Date('2026-12-15T18:00:00Z') },
+    { serie: 'A0', folio: '261000500', nombre: 'OTRO', tipoPago: 'PPD', nombreTipoMovimiento: 'POR FACTURAR', liquidadaEl: new Date('2026-11-02T18:00:00Z') },
+  ];
+  KoreRemision.find.mockImplementation(() => ({ select: () => ({ sort: () => ({ limit: () => ({ lean: async () => memoria }) }) }) }));
+  erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async () => []);
+  erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => [
+    { serieVenta: 'A0', folioVenta: '261003399', cobros: [cobro('2026-10-21T23:25:00Z', -2589), cobro('2026-12-15T22:34:54Z', -892.63)] },
+    { serieVenta: 'A0', folioVenta: '261000500', serieFactura: 'FA0', folioFactura: '1234', cobros: [cobro('2026-11-02T18:00:00Z', -100)] },
+  ]);
+  await generarYEsperar({ rfc: 'CCO011113663', centroCostoId: 1, fechaInicio: '2026-12-16' }, null);
+  const { datos } = terminado();
+  const sr = datos.depositosPendientesFactura.filter(d => d.idNumo === 'S/R');
+  expect(sr.map(d => [d.remisiones[0], d.importe, d.saldadaAntes])).toEqual([['A0-261003399', 3481.63, true]]);
+  expect(new Date(sr[0].fecha).toISOString()).toBe('2026-12-15T22:34:54.000Z');
+  expect(KoreRemision.bulkWrite).toHaveBeenCalledWith([{ updateOne: { filter: { rfc: 'CCO011113663', serie: 'A0', folio: '261000500' }, update: { $set: { factura: 'FA0-1234' } } } }]);
+  KoreRemision.find.mockImplementation(() => ({ select: () => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) }) }));
   erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);
 });
 

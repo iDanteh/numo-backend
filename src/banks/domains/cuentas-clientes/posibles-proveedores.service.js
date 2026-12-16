@@ -181,4 +181,52 @@ async function _vecesPatron(BankMovement, CFDI, m, fm, rfc) {
   return { veces, total: otros.length };
 }
 
-module.exports = { posiblesProveedores, firma, palabrasProveedor, combinacion };
+/**
+ * Detalle de un CFDI (nota de crédito o factura) para la ventana flotante (2026-12-16, pedido del
+ * usuario): datos, conceptos, CFDI a los que se relaciona y los que lo relacionan. Solo CFDI donde
+ * la empresa es emisor o receptor. Prefiere la copia del SAT.
+ */
+async function detalleCfdi(uuid) {
+  const CFDI = require('../../../visor/models/CFDI');
+  const u = String(uuid ?? '').trim().toUpperCase();
+  if (!/^[0-9A-F-]{36}$/.test(u)) return null;
+  const empresa = { $or: [{ 'emisor.rfc': RFC_EMPRESA }, { 'receptor.rfc': RFC_EMPRESA }] };
+  const docs = await CFDI.find({ uuid: u, ...empresa })
+    .select('uuid source serie folio fecha tipoDeComprobante subTotal descuento total moneda tipoCambio metodoPago formaPago '
+      + 'condicionesDePago lugarExpedicion emisor receptor conceptos impuestos cfdiRelacionados satStatus erpStatus timbreFiscalDigital.fechaTimbrado')
+    .lean();
+  const d = docs.find(x => x.source === 'SAT') ?? docs[0];
+  if (!d) return null;
+  const resumen = x => ({ uuid: x.uuid, serie: x.serie ?? '', folio: x.folio ?? '', fecha: x.fecha, tipo: x.tipoDeComprobante, total: x.total,
+    emisor: x.emisor?.nombre ?? x.emisor?.rfc, receptor: x.receptor?.nombre ?? x.receptor?.rfc, satStatus: x.satStatus ?? null });
+  const relUuids = [...new Set((d.cfdiRelacionados ?? []).flatMap(r => (r.uuids ?? []).map(x => String(x).toUpperCase())))];
+  const rel = relUuids.length ? await CFDI.find({ uuid: { $in: relUuids }, ...empresa })
+    .select('uuid source serie folio fecha tipoDeComprobante total emisor.nombre emisor.rfc receptor.nombre receptor.rfc satStatus').lean() : [];
+  const porUuid = new Map();
+  for (const x of rel) if (!porUuid.has(x.uuid) || x.source === 'SAT') porUuid.set(x.uuid, x);
+  // Mismo emisor y receptor y fecha posterior: usa el índice emisor.rfc+fecha (sin él recorre toda la colección).
+  const loRelacionan = await CFDI.find({ 'emisor.rfc': d.emisor?.rfc, 'receptor.rfc': d.receptor?.rfc, fecha: { $gte: d.fecha },
+    'cfdiRelacionados.uuids': { $in: [u, u.toLowerCase()] } })
+    .select('uuid source serie folio fecha tipoDeComprobante total emisor.nombre emisor.rfc receptor.nombre receptor.rfc satStatus cfdiRelacionados').limit(60).lean();
+  const unicos = new Map();
+  for (const x of loRelacionan) if (!unicos.has(x.uuid) || x.source === 'SAT') unicos.set(x.uuid, x);
+  return {
+    uuid: d.uuid, serie: d.serie ?? '', folio: d.folio ?? '', fecha: d.fecha, fechaTimbrado: d.timbreFiscalDigital?.fechaTimbrado ?? null,
+    tipo: d.tipoDeComprobante, recibido: d.receptor?.rfc === RFC_EMPRESA,
+    emisor: { rfc: d.emisor?.rfc, nombre: d.emisor?.nombre ?? null, regimenFiscal: d.emisor?.regimenFiscal ?? null },
+    receptor: { rfc: d.receptor?.rfc, nombre: d.receptor?.nombre ?? null, usoCFDI: d.receptor?.usoCFDI ?? null },
+    subTotal: d.subTotal, descuento: d.descuento ?? 0, total: d.total, moneda: d.moneda ?? 'MXN', tipoCambio: d.tipoCambio ?? 1,
+    iva: d.impuestos?.totalImpuestosTrasladados ?? 0, retenciones: d.impuestos?.totalImpuestosRetenidos ?? 0,
+    metodoPago: d.metodoPago ?? null, formaPago: d.formaPago ?? null, condicionesDePago: d.condicionesDePago ?? null, lugarExpedicion: d.lugarExpedicion ?? null,
+    satStatus: d.satStatus ?? null, erpStatus: d.erpStatus ?? null,
+    conceptos: (d.conceptos ?? []).slice(0, 200).map(c => ({ cantidad: c.cantidad, claveProdServ: c.claveProdServ, noIdentificacion: c.noIdentificacion ?? null,
+      unidad: c.unidad ?? c.claveUnidad ?? null, descripcion: c.descripcion, valorUnitario: c.valorUnitario, importe: c.importe, descuento: c.descuento ?? 0 })),
+    totalConceptos: (d.conceptos ?? []).length,
+    relacionados: (d.cfdiRelacionados ?? []).map(r => ({ tipoRelacion: r.tipoRelacion,
+      cfdis: (r.uuids ?? []).map(x => { const y = porUuid.get(String(x).toUpperCase()); return y ? resumen(y) : { uuid: String(x).toUpperCase(), noEncontrado: true }; }) })),
+    loRelacionan: [...unicos.values()].map(x => ({ ...resumen(x),
+      tipoRelacion: (x.cfdiRelacionados ?? []).find(r => (r.uuids ?? []).some(y => String(y).toUpperCase() === u))?.tipoRelacion ?? null })),
+  };
+}
+
+module.exports = { posiblesProveedores, detalleCfdi, firma, palabrasProveedor, combinacion };

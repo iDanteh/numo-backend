@@ -1,6 +1,6 @@
 'use strict';
 
-const { firma, palabrasProveedor, combinacion } = require('./posibles-proveedores.service');
+const { firma, palabrasProveedor, combinacion, detalleCfdi } = require('./posibles-proveedores.service');
 
 test('firma: el concepto sin números identifica el tipo de depósito (SPEI de Urrea)', () => {
   expect(firma('SPEI RECIBIDOCITI MEXICO / 0196261390 124 0149637 CAR CMERCIALIZADORA SA DE'))
@@ -21,4 +21,9 @@ test('combinacion: una nota, o la suma de 2–3, con diferencia de centavos (051
   expect(combinacion([n('0524180250', 7661.41)], 7661.43).map(x => x.folio)).toEqual(['0524180250']); // 2 centavos
   expect(combinacion([n('a', 7661.41)], 7661.50)).toBeNull();
   expect(combinacion(notas, 19163.79).map(x => x.folio).sort()).toEqual(['0524182252', 'x']);
+});
+
+test('detalleCfdi: un UUID mal formado no consulta y regresa null', async () => {
+  await expect(detalleCfdi('XYZ')).resolves.toBeNull();
+  await expect(detalleCfdi('')).resolves.toBeNull();
 });

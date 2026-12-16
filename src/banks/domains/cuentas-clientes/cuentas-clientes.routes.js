@@ -53,6 +53,13 @@ router.get('/posibles-proveedores', authenticate, permit(PERM), asyncHandler(asy
   res.json(await require('./posibles-proveedores.service').posiblesProveedores({ refrescar: req.query.refrescar === '1' }));
 }));
 
+// GET /api/cuentas-clientes/cfdi/:uuid — detalle de una nota de crédito o factura (ventana flotante, 2026-12-16).
+router.get('/cfdi/:uuid', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  const d = await require('./posibles-proveedores.service').detalleCfdi(req.params.uuid);
+  if (!d) return res.status(404).json({ message: 'CFDI no encontrado' });
+  res.json(d);
+}));
+
 router.get('/catalogo', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
   res.json(await catalogo.estado());
 }));

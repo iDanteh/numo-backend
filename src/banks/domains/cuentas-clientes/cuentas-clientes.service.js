@@ -40,10 +40,10 @@ async function _reconstruir() {
   // A0-260803869 / A0-260901283 / A0-260903828 de OLGA PEREZ MARTINEZ y la cuenta salía "nunca ligada").
   const cursor = BankMovement.find(
     { deposito: { $gt: 0 }, $or: [{ 'erpLinks.folioFiscal': { $nin: [null, ''] } }, { 'erpLinks.serie': { $nin: [null, ''] } }] },
-    { banco: 1, concepto: 1, fecha: 1, deposito: 1, 'erpLinks.folioFiscal': 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 },
+    { banco: 1, concepto: 1, ordenantePdf: 1, fecha: 1, deposito: 1, 'erpLinks.folioFiscal': 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 },
   ).lean().cursor();
   for await (const m of cursor) {
-    const h = extraerHuella(m.banco, m.concepto);
+    const h = extraerHuella(m.banco, m.concepto, m.ordenantePdf);
     if (!h) continue;
     movimientos++;
     if (!porClave.has(h.clave)) porClave.set(h.clave, { huella: h, banco: m.banco, links: [] });
@@ -257,8 +257,8 @@ async function _clavesDeDeposito(texto) {
   const nota = t.match(/^([A-Z]\d)-?(\d{6,})$/);
   if (nota) or.push({ 'erpLinks.serie': nota[1], 'erpLinks.folioExterno': nota[2] });
   else if (/^\d{6,}$/.test(t)) or.push({ 'erpLinks.folioExterno': t });
-  const movs = await BankMovement.find({ deposito: { $gt: 0 }, $or: or }).select('banco concepto').limit(50).lean();
-  return [...new Set(movs.map(m => extraerHuella(m.banco, m.concepto)?.clave).filter(Boolean))];
+  const movs = await BankMovement.find({ deposito: { $gt: 0 }, $or: or }).select('banco concepto ordenantePdf').limit(50).lean();
+  return [...new Set(movs.map(m => extraerHuella(m.banco, m.concepto, m.ordenantePdf)?.clave).filter(Boolean))];
 }
 
 /** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre, RFC, nota / factura o depósito (autorización, folio). */
@@ -360,13 +360,13 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
   const filtro = { status: { $in: STATUS_POR_ESTATUS[estatus] ?? STATUS_POR_ESTATUS.no_identificados }, deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
   const movs = await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.folioFiscal erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
+    .select('banco fecha deposito concepto ordenantePdf folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.folioFiscal erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
     .sort({ fecha: -1 }).lean();
   const porLigado = await _clientesDeLoLigado(movs);
   const conHuella = [];
   const sinDato = [];
   for (const m of movs) {
-    const h = extraerHuella(m.banco, m.concepto);
+    const h = extraerHuella(m.banco, m.concepto, m.ordenantePdf);
     if (h) conHuella.push({ m, h }); else sinDato.push(m);
   }
   const claves = [...new Set(conHuella.map(x => x.h.clave))];
@@ -382,6 +382,8 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
   const _base = m => ({ id: String(m._id), banco: m.banco, fecha: m.fecha, deposito: m.deposito, concepto: m.concepto,
     folio: m.folio ?? null, numeroAutorizacion: m.numeroAutorizacion ?? null, status: m.status ?? null, yaLigado: _yaLigado(m),
     bancoOrigen: bancoOrigen(m.banco, m.concepto),
+    // Quién pagó según el estado de cuenta en PDF (2026-12-16).
+    ordenante: m.ordenantePdf ? { nombre: m.ordenantePdf.nombre ?? null, cuenta: m.ordenantePdf.cuenta ?? null, rfc: m.ordenantePdf.rfc ?? null } : null,
     // Trae un folio con serie (factura o nota): al abrirlo se busca la nota en Kore (2026-12-15).
     folioEnConcepto: (folios.get(String(m._id)) ?? []).some(f => f.serie) });
   const otros = [];
@@ -428,6 +430,12 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
     if (!hist.length && !deFolio.length && h?.tipo === 'emisor') {
       deCatalogo = (await catalogo.clientesPorEmisor(h.valor).catch(() => []))
         .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true }));
+    }
+    // 2026-12-16: sin rastro, el nombre de quien pagó según el estado de cuenta en PDF, contra el
+    // catálogo de clientes (BBVA 050501 "JOSE LUIS MARTINEZ DOLORES").
+    if (!hist.length && !deFolio.length && !deCatalogo.length && m.ordenantePdf?.nombre) {
+      deCatalogo = (await catalogo.clientesPorEmisor(m.ordenantePdf.nombre).catch(() => []))
+        .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true, deEstadoCuenta: true }));
     }
     return [...deFolio, ...hist, ...deCatalogo];
   };
@@ -871,6 +879,8 @@ async function historial({ clave }) {
   const k = String(clave ?? '').trim();
   const [, tipoClave, valor] = k.match(/^(BBVA-CTA|CLABE|EMISOR|SPEI|NETCASH|ORDENANTE):(.+)$/) ?? [];
   if (!valor) throw new BadRequestError('Clave de cuenta no válida');
+  // También los depósitos cuya huella sale del estado de cuenta en PDF (2026-12-16).
+  const dePdf = { 'ordenantePdf.clave': k, deposito: { $gt: 0 }, isActive: { $ne: false } };
   const BankMovement = require('../banks/BankMovement.model');
   const CFDI = require('../../../visor/models/CFDI');
 
@@ -895,10 +905,10 @@ async function historial({ clave }) {
     const larga = valor.split(' ').sort((a, b) => b.length - a.length)[0];
     filtro.concepto = new RegExp(`Emisor:[^|]*${_reSinAcentos(larga)}`, 'i');
   }
-  const movs = (await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
+  const movs = (await BankMovement.find({ $or: [filtro, dePdf] })
+    .select('banco fecha deposito concepto ordenantePdf folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
     .sort({ fecha: -1 }).limit(MAX_HISTORIAL * 3).lean())
-    .filter(m => extraerHuella(m.banco, m.concepto)?.clave === k)
+    .filter(m => extraerHuella(m.banco, m.concepto, m.ordenantePdf)?.clave === k)
     .slice(0, MAX_HISTORIAL);
 
   const uuids = [...new Set(movs.flatMap(m => (m.erpLinks ?? []).map(l => l.folioFiscal).filter(Boolean)))];

@@ -26,7 +26,28 @@ const _norm = s => String(s ?? '')
   .replace(/\s+/g, ' ')
   .trim();
 
-function extraerHuella(banco, concepto) {
+function extraerHuella(banco, concepto, pdf = null) {
+  const h = _huellaConcepto(banco, concepto);
+  // 2026-12-16 (pedido del usuario): quién pagó según el estado de cuenta en PDF (m.ordenantePdf).
+  // La cuenta / CLABE del PDF es más firme que la referencia SPEI; si el concepto ya trae la cuenta,
+  // CLABE o emisor se queda esa (es la que traen también los meses sin PDF).
+  if (h && h.tipo !== 'referencia') return h;
+  return huellaDePdf(pdf) ?? h;
+}
+
+/**
+ * Huella desde lo leído del estado de cuenta en PDF: CLABE de 18 dígitos (BBVA la trae con "00"
+ * adelante, 20 dígitos) o la cuenta Azteca de 14 dígitos (traspasos entre cuentas Azteca).
+ */
+function huellaDePdf(pdf) {
+  const c = String(pdf?.cuenta ?? '').replace(/\D/g, '');
+  if (!c) return null;
+  const v = c.length === 20 && c.startsWith('00') ? c.slice(2) : c;
+  if (v.length !== 18 && v.length !== 14) return null;
+  return { tipo: 'clabe', valor: v, clave: `CLABE:${v}`, dePdf: true };
+}
+
+function _huellaConcepto(banco, concepto) {
   const t = String(concepto ?? '');
   let m;
   if (banco === 'BBVA' && (m = t.match(/\bBNET\s+(\d{10})\b/))) {
@@ -226,4 +247,4 @@ function extraerFoliosCortos(concepto) {
   return [...vistos.values()].slice(0, 5);
 }
 
-module.exports = { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };
+module.exports = { extraerHuella, huellaDePdf, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };

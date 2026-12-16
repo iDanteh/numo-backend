@@ -18,6 +18,9 @@ const bankMovementSchema = new mongoose.Schema({
 
   // Concepto completo (concatenación de todas las sub-filas donde aplique)
   concepto: { type: String, trim: true },
+  // 2026-12-16: quién pagó según el estado de cuenta en PDF (nombre, cuenta / CLABE, RFC, concepto).
+  // Lo usa Reportes › Cuentas y clientes (rastro y sugerencia); no cambia el concepto del banco.
+  ordenantePdf: { nombre: String, cuenta: String, rfc: String, concepto: String, fuente: String, clave: String },
 
   // Montos
   deposito: { type: Number, default: null },

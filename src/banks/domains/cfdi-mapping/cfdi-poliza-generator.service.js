@@ -2743,6 +2743,14 @@ function _conceptoOpaRecepcionAnticipo(cfdi, movs, referenciaOpaPorFactura) {
 // sucursales del día y las dos copias (SAT y ERP), cada una con su propia
 // regla (2026-10-13, Ferrocarril 12-oct: C0-261000641 y M0-261000375 de otras
 // sucursales, con Reg 1C/1D y Reg 22C a la vez, por una relación 04 falsa).
+// Sustitutos excluidos que se LISTAN en la póliza (hoja "CFDIs Sustitutos" y advertencia): solo los de
+// la sucursal que se genera, por la serie del sustituto (2026-12-16, usuario: los M0-2612004xx y
+// G0-261200263 salían en las pólizas de todas las sucursales). Sin sucursal (todas) → todos.
+function _sustitutosDelCentro(sustitutos, { centroCostoId, ccBySerieMap }) {
+  if (!centroCostoId) return sustitutos;
+  return sustitutos.filter(s => String(ccBySerieMap?.[s.serie]?.id ?? '') === String(centroCostoId));
+}
+
 async function _originalesSustituidosDelCentro(sustitutos, { centroCostoId, ccBySerieMap }) {
   const delCentro = centroCostoId
     ? sustitutos.filter(s => String(ccBySerieMap?.[s.serie]?.id ?? '') === String(centroCostoId))
@@ -4445,7 +4453,7 @@ async function generarPropuesta({ rfc, ejercicio, periodo, tipoPropuesta = 'D', 
   const sustitutosEnriquecidosProp = await _enriquecerSustitutosConPeriodoOriginal(_extraerSustitutos(cfdisSinPolizaFinal));
   const { excluidos: sustitutosClasificadosProp } = _particionarSustitutosPorRiesgo(sustitutosEnriquecidosProp, { uuidsYaUsados, ejercicio, periodo });
   const sustitutosMismoPeriodoProp = sustitutosClasificadosProp.filter(s => s.mismoPeriodo);
-  const sustitutosProp = sustitutosClasificadosProp.filter(s => !s.mismoPeriodo);
+  let sustitutosProp = sustitutosClasificadosProp.filter(s => !s.mismoPeriodo);
   const _uuidsSustitutosExcluidosProp = new Set(sustitutosProp.map(s => s.uuid?.toUpperCase()).filter(Boolean));
 
   const cfdisSinPolizaFinalFiltradoSustituto = (_canceladosPorSustitutoProp.size || _uuidsSustitutosExcluidosProp.size)
@@ -4460,6 +4468,7 @@ async function generarPropuesta({ rfc, ejercicio, periodo, tipoPropuesta = 'D', 
   // sucursal cuando se pide una sola, y se reutiliza más abajo para etiquetar
   // cada movimiento — evita una segunda consulta a Postgres.
   const ccBySerieMapProp = await centrosSvc.resolveBySerieMap();
+  sustitutosProp = _sustitutosDelCentro(sustitutosProp, { centroCostoId, ccBySerieMap: ccBySerieMapProp });
 
   const cfdisSinPolizaFinalFiltrado = centroCostoId
     ? cfdisSinPolizaFinalFiltradoSustituto.filter(c =>
@@ -6842,7 +6851,7 @@ async function _generarYGuardarCore({ rfc, ejercicio, periodo, tipoPropuesta = '
   const sustitutosEnriquecidosGuard = await _enriquecerSustitutosConPeriodoOriginal(_extraerSustitutos(cfdisSinPolizaFinalGuard));
   const { excluidos: sustitutosClasificadosGuard } = _particionarSustitutosPorRiesgo(sustitutosEnriquecidosGuard, { uuidsYaUsados, ejercicio, periodo });
   const sustitutosMismoPeriodoGuard = sustitutosClasificadosGuard.filter(s => s.mismoPeriodo);
-  const sustitutosGuard = sustitutosClasificadosGuard.filter(s => !s.mismoPeriodo);
+  let sustitutosGuard = sustitutosClasificadosGuard.filter(s => !s.mismoPeriodo);
   const _uuidsSustitutosExcluidosGuard = new Set(sustitutosGuard.map(s => s.uuid?.toUpperCase()).filter(Boolean));
 
   const cfdisSinPolizaFinalGuardFiltradoSustituto = (_canceladosPorSustitutoGuard.size || _uuidsSustitutosExcluidosGuard.size)
@@ -6854,6 +6863,7 @@ async function _generarYGuardarCore({ rfc, ejercicio, periodo, tipoPropuesta = '
 
   // Centro de costo por serie de facturación (ver comentario en generarPropuesta).
   const ccBySerieMap = await centrosSvc.resolveBySerieMap();
+  sustitutosGuard = _sustitutosDelCentro(sustitutosGuard, { centroCostoId, ccBySerieMap });
 
   const cfdisSinPolizaFinalGuardFiltrado = centroCostoId
     ? cfdisSinPolizaFinalGuardFiltradoSustituto.filter(c =>
@@ -8647,6 +8657,7 @@ async function desgloseAnticiposAplicados({ rfc, series, folios, centroCostoId, 
 }
 
 module.exports = {
+  _sustitutosDelCentro,
   generarPropuesta, generarYGuardar, generarYGuardarPorSucursal, regenerarPolizaIngreso, facturasTardiasDePolizas, _parametrosRegeneracionIngreso, _parametrosRegeneracion,
   generarYGuardarPorDia, generarYGuardarPorSucursalYDia,
   desgloseAnticiposAplicados,

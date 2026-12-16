@@ -47,6 +47,12 @@ router.get('/pendientes', authenticate, permit(PERM), asyncHandler(async (req, r
 }));
 
 // GET /api/cuentas-clientes/catalogo — cuántos clientes tiene el catálogo y cuándo se cargó
+// GET /api/cuentas-clientes/posibles-proveedores?refrescar=1 — depósitos que cuadran con notas de crédito de
+// proveedores (CFDI recibidos tipo E): reembolsos / bonificaciones, no cobros a clientes (2026-12-16).
+router.get('/posibles-proveedores', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  res.json(await require('./posibles-proveedores.service').posiblesProveedores({ refrescar: req.query.refrescar === '1' }));
+}));
+
 router.get('/catalogo', authenticate, permit(PERM), asyncHandler(async (_req, res) => {
   res.json(await catalogo.estado());
 }));

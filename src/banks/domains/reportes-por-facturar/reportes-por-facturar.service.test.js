@@ -488,18 +488,22 @@ test('S/R de Kore: saldadas en días anteriores sin factura salen en el día; la
   const memoria = [
     { serie: 'A0', folio: '261003399', nombre: 'MATERIALES', tipoPago: 'PPD', nombreTipoMovimiento: 'CONSIGNACION', liquidadaEl: new Date('2026-12-15T18:00:00Z') },
     { serie: 'A0', folio: '261000500', nombre: 'OTRO', tipoPago: 'PPD', nombreTipoMovimiento: 'POR FACTURAR', liquidadaEl: new Date('2026-11-02T18:00:00Z') },
+    // saldada sin cobros (nota de crédito): no sale ni avisa
+    { serie: 'A0', folio: '261002091', nombre: 'ONESIMO', tipoPago: 'PPD', nombreTipoMovimiento: 'CONSIGNACION', liquidadaEl: new Date('2026-12-02T18:00:00Z') },
   ];
   KoreRemision.find.mockImplementation(() => ({ select: () => ({ sort: () => ({ limit: () => ({ lean: async () => memoria }) }) }) }));
   erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async () => []);
   erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => [
     { serieVenta: 'A0', folioVenta: '261003399', cobros: [cobro('2026-10-21T23:25:00Z', -2589), cobro('2026-12-15T22:34:54Z', -892.63)] },
     { serieVenta: 'A0', folioVenta: '261000500', serieFactura: 'FA0', folioFactura: '1234', cobros: [cobro('2026-11-02T18:00:00Z', -100)] },
+    { serieVenta: 'A0', folioVenta: '261002091', cobros: [] },
   ]);
   await generarYEsperar({ rfc: 'CCO011113663', centroCostoId: 1, fechaInicio: '2026-12-16' }, null);
   const { datos } = terminado();
   const sr = datos.depositosPendientesFactura.filter(d => d.idNumo === 'S/R');
   expect(sr.map(d => [d.remisiones[0], d.importe, d.saldadaAntes])).toEqual([['A0-261003399', 3481.63, true]]);
   expect(new Date(sr[0].fecha).toISOString()).toBe('2026-12-15T22:34:54.000Z');
+  expect((terminado().advertencias ?? []).join(' ')).not.toMatch('No se pudo confirmar');
   expect(KoreRemision.bulkWrite).toHaveBeenCalledWith([{ updateOne: { filter: { rfc: 'CCO011113663', serie: 'A0', folio: '261000500' }, update: { $set: { factura: 'FA0-1234' } } } }]);
   KoreRemision.find.mockImplementation(() => ({ select: () => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) }) }));
   erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);

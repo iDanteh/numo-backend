@@ -61,6 +61,11 @@ jest.mock('./estado-cuenta-pdf', () => ({
   parseEstadoCuentaReal: jest.fn(),
 }));
 
+jest.mock('./estado-cuenta-auditoria.service', () => ({
+  registrarAuditoriaEstadoCuenta: jest.fn().mockResolvedValue(undefined),
+  buscarArchivoDuplicado: jest.fn().mockResolvedValue(null),
+}));
+
 // CRITICAL de riesgo (revisión 4R): /correr y /export ahora calculan `rolActual`
 // vía hasOcultoRolesBypass(req.user) (mismo patrón que el resto de bank.routes.js,
 // ver /auxiliar ~línea 892) — necesita rbac-store mockeado, igual que
@@ -73,6 +78,7 @@ const request = require('supertest');
 const router  = require('./bank.routes');
 const conciliacionRealService = require('./conciliacion-real.service');
 const { parseEstadoCuentaReal } = require('./estado-cuenta-pdf');
+const estadoCuentaAuditoriaService = require('./estado-cuenta-auditoria.service');
 const { PERMISSIONS } = require('../../../shared/config/rbac');
 const { NotFoundError } = require('../../shared/errors/AppError');
 const rbacStore = require('../../../shared/services/rbac-store');
@@ -173,7 +179,20 @@ describe('POST /conciliacion-real/correr', () => {
       .attach('pdf', PDF_MINIMO, { filename: 'estado.pdf', contentType: 'application/pdf' });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ runId: 'run-1', resumen: { conciliado: 1, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0 } });
+    expect(res.body).toEqual({
+      runId: 'run-1',
+      resumen: { conciliado: 1, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0 },
+      archivoDuplicado: null,
+    });
+
+    // Auditoría (best-effort, nunca bloquea): se registra ANTES de correrConciliacion,
+    // con las mismas líneas ya parseadas y el mismo archivo/usuario.
+    expect(estadoCuentaAuditoriaService.registrarAuditoriaEstadoCuenta).toHaveBeenCalledWith(
+      'BBVA', '2026', '10', lineasParseadas,
+      { _id: 'user-test', nombre: 'Usuario de Prueba' },
+      expect.objectContaining({ nombre: 'estado.pdf' }),
+    );
+    expect(estadoCuentaAuditoriaService.buscarArchivoDuplicado).toHaveBeenCalledTimes(1);
 
     expect(parseEstadoCuentaReal).toHaveBeenCalledTimes(1);
     const [buffer, banco] = parseEstadoCuentaReal.mock.calls[0];
@@ -210,6 +229,28 @@ describe('POST /conciliacion-real/correr', () => {
 
     const [, , , , , , rolActualArg] = conciliacionRealService.correrConciliacion.mock.calls[0];
     expect(rolActualArg).toBeNull();
+  });
+
+  test('si el archivo ya se subió antes (mismo sha256), la corrida igual corre y la respuesta trae el aviso', async () => {
+    const lineasParseadas = [{ idx: 1, fecha: new Date('2026-10-05'), concepto: 'SPEI', deposito: 1000, retiro: null, saldo: 5000, numeroAutorizacion: null, referenciaNumerica: '123456789' }];
+    parseEstadoCuentaReal.mockResolvedValue({ lineas: lineasParseadas, meta: {} });
+    conciliacionRealService.correrConciliacion.mockResolvedValue({ runId: 'run-3', resumen: {} });
+    estadoCuentaAuditoriaService.buscarArchivoDuplicado.mockResolvedValueOnce({
+      runId: 'run-viejo', banco: 'BBVA', year: 2026, month: 9, fecha: new Date('2026-11-01'),
+    });
+
+    const res = await request(app)
+      .post('/conciliacion-real/correr')
+      .set('x-test-permissions', JSON.stringify(['banks:import', PERMISSIONS.BANKS_CONCILIACION_REAL]))
+      .field('banco', 'BBVA')
+      .field('year', '2026')
+      .field('month', '10')
+      .attach('pdf', PDF_MINIMO, { filename: 'estado.pdf', contentType: 'application/pdf' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.archivoDuplicado).toEqual(expect.objectContaining({ runId: 'run-viejo', banco: 'BBVA' }));
+    // Solo advertencia: correrConciliacion se invoca igual, la carga nunca se bloquea.
+    expect(conciliacionRealService.correrConciliacion).toHaveBeenCalledTimes(1);
   });
 });
 

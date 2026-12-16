@@ -279,7 +279,7 @@ function _pagadoNeto(c) {
 // "que salgan dentro de lo del día"). Salen de kore_remisiones (liquidadaEl desde PENDIENTES_DESDE); que
 // sigan sin factura lo confirma el historial de Kore y la factura que aparezca se guarda en la memoria
 // para no volver a preguntarla. Las más recientes primero, hasta MAX_ARRASTRE por reporte.
-const MAX_ARRASTRE = 500;
+const MAX_ARRASTRE = 1500;
 async function _saldadasAnteriores({ rfc, series, fechaInicio, excluir }) {
   const filtro = {
     rfc, serie: { $in: series.map(_serieK) }, tipoPago: 'PPD',

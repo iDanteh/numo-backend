@@ -36,6 +36,16 @@ function extraerHuella(banco, concepto, pdf = null) {
 }
 
 /**
+ * Todas las huellas del depósito: la principal (extraerHuella) más la del concepto y la del PDF
+ * cuando son distintas. El rastro aprende con todas, para que la referencia SPEI que ya se conocía
+ * no se pierda al llegar la CLABE del estado de cuenta (2026-12-16).
+ */
+function huellasDe(banco, concepto, pdf = null) {
+  const lista = [extraerHuella(banco, concepto, pdf), _huellaConcepto(banco, concepto), huellaDePdf(pdf)].filter(Boolean);
+  return lista.filter((h, i) => lista.findIndex(x => x.clave === h.clave) === i);
+}
+
+/**
  * Huella desde lo leído del estado de cuenta en PDF: CLABE de 18 dígitos (BBVA la trae con "00"
  * adelante, 20 dígitos) o la cuenta Azteca de 14 dígitos (traspasos entre cuentas Azteca).
  */
@@ -247,4 +257,4 @@ function extraerFoliosCortos(concepto) {
   return [...vistos.values()].slice(0, 5);
 }
 
-module.exports = { extraerHuella, huellaDePdf, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };
+module.exports = { extraerHuella, huellasDe, huellaDePdf, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };

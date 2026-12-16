@@ -197,6 +197,70 @@ describe('Capa 1f — elegibilidad: solo líneas realmente sin identificador', (
     expect(resumen.falta).toBe(0);
   });
 
+  test('DEPOSITO EFECTIVO Banamex con numeroAutorizacion real (AUT de caja que Numo nunca puede conocer): SI entra al fallback (Caso real 2026-12-16)', () => {
+    // Diagnóstico real contra el estado de cuenta Banamex de octubre 2026
+    // (PDF "10_2026 Banamex 6971.pdf" + Conciliacion-Banamex-2026-10-NoMatcheados.xlsx):
+    // el depósito "DEPOSITO EFECTIVO SUC. OCOTLAN | ... | CAJA 0005 AUT
+    // 04940474" ($10,792.00, SUC 0753, 01/10/2026) es la MISMA transacción
+    // que el BankMovement real de Numo (concepto "Depósito de efectivo |
+    // Sucursal: 753", mismo monto, misma fecha, mismo código de sucursal),
+    // pero Numo guardaba numeroAutorizacion="189543", sin ninguna relación
+    // con el AUT real del banco ("4940474") -- a diferencia de BBVA (donde
+    // este slip cae en referenciaNumerica y numeroAutorizacion queda null),
+    // Banamex SI puebla numeroAutorizacion con un valor que pasa
+    // tieneAuthReal() sin problema, así que _sinIdentificadorReal() debe
+    // reconocer el patrón ANTES de ese chequeo genérico. 134/169 líneas
+    // "Solo banco" de ese extracto (79%) tenían su gemelo exacto
+    // fecha+tipo+monto del lado Numo, bloqueadas por esta misma causa.
+    const linea = fakeLinea({
+      idx: 0, deposito: 10792, retiro: null,
+      concepto: 'DEPOSITO EFECTIVO SUC. OCOTLAN | MORELOS,OAX | CAJA 0005 AUT 04940474',
+      numeroAutorizacion: '4940474',
+    });
+    const cand = fakeCand({
+      _id: 'mov-deposito-banamex', folio: '050249', banco: 'Banamex', deposito: 10792, retiro: null,
+      concepto: 'Depósito de efectivo | Sucursal: 753 | Referencia Numérica: 0',
+      numeroAutorizacion: '189543',
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-deposito-banamex']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('DEPOSITO Banamex con numeroAutorizacion real pero SIN candidato huérfano: sigue en falta (no inventa un match)', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 10792, retiro: null,
+      concepto: 'DEPOSITO EFECTIVO SUC. OCOTLAN | MORELOS,OAX | CAJA 0005 AUT 04940474',
+      numeroAutorizacion: '4940474',
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].resultado).toBe('falta');
+    expect(resumen.falta).toBe(1);
+  });
+
+  test('PAGO RECIBIDO Banamex (transferencia, no depósito) con numeroAutorizacion real: NO entra al fallback', () => {
+    // Control negativo: la excepción es específica de conceptos que EMPIEZAN
+    // con "DEPOSITO" -- una transferencia Banamex con un AUT real sigue
+    // siendo un identificador comparable y debe seguir exigiendo matching
+    // normal, no el fallback por orden del día.
+    const linea = fakeLinea({
+      idx: 0, retiro: 100,
+      concepto: 'PAGO RECIBIDO DE BANCOPPEL POR ORDEN DE URIEL MENDOZA REF.0110260',
+      numeroAutorizacion: '123456',
+    });
+    const candHuerfano = fakeCand({ _id: 'mov-huerfano', banco: 'Banamex', folio: '000001', retiro: 100 });
+
+    const { lineasFinal, resumen } = matchear([linea], [candHuerfano], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].resultado).toBe('falta');
+    expect(resumen.falta).toBe(1);
+  });
+
   test.each([
     ['TERMINALES PUNTO DE VENTA', 'APLI TASA DE DES CREDITO | TERMINALES PUNTO DE VENTA Ref. 175092773', '175092773'],
     ['SICOCO', 'COM SERV BBVA NET CAS | SICOCO SEP 2026 Ref. 500224', '500224'],

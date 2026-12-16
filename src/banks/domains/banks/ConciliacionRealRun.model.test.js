@@ -53,9 +53,10 @@ describe('ConciliacionRealRun schema', () => {
     expect(path.defaultValue).toBe('procesando');
   });
 
-  test('resumen: 6 contadores en 0 por default', () => {
+  test('resumen: 7 contadores en 0 por default', () => {
     const doc = new ConciliacionRealRun(baseDocData());
     expect(doc.resumen.conciliado).toBe(0);
+    expect(doc.resumen.registrado).toBe(0);
     expect(doc.resumen.diferencia).toBe(0);
     expect(doc.resumen.ambiguo).toBe(0);
     expect(doc.resumen.falta).toBe(0);
@@ -75,12 +76,12 @@ describe('ConciliacionRealRun schema', () => {
     expect(docConDatos.resumen.porCapa).toEqual({ '1a': 1, '1f': 1 });
   });
 
-  test('lineas[]: default [], resultado requerido con el enum de 5 resultados', () => {
+  test('lineas[]: default [], resultado requerido con el enum de 6 resultados', () => {
     const doc = new ConciliacionRealRun(baseDocData());
     expect(doc.lineas).toEqual([]);
 
     const resultadoPath = ConciliacionRealRun.schema.path('lineas').schema.path('resultado');
-    expect(resultadoPath.enumValues.sort()).toEqual(['ambiguo', 'conciliado', 'diferencia', 'falta', 'fuera_mes']);
+    expect(resultadoPath.enumValues.sort()).toEqual(['ambiguo', 'conciliado', 'diferencia', 'falta', 'fuera_mes', 'registrado']);
     expect(resultadoPath.isRequired).toBe(true);
 
     const idxPath = ConciliacionRealRun.schema.path('lineas').schema.path('idx');

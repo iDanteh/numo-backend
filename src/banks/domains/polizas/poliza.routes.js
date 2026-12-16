@@ -6,6 +6,7 @@ const { authenticate, permit } = require('../../shared/middleware/auth.real');
 const { asyncHandler }         = require('../../shared/middleware/error-handler');
 const service                  = require('./poliza.service');
 const audit                    = require('./poliza-audit.service');
+const { buscarPolizaPorCxcs }  = require('./poliza-busqueda-por-cxc.repository');
 
 // Sin caracteres fuera de [A-Za-z0-9_-] en nombres de archivo dentro del ZIP —
 // mismo criterio que poliza-export-zip.service.js.
@@ -92,6 +93,28 @@ router.get('/borrador-candidatas',
   asyncHandler(async (req, res) => {
     const { rfc, ejercicio, periodo, soloCobranza } = req.query;
     res.json(await service.listBorradorCandidatas({ rfc, ejercicio, periodo, soloCobranza }));
+  }),
+);
+
+// POST /api/polizas/busqueda-por-cxc
+// Body: { cxcs: [{ serie, folioExterno }, ...] }
+// Fase B simplificada (2026-12-16): por cada CxC, busca en poliza_movimientos
+// por Serie-Folio (columna `serie`, excluye pólizas 'cancelada', exige
+// cfdi_uuid) y devuelve en qué póliza está contabilizada y su folio CONTPAQ.
+// No resuelve ambigüedad: si una Serie-Folio matchea más de una póliza no
+// cancelada, se devuelven todas (ver poliza-busqueda-por-cxc.repository.js).
+// Ruta estática antes de /:id a propósito, mismo criterio que /traspasos/generar.
+router.post('/busqueda-por-cxc',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    const cxcs = Array.isArray(req.body?.cxcs) ? req.body.cxcs : [];
+    const resultadoPorSerieFolio = await buscarPolizaPorCxcs(cxcs);
+    const resultados = cxcs.map((cxc) => {
+      const serieFolio = [cxc.serie, cxc.folioExterno].filter(Boolean).join('-') || null;
+      return { serie: cxc.serie ?? null, folioExterno: cxc.folioExterno ?? null, serieFolio, polizas: resultadoPorSerieFolio.get(serieFolio) ?? [] };
+    });
+    res.json({ resultados });
   }),
 );
 

@@ -34,9 +34,9 @@ describe('BankMovement schema — campos nuevos (conciliacion-manual-cxc-tags-id
 // eje SEPARADO de `status` que no se toca. Mismo criterio de prueba de forma (shape) que el
 // resto de este archivo — sin conexión real a Mongo.
 describe('BankMovement schema — conciliacionReal (conciliacion-bancaria-estado-cuenta-real)', () => {
-  test('conciliacionReal.estado: enum conciliado/diferencia/ambiguo/sobra/null, default null', () => {
+  test('conciliacionReal.estado: enum conciliado/registrado/diferencia/ambiguo/sobra/null, default null', () => {
     const path = BankMovement.schema.path('conciliacionReal').schema.path('estado');
-    expect(path.enumValues.filter(Boolean).sort()).toEqual(['ambiguo', 'conciliado', 'diferencia', 'sobra']);
+    expect(path.enumValues.filter(Boolean).sort()).toEqual(['ambiguo', 'conciliado', 'diferencia', 'registrado', 'sobra']);
     expect(path.enumValues).toContain(null);
     expect(path.defaultValue).toBeNull();
   });

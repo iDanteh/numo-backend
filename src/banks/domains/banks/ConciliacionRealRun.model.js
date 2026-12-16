@@ -87,10 +87,11 @@ const conciliacionRealRunSchema = new mongoose.Schema({
   },
 
   // Conteos para el history endpoint (GET /conciliacion-real/corridas) sin tener que recorrer
-  // `lineas[]` cada vez. Mismas 6 categorías que la respuesta de correrConciliacion (ver
-  // design.md "Data Flow" — run summary).
+  // `lineas[]` cada vez. Mismas 7 categorías que la respuesta de correrConciliacion (ver
+  // design.md "Data Flow" — run summary; 'registrado' agregado Fase A 2026-12-15).
   resumen: {
     conciliado:  { type: Number, default: 0 },
+    registrado:  { type: Number, default: 0 },
     diferencia:  { type: Number, default: 0 },
     ambiguo:     { type: Number, default: 0 },
     falta:       { type: Number, default: 0 },
@@ -128,14 +129,17 @@ const conciliacionRealRunSchema = new mongoose.Schema({
       numeroAutorizacion:  { type: String, default: null },
       referenciaNumerica:  { type: String, default: null },
 
-      // 'conciliado'  — Capa A matcheó y (retiro, o diferencia===0 exacto)
-      // 'diferencia'  — Capa A matcheó pero diferencia!=0 (visible-no-conciliado)
+      // 'conciliado'  — Capa A matcheó y (retiro, o diferencia===0 exacto Y todas las CxC
+      //                 vinculadas tienen folioFiscal — facturado)
+      // 'registrado'  — igual que 'conciliado' pero sin folioFiscal completo (no facturado
+      //                 todavía) — cruce con pólizas CONTPAQ (Fase A, 2026-12-15)
+      // 'diferencia'  — Capa A matcheó pero diferencia!=0 (visible-no-conciliado, "por conciliar")
       // 'ambiguo'     — 2+ candidatos para esta línea, o el candidato fue reclamado por 2+ líneas
       // 'falta'       — ningún BankMovement comparte fecha+importe+numeroAutorizacion/referencia ("missing in Numo")
       // 'fuera_mes'   — la línea cae fuera del mes seleccionado; no participó del matching
       resultado: {
         type:     String,
-        enum:     ['conciliado', 'diferencia', 'ambiguo', 'falta', 'fuera_mes'],
+        enum:     ['conciliado', 'registrado', 'diferencia', 'ambiguo', 'falta', 'fuera_mes'],
         required: true,
       },
 

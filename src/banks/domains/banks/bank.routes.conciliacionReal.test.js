@@ -54,6 +54,7 @@ jest.mock('./conciliacion-real.service', () => ({
   listarCorridas:         jest.fn(),
   revertirCorrida:        jest.fn(),
   exportarNoConciliados:  jest.fn(),
+  obtenerCruceConPolizas: jest.fn(),
 }));
 
 jest.mock('./estado-cuenta-pdf', () => ({
@@ -285,6 +286,58 @@ describe('GET /conciliacion-real/corridas/:runId', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ runId: 'run-1', estado: 'aplicada', lineas: [] });
     expect(conciliacionRealService.obtenerCorrida).toHaveBeenCalledWith('run-1');
+  });
+});
+
+// GET /conciliacion-real/corridas/:runId/cruce-polizas — change conciliacion-manual-fase-c
+// (2026-12-16, vista de solo lectura: cruza Fase A con Fase B). Mismo permiso que
+// GET /corridas/:runId (BANKS_READ + BANKS_CONCILIACION_REAL) — una vista de lectura
+// más sobre la misma corrida (design.md).
+describe('GET /conciliacion-real/corridas/:runId/cruce-polizas', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = appConRouter();
+  });
+
+  test('403 sin ningún permiso otorgado (simula no autenticado)', async () => {
+    const res = await request(app).get('/conciliacion-real/corridas/run-1/cruce-polizas');
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCruceConPolizas).not.toHaveBeenCalled();
+  });
+
+  test('403 con banks:read pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/run-1/cruce-polizas')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCruceConPolizas).not.toHaveBeenCalled();
+  });
+
+  test('404 cuando el runId no existe', async () => {
+    conciliacionRealService.obtenerCruceConPolizas.mockRejectedValue(new NotFoundError('Corrida de conciliación'));
+
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/no-existe/cruce-polizas')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    expect(res.status).toBe(404);
+  });
+
+  test('happy path: delega en obtenerCruceConPolizas con el runId', async () => {
+    const cruce = { runId: 'run-1', banco: 'BBVA', year: 2026, month: 10, lineas: [] };
+    conciliacionRealService.obtenerCruceConPolizas.mockResolvedValue(cruce);
+
+    const res = await request(app)
+      .get('/conciliacion-real/corridas/run-1/cruce-polizas')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(cruce);
+    expect(conciliacionRealService.obtenerCruceConPolizas).toHaveBeenCalledWith('run-1');
   });
 });
 

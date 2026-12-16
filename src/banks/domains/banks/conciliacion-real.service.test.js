@@ -88,11 +88,18 @@ describe('_clasificarCandidato — tolerancia $0 exacta (NO la de $1 de erpCuadr
     expect(r.conciliado).toBe(true);
   });
 
-  test('no-retiro, identificado, diferencia EXACTA 0: conciliado', () => {
+  test('no-retiro, identificado, diferencia EXACTA 0, CxC facturada (folioFiscal): conciliado', () => {
+    const mov = fakeMov({
+      deposito: 1000, status: 'identificado', saldoErp: 1000, erpLinks: [{ erpId: 'E1', folioFiscal: 'UUID-1' }],
+    });
+    expect(_clasificarCandidato(mov)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+  });
+
+  test('no-retiro, identificado, diferencia EXACTA 0, CxC SIN folioFiscal: registrado (no facturado) — Fase A cruce con pólizas', () => {
     const mov = fakeMov({
       deposito: 1000, status: 'identificado', saldoErp: 1000, erpLinks: [{ erpId: 'E1' }],
     });
-    expect(_clasificarCandidato(mov)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+    expect(_clasificarCandidato(mov)).toEqual({ resultado: 'registrado', conciliado: false, diferencia: 0 });
   });
 
   test('no-retiro, identificado, 0<|diferencia|<=1 (CUADRA con erpCuadra $1, pero NO con los $0 exactos): diferencia', () => {
@@ -186,9 +193,9 @@ describe('correrConciliacion — validación de entrada', () => {
 });
 
 describe('correrConciliacion — Capa A + Capa B (matching y clasificación)', () => {
-  test('match exacto (Capa 1b, auth) + identificado + diferencia 0: conciliado, persiste bulkWrite y _changelog', async () => {
+  test('match exacto (Capa 1b, auth) + identificado + diferencia 0 + CxC facturada: conciliado, persiste bulkWrite y _changelog', async () => {
     const cand = fakeMov({
-      _id: 'mov-1', numeroAutorizacion: '123456', deposito: 1000, status: 'identificado', saldoErp: 1000, erpLinks: [{ erpId: 'E1' }],
+      _id: 'mov-1', numeroAutorizacion: '123456', deposito: 1000, status: 'identificado', saldoErp: 1000, erpLinks: [{ erpId: 'E1', folioFiscal: 'UUID-1' }],
     });
     mockCandidatos([cand]);
     const linea = fakeLinea({ idx: 0, numeroAutorizacion: '123456', deposito: 1000 });
@@ -196,7 +203,7 @@ describe('correrConciliacion — Capa A + Capa B (matching y clasificación)', (
     const resultado = await correrConciliacion('BBVA', 2026, 11, [linea], USER);
 
     expect(resultado.resumen).toEqual({
-      conciliado: 1, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0, porCapa: { '1b': 1 },
+      conciliado: 1, registrado: 0, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0, porCapa: { '1b': 1 },
     });
     expect(resultado.lineas[0].resultado).toBe('conciliado');
     expect(resultado.lineas[0].capa).toBe('1b');

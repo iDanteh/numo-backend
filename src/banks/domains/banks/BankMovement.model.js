@@ -353,15 +353,21 @@ const bankMovementSchema = new mongoose.Schema({
   // "Progressive Re-upload" en spec.md: la corrida más reciente siempre gana.
   conciliacionReal: {
     type: {
-      // 'conciliado'   — Capa A matcheó Y (retiro, o diferencia===0 exacto)
-      // 'diferencia'   — Capa A matcheó pero diferencia!=0 (visible-no-conciliado)
+      // 'conciliado'   — Capa A matcheó Y (retiro, o diferencia===0 exacto Y TODAS las
+      //                  CxC vinculadas en erpLinks[] tienen folioFiscal — facturado)
+      // 'registrado'   — igual que 'conciliado' (retiro no aplica, diferencia===0,
+      //                  identificado) pero AL MENOS UNA CxC vinculada no tiene
+      //                  folioFiscal todavía (no facturado) — cruce con pólizas CONTPAQ
+      //                  (Fase A, 2026-12-15, clasificador contable)
+      // 'diferencia'   — Capa A matcheó pero diferencia!=0 (visible-no-conciliado,
+      //                  "por conciliar" — el folioFiscal no rescata este caso)
       // 'ambiguo'      — Capa A encontró 2+ candidatos, o este movimiento fue reclamado
       //                  por 2+ líneas del estado de cuenta
       // 'sobra'        — este movimiento está en el banco+mes de la corrida pero ninguna
       //                  línea del estado de cuenta lo referencia ("extra en Numo")
       estado: {
         type:    String,
-        enum:    ['conciliado', 'diferencia', 'ambiguo', 'sobra', null],
+        enum:    ['conciliado', 'registrado', 'diferencia', 'ambiguo', 'sobra', null],
         default: null,
       },
       // true ÚNICAMENTE cuando estado==='conciliado'. Tolerancia $0 exacta (ver

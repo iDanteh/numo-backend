@@ -47,16 +47,58 @@ const { erpDiferencia } = require('./erp-cuadre.util');
  * `retiro > 0` es el mismo criterio que usa el resto de bank.service.js para
  * filtrar `tipo==='retiro'`.
  *
- * @param {{retiro:number|null, status:string, saldoErp:?number, erpLinks:Array}} cand
- * @returns {{resultado:'conciliado'|'diferencia', conciliado:boolean, diferencia:?number}}
+ * Fase A del cruce con pólizas CONTPAQ (clasificador contable, confirmado con
+ * el usuario 2026-12-15): cuando diferencia===0 e identificado, el antiguo
+ * bucket único "conciliado" se divide según si TODAS las CxC vinculadas
+ * (`erpLinks[]`) tienen `folioFiscal` — si falta en UNA SOLA (caso mixto
+ * confirmado explícitamente con el usuario, no se asume), el movimiento no se
+ * considera facturado todavía: 'registrado' en vez de 'conciliado'.
+ * `conciliado:true` solo cuando resultado==='conciliado' (ver comentario de
+ * BankMovement.model.js#conciliacionReal.conciliado) — 'registrado' deja
+ * `conciliado:false` a propósito: significa "ya cuadra con el banco pero
+ * todavía no está facturado", no cierre contable.
+ *
+ * @param {{retiro:number|null, status:string, saldoErp:?number, erpLinks:Array<{folioFiscal:?string}>, ficha:?string}} cand
+ * @returns {{resultado:'conciliado'|'registrado'|'diferencia', conciliado:boolean, diferencia:?number}}
  */
+function _todasFacturadas(erpLinks) {
+  return (erpLinks || []).length > 0 && erpLinks.every((link) => !!link.folioFiscal);
+}
+
+// Tolerancia de PUNTO FLOTANTE (no de negocio): sumar varios montos en JS puede
+// dejar residuos como -3.637978807091713e-12 en vez de 0 exacto (caso real
+// 2026-12-16, Ref. 0019663012, movimiento con 5 erpLinks). $0.005 es bastante
+// menor a 1 centavo real — nunca absorbe una diferencia genuina (ver el test
+// "1 centavo NO se absorbe"), solo ruido de redondeo. Distinta de
+// ERP_TOLERANCE ($1.00, erp-cuadre.util.js#erpCuadra), que sigue intacta y es
+// una tolerancia de NEGOCIO para `identificado` en el resto del sistema — no
+// confundir ambas.
+const DIFERENCIA_EPSILON = 0.005;
+
+function _esDiferenciaCero(diferencia) {
+  return diferencia != null && Math.abs(diferencia) < DIFERENCIA_EPSILON;
+}
+
 function _clasificarCandidato(cand) {
   const diferencia = erpDiferencia(cand);
   if (cand.retiro > 0) {
     return { resultado: 'conciliado', conciliado: true, diferencia };
   }
-  const conciliado = cand.status === 'identificado' && diferencia === 0;
-  return { resultado: conciliado ? 'conciliado' : 'diferencia', conciliado, diferencia };
+  // Identificado por FICHA física (ticket de depósito, BankMovement.model.js#ficha)
+  // en vez de por CxC/erpLinks — vía de identificación real que erpDiferencia()
+  // no puede evaluar (erpLinks vacío -> diferencia:null, ver erp-cuadre.util.js).
+  // Una ficha nunca trae folioFiscal, así que esto nunca es 'conciliado'
+  // (facturado) — es 'registrado', mismo espíritu que "identificado pero no
+  // facturado todavía". Caso real 2026-12-16, Ref. 297530: identificado por
+  // ficha, caía en 'diferencia' aunque estuviera perfectamente resuelto.
+  if (cand.status === 'identificado' && !(cand.erpLinks || []).length && cand.ficha) {
+    return { resultado: 'registrado', conciliado: false, diferencia };
+  }
+  if (!(cand.status === 'identificado' && _esDiferenciaCero(diferencia))) {
+    return { resultado: 'diferencia', conciliado: false, diferencia };
+  }
+  const facturado = _todasFacturadas(cand.erpLinks);
+  return { resultado: facturado ? 'conciliado' : 'registrado', conciliado: facturado, diferencia };
 }
 
 function _snapshotLinea(linea, resultado, movementIds, capa, diferencia) {
@@ -327,7 +369,7 @@ function calcularMatching({
   }
 
   const resumen = {
-    conciliado: 0, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0,
+    conciliado: 0, registrado: 0, diferencia: 0, ambiguo: 0, falta: 0, sobra: 0, fueraDeMes: 0,
   };
   const lineasFinal = [];
 
@@ -402,13 +444,16 @@ function calcularMatching({
 
   // WARNING de resiliencia (revisión 4R): desglose por capa de match
   // (MATCH_LAYER, bank-match.predicates.js) de las líneas efectivamente
-  // matcheadas (conciliado/diferencia) — para que el panel pueda distinguir
-  // un match determinístico (1a-1e) de uno heurístico (1f, "orden del día")
-  // de un vistazo. Solo cuenta líneas con capa no-null (ambiguo/falta/
-  // fuera_mes siempre tienen capa:null, ver _snapshotLinea).
+  // matcheadas (conciliado/registrado/diferencia) — para que el panel pueda
+  // distinguir un match determinístico (1a-1e) de uno heurístico (1f, "orden
+  // del día") de un vistazo. 'registrado' cuenta igual que 'conciliado' acá:
+  // ambos fueron resueltos por una capa real de match, la única diferencia es
+  // contable (folioFiscal), no de calidad del match. Solo cuenta líneas con
+  // capa no-null (ambiguo/falta/fuera_mes siempre tienen capa:null, ver
+  // _snapshotLinea).
   const porCapa = {};
   for (const l of lineasFinal) {
-    if ((l.resultado === 'conciliado' || l.resultado === 'diferencia') && l.capa != null) {
+    if ((l.resultado === 'conciliado' || l.resultado === 'registrado' || l.resultado === 'diferencia') && l.capa != null) {
       porCapa[l.capa] = (porCapa[l.capa] || 0) + 1;
     }
   }

@@ -120,7 +120,7 @@ test('depósito ya ligado en parte: lo aplicado y lo que resta', () => {
   const { _yaLigado } = require('./cuentas-clientes.service');
   expect(_yaLigado({ deposito: 19989.58, erpLinks: [{ serie: 'B0', folioExterno: '261101949', saldoPagado: 19982.62 }] }))
     .toEqual({ facturas: ['B0-261101949'], detalle: [{ erpId: null, remision: 'B0-261101949', total: null, liquidaCon: 19982.62 }],
-      aplicado: 19982.62, resta: 6.96, variacion: true });
+      aplicado: 19982.62, resta: 6.96, variacion: true, sobranteDe: null });
   // Sobrante grande: no es variación, es algo por aplicar.
   expect(_yaLigado({ deposito: 195671.48, erpLinks: [{ serie: 'B0', folioExterno: '1', saldoPagado: 194162.97, total: 194162.97 }] }).variacion).toBe(false);
   expect(_yaLigado({ deposito: 100, erpLinks: [] })).toBeNull();

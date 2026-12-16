@@ -76,6 +76,10 @@ async function cobrosCajaDeGlobales({ rfc, facturas }) {
       const cobros = [];
       for (const k of c.cobros ?? []) {
         if (!k.fecha || String(k.serieOrigen ?? '').trim().toUpperCase() === 'CBT') continue;
+        // Cargo (monto positivo, p. ej. APA = el saldo a favor de esta nota aplicado a OTRA nota): no es un
+        // cobro de esta remisión (2026-12-15, A0-261001169 entregó $802.63 a A0-261003399 y salía como si
+        // hubiera pagado $802.63 de saldo a favor). Kore da los pagos en negativo.
+        if (Number(k.monto) > 0) continue;
         const fps = k.formasPago ?? [];
         const monto = Math.abs(Number(k.monto) || 0);
         const pago = _r2(fps.reduce((s, fp) => s + (Number(fp.monto) || 0), 0));

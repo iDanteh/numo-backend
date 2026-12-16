@@ -453,6 +453,23 @@ test('S/R de Kore: lo pagado desde el inicio; el saldo a favor entregado (APA) r
   expect(sr[1].formasPago).toMatchObject({ efectivo: 2948.03, otras: -802.63 });
   // Fecha del renglón = el cobro del día del reporte, no el primero de la historia.
   expect(new Date(sr[0].fecha).toISOString()).toBe('2026-12-15T22:34:54.000Z');
+  expect((terminado().advertencias ?? []).join(' ')).not.toMatch('cobros desde el inicio');
+  erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);
+});
+
+// 2026-12-15 (usuario): si Kore no da los cobros desde el inicio, el importe es solo el del rango → aviso.
+test('S/R de Kore: sin los cobros desde el inicio → importe del rango y advertencia', async () => {
+  const rem = { serieVenta: 'A0', folioVenta: '261003399', fechaCreacion: '2026-10-20T16:00:00Z', cobros: [
+    { fecha: '2026-12-15T22:34:54Z', monto: -802.63, serieOrigen: 'CPF', formasPago: [{ claveSat: '30', nombre: 'SALDO A FAVOR', monto: 802.63 }] }] };
+  erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async ({ centro }) => (centro === 'A0' ? [rem] : []));
+  erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => { throw new Error('429'); });
+  koreRem.infoRemisiones.mockResolvedValue({ sinRespuesta: 0, consultadas: 1, info: new Map([
+    ['A0|261003399', { tipoPago: 'PPD', nombreTipoMovimiento: 'CONSIGNACION', nombre: 'MATERIALES', saldoActual: 0 }],
+  ]) });
+  await generarYEsperar({ rfc: 'CCO011113663', centroCostoId: 1, fechaInicio: '2026-12-15' }, null);
+  const { datos, advertencias } = terminado();
+  expect(datos.depositosPendientesFactura.filter(d => d.idNumo === 'S/R').map(d => d.importe)).toEqual([802.63]);
+  expect(advertencias.join(' ')).toMatch('Kore no respondió los cobros desde el inicio de 1 remisión(es) sin depósito en Bancos (A0-261003399)');
   erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);
 });
 

@@ -114,3 +114,19 @@ test('abono ya ligado en Bancos a la misma remisión y monto: no se repite aunqu
   const renglones = porFactura.flatMap(f => f.depositos);
   expect(renglones.filter(d => d.banco === 'SALDO A FAVOR')).toEqual([]);
 });
+
+// 2026-12-15 (A0-261001169 → A0-261003399): el saldo a favor que una nota ENTREGA a otra (APA, monto
+// positivo en Kore) no es un cobro suyo; el de la nota que lo recibe (CPF, negativo) sí sale.
+test('saldo a favor entregado a otra nota (APA, cargo) no sale como cobro; el recibido sí', async () => {
+  erp.obtenerDesglosesCobroPorFactura.mockResolvedValue([
+    { serieVenta: 'A0', folioVenta: '261001169', fechaCreacion: '2026-10-08T00:21:00Z', cobros: [
+      cobro('APA', -802.63, '2026-12-15T22:34:54Z', [fp('30', 'SALDO A FAVOR', 802.63)]),
+    ] },
+    { serieVenta: 'A0', folioVenta: '261003399', fechaCreacion: '2026-10-20T23:31:00Z', cobros: [
+      cobro('CPF', 802.63, '2026-12-15T22:34:54Z', [fp('30', 'SALDO A FAVOR', 802.63)]),
+    ] },
+  ]);
+  BankMovement.find.mockReturnValue(lean([]));
+  const { porFactura } = await cobrosCajaDeGlobales({ rfc: 'X', facturas: [{ uuid: 'g', serie: 'A0', folio: '261299999' }] });
+  expect(porFactura[0].depositos.map(d => [d.banco, d.importe, d.remisiones])).toEqual([['SALDO A FAVOR', 802.63, ['A0-261003399']]]);
+});

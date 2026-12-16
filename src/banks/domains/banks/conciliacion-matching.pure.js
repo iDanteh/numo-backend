@@ -25,7 +25,7 @@
 // erp-cuadre.util.js#erpDiferencia), mismo criterio de ambigüedad.
 
 const {
-  evaluarCandidato, tieneAuthReal, BNET_RE, DEPOSITO_EFECTIVO_RE, MATCH_LAYER,
+  evaluarCandidato, tieneAuthReal, BNET_RE, DEPOSITO_EFECTIVO_RE, DEPOSITO_BANAMEX_RE, MATCH_LAYER,
 } = require('./bank-match.predicates');
 const { CONCEPTO_FOLIO_FIJO_RE } = require('./bank-ids');
 const { erpDiferencia } = require('./erp-cuadre.util');
@@ -180,7 +180,17 @@ function _snapshotLinea(linea, resultado, movementIds, capa, diferencia) {
 // estado de cuenta BBVA real (octubre 2026, tras el fix de depósitos en
 // efectivo): 56/57 movimientos que deberían matchear y no matcheaban eran
 // TERMINALES PUNTO DE VENTA bloqueados por esta misma causa.
+// Excepción DEPOSITO Banamex (diagnóstico real, ver DEPOSITO_BANAMEX_RE en
+// bank-match.predicates.js): a diferencia de BBVA (donde el slip de caja cae
+// en referenciaNumerica y numeroAutorizacion queda null), Banamex SÍ puebla
+// numeroAutorizacion con el "AUT" que el banco asigna al procesar el depósito
+// físico (derivarIdsBanamex, bank-ids.js) -- un valor que pasa tieneAuthReal()
+// sin problema. Por eso este chequeo va ANTES del tieneAuthReal(numeroAutorizacion)
+// genérico de abajo: si se evaluara después (como la excepción de BBVA), ese
+// chequeo genérico ya habría retornado false y esta rama nunca se alcanzaría.
 function _sinIdentificadorReal(linea) {
+  if (linea.banco === 'Banamex' && DEPOSITO_BANAMEX_RE.test(linea.concepto || '')) return true;
+
   if (tieneAuthReal(linea.banco, linea.numeroAutorizacion)) return false;
   if (
     linea.banco === 'BBVA' &&

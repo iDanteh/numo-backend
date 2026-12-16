@@ -24,6 +24,7 @@ const { Op } = require('sequelize');
 const { ReportePorFacturar, User } = require('../../../shared/models/postgres');
 const CFDI         = require('../../../visor/models/CFDI');
 const BankMovement = require('../banks/BankMovement.model');
+const KoreRemision = require('../erp/KoreRemision.model');
 const centrosSvc   = require('../centros-costo/centros-costo.service');
 const { _uuidsPorFechaEfectiva } = require('../cfdi-mapping/cfdi-poliza-generator.service');
 const { detectarMovimientosMostrador, detectarDepositosPendientesFactura, detectarDepositosEfectivoSinAsociar, formasPagoDeCuentas, esEstatusPorFacturar } = require('../cfdi-mapping/mostrador.service');
@@ -273,6 +274,26 @@ function _pagadoNeto(c) {
   return { importe, fp };
 }
 
+// Remisiones PPD por facturar ya SALDADAS ANTES del rango y sin factura (2026-12-16, pedido del usuario:
+// A0-261003399 solo salía el día de su último cobro, "si sigue por facturar debería mostrarlo el 16" →
+// "que salgan dentro de lo del día"). Salen de kore_remisiones (liquidadaEl desde PENDIENTES_DESDE); que
+// sigan sin factura lo confirma el historial de Kore y la factura que aparezca se guarda en la memoria
+// para no volver a preguntarla. Las más recientes primero, hasta MAX_ARRASTRE por reporte.
+const MAX_ARRASTRE = 500;
+async function _saldadasAnteriores({ rfc, series, fechaInicio, excluir }) {
+  const filtro = {
+    rfc, serie: { $in: series.map(_serieK) }, tipoPago: 'PPD',
+    nombreTipoMovimiento: { $in: ['POR FACTURAR', 'CONSIGNACION'] },
+    liquidadaEl: { $gte: new Date(`${PENDIENTES_DESDE}T00:00:00.000-06:00`), $lt: new Date(`${fechaInicio}T00:00:00.000-06:00`) },
+    factura: null,
+  };
+  const docs = await KoreRemision.find(filtro).select('serie folio nombre tipoPago nombreTipoMovimiento liquidadaEl')
+    .sort({ liquidadaEl: -1 }).limit(MAX_ARRASTRE + excluir.size).lean();
+  const lista = docs.filter(d => !excluir.has(`${_serieK(d.serie)}|${String(d.folio).trim()}`));
+  const total = lista.length > MAX_ARRASTRE ? await KoreRemision.countDocuments(filtro) : lista.length;
+  return { lista: lista.slice(0, MAX_ARRASTRE), sinRevisar: Math.max(0, total - MAX_ARRASTRE) };
+}
+
 function _soloCobroCaja(c) {
   const reales = (c?.cobros ?? []).filter(x => Number(x?.monto) < 0 && _serieK(x?.serieOrigen) !== 'RET');
   return reales.length > 0 && reales.every(x => _serieK(x.serieOrigen) === 'CBT');
@@ -289,12 +310,14 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
   const fechaHasta = new Date(`${fechaFin}T23:59:59.999-06:00`).toISOString();
 
   const candidatasPorClave = new Map();
+  const vistas = new Set([...remisionesBancos].map(r => String(r).trim().toUpperCase().replace('-', '|')));
   for (const serie of series) {
     const cuentas = await obtenerDesglosesCobroAlmacenPorCentro({ rfc, centro: serie, fechaDesde, fechaHasta }).catch(() => []);
     for (const c of cuentas ?? []) {
       const s = _serieK(c.serieVenta);
       const f = String(c.folioVenta ?? '').trim();
       if (!s || !f) continue;
+      vistas.add(`${s}|${f}`);
       if (c.serieFactura) continue; // ya facturada
       const rem = `${s}-${f}`;
       if (remisionesBancos.has(rem)) continue; // ya aparece vía Bancos
@@ -303,10 +326,11 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
       if (!candidatasPorClave.has(k)) candidatasPorClave.set(k, c);
     }
   }
-  if (!candidatasPorClave.size) return { saldadas: [], conSaldo: [], sinRespuesta: 0, sinSaldo: 0 };
+  const anteriores = await _saldadasAnteriores({ rfc, series, fechaInicio, excluir: vistas });
+  if (!candidatasPorClave.size && !anteriores.lista.length) return { saldadas: [], conSaldo: [], sinRespuesta: 0, sinSaldo: 0, sinRevisar: anteriores.sinRevisar };
 
   const candidatas = [...candidatasPorClave.values()];
-  const { info, sinRespuesta } = await infoRemisiones({
+  const { info, sinRespuesta } = !candidatas.length ? { info: new Map(), sinRespuesta: 0 } : await infoRemisiones({
     rfc,
     remisiones: candidatas.map(c => ({
       serie: _serieK(c.serieVenta),
@@ -328,12 +352,27 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     const ki = info.get(_clave(c));
     return ki && ki.tipoPago === 'PPD' && esEstatusPorFacturar(ki.nombreTipoMovimiento);
   });
+  // Saldadas antes del rango: sin cobros en el rango; su info sale de la memoria (saldo 0).
+  const deAntes = new Set();
+  for (const d of anteriores.lista) {
+    const k = `${_serieK(d.serie)}|${String(d.folio).trim()}`;
+    deAntes.add(k);
+    info.set(k, { nombre: d.nombre, tipoPago: d.tipoPago, nombreTipoMovimiento: d.nombreTipoMovimiento, saldoActual: 0, liquidadaEl: d.liquidadaEl });
+    ppd.push({ serieVenta: d.serie, folioVenta: d.folio, cobros: [] });
+  }
   const desdeInicio = await _cobrosDesdeInicio(rfc, ppd);
   const sinHistorial = [];
+  let anterioresSinConfirmar = 0;
+  const facturadasMemoria = [];
   for (const cRango of ppd) {
     const k = _clave(cRango);
     const koreInfo = info.get(k);
     const historial = desdeInicio.get(k)?.cobros?.length ? desdeInicio.get(k).cobros : null;
+    if (deAntes.has(k)) {
+      const h = desdeInicio.get(k);
+      if (!historial) { anterioresSinConfirmar++; continue; } // Kore no respondió: no se sabe si ya se facturó
+      if (h.serieFactura) { facturadasMemoria.push({ k, factura: `${_serieK(h.serieFactura)}-${String(h.folioFactura ?? '').trim()}` }); continue; }
+    }
     // Sin historial de Kore: solo los cobros del rango → se avisa (2026-12-15, pedido del usuario).
     if (!historial) sinHistorial.push(`${_serieK(cRango.serieVenta)}-${String(cRango.folioVenta ?? '').trim()}`);
     const c = historial ? { ...cRango, cobros: historial } : cRango;
@@ -363,7 +402,8 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     // creación de la remisión (MARINA LOPEZ A0-261004828, creada el 28-oct y
     // pagada el 12-nov, salía el 28-oct y su pago no contaba como PAGO INICIAL;
     // y el depósito de un pago MIXTO se buscaba ±15 días de la creación).
-    const fechasCobro = (cRango.cobros ?? []).map(x => new Date(x.fecha)).filter(x => !isNaN(x)); // del rango del reporte
+    // Del rango del reporte; las saldadas antes del rango, su último cobro.
+    const fechasCobro = ((deAntes.has(k) ? c.cobros : cRango.cobros) ?? []).map(x => new Date(x.fecha)).filter(x => !isNaN(x));
     const fechaCobro = fechasCobro.length ? new Date(Math.max(...fechasCobro))
       : c.fechaCreacion ? new Date(c.fechaCreacion) : new Date();
 
@@ -445,9 +485,16 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
       ppdPorFacturar: true,
       saldo:       saldoFila(),
       deKore:      true,
+      ...(deAntes.has(k) ? { saldadaAntes: true } : {}),
     });
   }
-  return { saldadas, conSaldo, sinRespuesta, sinSaldo, sinHistorial };
+  if (facturadasMemoria.length) {
+    await KoreRemision.bulkWrite(facturadasMemoria.map(({ k, factura }) => {
+      const [serie, folio] = k.split('|');
+      return { updateOne: { filter: { rfc, serie, folio }, update: { $set: { factura } } } };
+    })).catch(() => {});
+  }
+  return { saldadas, conSaldo, sinRespuesta, sinSaldo, sinHistorial, anterioresSinConfirmar, sinRevisar: anteriores.sinRevisar };
 }
 
 // Calcula el contenido del reporte (sin guardarlo) — lo usan generar y actualizar.
@@ -492,6 +539,10 @@ async function _calcular({ rfc, centroCostoId, fechaInicio, fechaFin }, onAvance
     const n = pendientesKore.sinHistorial.length;
     const ej = pendientesKore.sinHistorial.slice(0, 5).join(', ') + (n > 5 ? '…' : '');
     advertencias.push(`Kore no respondió los cobros desde el inicio de ${n} remisión(es) sin depósito en Bancos (${ej}) — su importe es solo lo cobrado en el rango del reporte, no todo lo pagado; vuelve a actualizarlo más tarde.`);
+  }
+  if (pendientesKore.anterioresSinConfirmar || pendientesKore.sinRevisar) {
+    const n = (pendientesKore.anterioresSinConfirmar || 0) + (pendientesKore.sinRevisar || 0);
+    advertencias.push(`No se pudo confirmar con Kore si ${n} remisión(es) saldada(s) en días anteriores ya tienen factura — pueden faltar en "PENDIENTE GENERAR FACTURA"; vuelve a actualizarlo más tarde.`);
   }
   if (pendientesKore.sinSaldo) {
     advertencias.push(`Kore no respondió el saldo de ${pendientesKore.sinSaldo} remisión(es) sin depósito en Bancos — van en "CON PENDIENTES DE PAGO" porque no se pudo confirmar que estén saldadas; vuelve a actualizarlo más tarde.`);

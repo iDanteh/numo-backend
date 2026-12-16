@@ -1,7 +1,7 @@
 'use strict';
 
 // Formatos de concepto de cada banco (datos inventados, misma forma que los reales).
-const { extraerHuella, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
+const { extraerHuella, huellasDe, mismoCliente, palabraBusqueda } = require('./huella-ordenante');
 
 test('BBVA pago de tercero: cuenta BNET de 10 dígitos', () => {
   expect(extraerHuella('BBVA', 'PAGO CUENTA DE TERCERO / 0012345678 BNET 0123456789 A0260300001'))
@@ -313,4 +313,12 @@ test('estado de cuenta en PDF: CLABE de quien pagó cuando el concepto no la tra
   // Cuenta Azteca de 14 dígitos; cuentas raras no
   expect(extraerHuella('Azteca', 'Envio', { cuenta: '58241389897484' }).clave).toBe('CLABE:58241389897484');
   expect(extraerHuella('Azteca', 'Envio', { cuenta: '1234' })).toBeNull();
+});
+
+test('huellasDe: la referencia SPEI se conserva junto a la CLABE del PDF', () => {
+  const c = 'SPEI RECIBIDOBANORTE / 0164678724 072 0123456pago';
+  const hs = huellasDe('BBVA', c, { cuenta: '00072610011679023252' }).map(h => h.clave);
+  expect(hs[0]).toBe('CLABE:072610011679023252');
+  expect(hs).toContain(extraerHuella('BBVA', c).clave);
+  expect(huellasDe('BBVA', c).map(h => h.clave)).toEqual([extraerHuella('BBVA', c).clave]);
 });

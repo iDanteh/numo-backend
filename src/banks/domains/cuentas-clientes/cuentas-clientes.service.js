@@ -245,14 +245,34 @@ async function _clientesDeRemisiones(rems) {
   return out;
 }
 
-/** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre o RFC. */
+/**
+ * Huellas (cuentas que pagaron) de los depósitos que coinciden con el texto: autorización, referencia
+ * numérica o folio de Bancos (exactos), o la nota ligada ('M0-260300927' o '260300927'). Máx. 50 depósitos.
+ */
+async function _clavesDeDeposito(texto) {
+  const t = String(texto ?? '').trim().toUpperCase();
+  if (t.length < 3) return [];
+  const BankMovement = require('../banks/BankMovement.model');
+  const or = [{ numeroAutorizacion: t }, { referenciaNumerica: t }, { folio: t }];
+  const nota = t.match(/^([A-Z]\d)-?(\d{6,})$/);
+  if (nota) or.push({ 'erpLinks.serie': nota[1], 'erpLinks.folioExterno': nota[2] });
+  else if (/^\d{6,}$/.test(t)) or.push({ 'erpLinks.folioExterno': t });
+  const movs = await BankMovement.find({ deposito: { $gt: 0 }, $or: or }).select('banco concepto').limit(50).lean();
+  return [...new Set(movs.map(m => extraerHuella(m.banco, m.concepto)?.clave).filter(Boolean))];
+}
+
+/** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre, RFC, nota / factura o depósito (autorización, folio). */
 async function listar({ q, tipo, limite = 200, pagina = 1 } = {}) {
   const filtro = {};
   if (tipo) filtro.tipo = tipo;
   const texto = String(q ?? '').trim();
   if (texto) {
     const re = new RegExp(texto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    filtro.$or = [{ valor: re }, { nombre: re }, { rfc: re }];
+    // También por nota / factura del rastro y por el depósito (autorización, referencia o folio de
+    // Bancos, o la nota ligada) → la cuenta que pagó (2026-12-16, pedido del usuario: buscar las ventas
+    // ligadas a otro cliente con el número de autorización del Excel).
+    const claves = await _clavesDeDeposito(texto);
+    filtro.$or = [{ valor: re }, { nombre: re }, { rfc: re }, { facturas: re }, ...(claves.length ? [{ clave: { $in: claves } }] : [])];
   }
   const docs = await OrdenanteCliente.find(filtro).sort({ ultimoPago: -1 }).limit(50000).lean();
   const grupos = new Map();

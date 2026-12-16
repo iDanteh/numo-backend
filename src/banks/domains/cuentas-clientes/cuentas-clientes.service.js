@@ -320,6 +320,9 @@ function _yaLigado(m) {
   if (!ls.length) return null;
   const aplicado = _r2(ls.reduce((s, l) => s + (Number(l.saldoPagado ?? l.total) || 0), 0));
   const resta = _r2(Math.max(0, (m.deposito || 0) - aplicado));
+  // Tipo de las ventas ligadas (2026-12-16): el sobrante de una venta PPD se sugiere como otros
+  // ingresos; el de una de contado (PUE), como posible anticipo. Mezcladas o sin dato: ninguno.
+  const tipos = [...new Set(ls.map(l => String(l.tipoPago ?? '').trim().toUpperCase()).filter(t => t === 'PPD' || t === 'PUE'))];
   return {
     facturas: ls.map(l => `${l.serie ?? ''}-${l.folioExterno ?? ''}`),
     // "Liquida con": con cuánto se liquidó cada factura contra su total (menos = descuento o abono).
@@ -327,6 +330,7 @@ function _yaLigado(m) {
       liquidaCon: _r2(l.saldoPagado ?? l.total) })),
     aplicado, resta,
     variacion: resta > TOL && resta <= VARIACION_MAX,
+    sobranteDe: resta > VARIACION_MAX && tipos.length === 1 ? (tipos[0] === 'PPD' ? 'ppd' : 'contado') : null,
   };
 }
 
@@ -356,7 +360,7 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
   const filtro = { status: { $in: STATUS_POR_ESTATUS[estatus] ?? STATUS_POR_ESTATUS.no_identificados }, deposito: { $gt: 0 }, isActive: { $ne: false } };
   if (banco) filtro.banco = banco;
   const movs = await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.folioFiscal erpLinks.saldoPagado erpLinks.total')
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.erpId erpLinks.serie erpLinks.folioExterno erpLinks.folioFiscal erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
     .sort({ fecha: -1 }).lean();
   const porLigado = await _clientesDeLoLigado(movs);
   const conHuella = [];
@@ -455,6 +459,14 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
     }
   }
   await _pegarFichasEfectivo(todosLos.filter(d => d.clase === 'efectivo'));
+  // Otros ingresos / posible anticipo cuando ninguna venta cuadra (2026-12-16).
+  const sinPend = todosLos.filter(d => d.candidatos.length && d.ventaSugerida?.sinPendientes && !d.ventaSugerida?.tipo && !d.ventaSugerida?.aproximadas?.length);
+  const principal = d => d.candidatos.find(c => !c.menor) ?? d.candidatos[0];
+  const tipoCli = await _tipoDeClientes(sinPend.map(principal)).catch(() => new Map());
+  for (const d of todosLos) {
+    const sg = sugerenciaSinVenta(d, d.candidatos.length ? tipoCli.get(principal(d).nombre) ?? null : null);
+    if (sg) d.sugerencia = sg;
+  }
   const porClase = {};
   for (const d of todosLos) {
     const c = (porClase[d.clase] ??= { n: 0, monto: 0 });
@@ -491,6 +503,60 @@ const PLATAFORMAS = [['Shopify', /SHOPIFY/i], ['Stripe', /STRIPE/i]];
  * - efectivo: depósito en efectivo (ventanilla o practicaja), normalmente de una sucursal.
  * - cliente: lo demás.
  */
+/**
+ * Qué sugerir cuando ninguna venta cuadra (2026-12-16, pedido del usuario: "que cuando venga de ventas
+ * PPD te sugiera como otros ingresos y que cuando venga de cliente contado venga como posible anticipo",
+ * en los dos casos):
+ * - ligado en Bancos con sobrante > $50: según la venta ligada (PPD → otros ingresos; contado → anticipo);
+ * - con cliente probable sin cuentas pendientes en Kore: según el cliente (PPD → otros ingresos;
+ *   contado o sin dato → posible anticipo, como antes).
+ */
+function sugerenciaSinVenta(d, tipoCliente) {
+  const v = d.ventaSugerida;
+  if (v?.tipo || v?.aproximadas?.length) return null;
+  const y = d.yaLigado;
+  if (y && !y.variacion && y.sobranteDe) {
+    const que = `sobran ${y.resta.toFixed(2)} de ${y.facturas.join(', ')}`;
+    return y.sobranteDe === 'ppd' ? { tipo: 'otros_ingresos', motivo: `${que} (venta PPD)` } : { tipo: 'anticipo', motivo: `${que} (venta de contado)` };
+  }
+  if (d.candidatos?.length && v?.sinPendientes) {
+    if (tipoCliente === 'PPD') return { tipo: 'otros_ingresos', motivo: 'cliente de crédito (PPD) sin cuentas pendientes en Kore' };
+    return { tipo: 'anticipo', motivo: tipoCliente === 'PUE' ? 'cliente de contado sin cuentas pendientes en Kore' : 'sin cuentas pendientes en Kore' };
+  }
+  return null;
+}
+
+/**
+ * PPD / PUE de cada cliente por sus remisiones guardadas (kore_remisiones, por nombre); si no tiene,
+ * por las ventas ya ligadas en Bancos de sus facturas del rastro. La mayoría; empate o sin dato → null.
+ */
+async function _tipoDeClientes(clientes) {
+  const out = new Map();
+  if (!clientes.length) return out;
+  const mayoria = (ppd, pue) => (ppd > pue ? 'PPD' : pue > ppd ? 'PUE' : null);
+  const KoreRemision = require('../erp/KoreRemision.model');
+  const g = await KoreRemision.aggregate([
+    { $match: { nombre: { $in: [...new Set(clientes.map(c => c.nombre).filter(Boolean))] } } },
+    { $group: { _id: { nombre: '$nombre', t: '$tipoPago' }, n: { $sum: 1 } } },
+  ]);
+  const cuenta = new Map();
+  for (const x of g) { const c = cuenta.get(x._id.nombre) ?? { PPD: 0, PUE: 0 }; if (x._id.t in c) c[x._id.t] += x.n; cuenta.set(x._id.nombre, c); }
+  const BankMovement = require('../banks/BankMovement.model');
+  for (const c of clientes) {
+    const k = cuenta.get(c.nombre);
+    if (k && (k.PPD || k.PUE)) { out.set(c.nombre, mayoria(k.PPD, k.PUE)); continue; }
+    const pares = (c.facturas ?? []).slice(0, 10).map(f => String(f).match(/^([A-Z0-9]+)-(\d+)$/i)).filter(Boolean);
+    if (!pares.length) continue;
+    const movs = await BankMovement.find({ erpLinks: { $elemMatch: { $or: pares.map(([, se, fo]) => ({ serie: se.toUpperCase(), folioExterno: fo })) } } })
+      .select('erpLinks.tipoPago erpLinks.serie erpLinks.folioExterno').limit(20).lean();
+    const claves = new Set(pares.map(([, se, fo]) => `${se.toUpperCase()}-${fo}`));
+    const t = { PPD: 0, PUE: 0 };
+    for (const m of movs) for (const l of m.erpLinks ?? []) if (claves.has(`${l.serie}-${l.folioExterno}`) && l.tipoPago in t) t[l.tipoPago]++;
+    out.set(c.nombre, mayoria(t.PPD, t.PUE));
+  }
+  return out;
+}
+
 function clasificar(d) {
   const t = String(d.concepto ?? '');
   if (d.yaLigado?.variacion) return { clase: 'variacion', claseDetalle: `sobran ${d.yaLigado.resta.toFixed(2)}` };
@@ -830,7 +896,7 @@ async function historial({ clave }) {
     filtro.concepto = new RegExp(`Emisor:[^|]*${_reSinAcentos(larga)}`, 'i');
   }
   const movs = (await BankMovement.find(filtro)
-    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total')
+    .select('banco fecha deposito concepto folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
     .sort({ fecha: -1 }).limit(MAX_HISTORIAL * 3).lean())
     .filter(m => extraerHuella(m.banco, m.concepto)?.clave === k)
     .slice(0, MAX_HISTORIAL);
@@ -1419,7 +1485,8 @@ async function excel({ q, tipo, banco } = {}) {
         ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
           tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : '', valor: d.huella?.valor ?? '', concepto: d.concepto,
           venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}`
-            : (v?.tipo === 'plataforma' ? _textoPlataforma(v) : '')) });
+            : (v?.tipo === 'plataforma' ? _textoPlataforma(v) : '')),
+          como: d.sugerencia ? `${d.sugerencia.tipo === 'anticipo' ? 'Posible anticipo' : 'Otros ingresos'}: ${d.sugerencia.motivo}` : '' });
         continue;
       }
       for (const cl of d.candidatos) {
@@ -1429,14 +1496,14 @@ async function excel({ q, tipo, banco } = {}) {
           pagos: cl.depositos, ultimo: _f(cl.ultimoPago), concepto: d.concepto,
           venta: v?.tipo && v.rfc === cl.rfc ? v.cuentas.map(k => k.factura || k.remision).join(' + ')
             : (v?.aproximadas?.length && v.rfc === cl.rfc ? v.aproximadas.map(a => `${a.cuenta.factura || a.cuenta.remision} (dif ${a.dif.toFixed(2)})`).join(', ')
-              : (v?.sinPendientes ? 'Posible anticipo' : '')),
+              : (d.sugerencia ? (d.sugerencia.tipo === 'anticipo' ? 'Posible anticipo' : 'Otros ingresos') : '')),
           // 2026-12-14 (pedido del usuario): las aproximadas se llaman solo "Venta sugerida".
           como: v?.tipo && v.rfc === cl.rfc ? COMO[v.tipo] : (v?.aproximadas?.length && v.rfc === cl.rfc ? 'Venta sugerida'
-            : (v?.sinPendientes ? 'Sin cuentas pendientes en Kore' : '')) });
+            : (d.sugerencia ? d.sugerencia.motivo : '')) });
         row.getCell('part').numFmt = '0.0%';
         if (v?.tipo && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; }
         else if (v?.aproximadas?.length && v.rfc === cl.rfc) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; }
-        else if (v?.sinPendientes) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBAE6FD' } }; }
+        else if (d.sugerencia) { row.getCell('venta').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBAE6FD' } }; }
         if (cl.principal) row.getCell('nombre').font = { bold: true };
       }
     }
@@ -1451,4 +1518,4 @@ async function excel({ q, tipo, banco } = {}) {
 
 module.exports = {
   _masReciente, _ventaVieja, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, calcularTrasCarga, recalcularVentaDeposito,
-  ventasPlataforma, _calcPlataforma, _traerNotasDeConceptos, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };
+  ventasPlataforma, _calcPlataforma, _traerNotasDeConceptos, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, sugerenciaSinVenta, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

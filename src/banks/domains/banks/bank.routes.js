@@ -11,6 +11,10 @@ const service                      = require('./bank.service');
 const conciliacionRealService       = require('./conciliacion-real.service');
 const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
 const {
+  registrarAuditoriaEstadoCuenta,
+  buscarArchivoDuplicado,
+} = require('./estado-cuenta-auditoria.service');
+const {
   parseAuxiliaryFile,
   applyAuxiliaryMatching,
   resumenAuxiliarClientes,
@@ -1272,6 +1276,19 @@ router.post('/conciliacion-real/correr',
       nombre: req.file.originalname,
       sha256: crypto.createHash('sha256').update(req.file.buffer).digest('hex'),
     };
+    const usuarioSnapshot = { _id: req.user._id, nombre: req.user.nombre };
+
+    // Auditoría (best-effort, nunca lanza): registra el snapshot crudo del
+    // archivo ANTES de correrConciliacion, para que sobreviva aunque la
+    // corrida de negocio después falle o sea rechazada (409 por carrera,
+    // ConflictError, etc.) — ver estado-cuenta-auditoria.service.js.
+    await registrarAuditoriaEstadoCuenta(banco, year, month, lineas, usuarioSnapshot, archivo);
+
+    // Solo advertencia, no bloquea (decisión explícita del usuario): si este
+    // mismo archivo ya se subió antes, se informa en la respuesta pero la
+    // conciliación corre igual.
+    const archivoDuplicado = await buscarArchivoDuplicado(archivo.sha256);
+
     // CRITICAL de riesgo (revisión 4R) — mismo patrón que el resto del módulo
     // (hasOcultoRolesBypass/rolActual): solo banks:admin o
     // banks:ocultar-roles:bypass ven candidatos ocultos-por-rol para otros roles.
@@ -1279,11 +1296,11 @@ router.post('/conciliacion-real/correr',
     const rolActual = hasAdminAccess ? null : req.user.role;
     const result = await conciliacionRealService.correrConciliacion(
       banco, year, month, lineas,
-      { _id: req.user._id, nombre: req.user.nombre },
+      usuarioSnapshot,
       archivo,
       rolActual,
     );
-    res.json(result);
+    res.json({ ...result, archivoDuplicado });
   }),
 );
 

@@ -13,7 +13,7 @@
  */
 
 const OrdenanteCliente = require('./OrdenanteCliente.model');
-const { extraerHuella, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
+const { extraerHuella, huellasDe, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
@@ -43,9 +43,10 @@ async function _reconstruir() {
     { banco: 1, concepto: 1, ordenantePdf: 1, fecha: 1, deposito: 1, 'erpLinks.folioFiscal': 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 },
   ).lean().cursor();
   for await (const m of cursor) {
-    const h = extraerHuella(m.banco, m.concepto, m.ordenantePdf);
-    if (!h) continue;
+    const hs = huellasDe(m.banco, m.concepto, m.ordenantePdf);
+    if (!hs.length) continue;
     movimientos++;
+    for (const h of hs) {
     if (!porClave.has(h.clave)) porClave.set(h.clave, { huella: h, banco: m.banco, links: [] });
     const g = porClave.get(h.clave);
     for (const l of m.erpLinks ?? []) {
@@ -56,6 +57,7 @@ async function _reconstruir() {
       // 17 notas suyas facturadas en globales).
       g.links.push({ uuid: l.folioFiscal ? String(l.folioFiscal).toUpperCase() : null, rem,
         movId: String(m._id), fecha: m.fecha, deposito: Number(m.deposito) || 0, factura: rem });
+    }
     }
   }
 
@@ -258,7 +260,7 @@ async function _clavesDeDeposito(texto) {
   if (nota) or.push({ 'erpLinks.serie': nota[1], 'erpLinks.folioExterno': nota[2] });
   else if (/^\d{6,}$/.test(t)) or.push({ 'erpLinks.folioExterno': t });
   const movs = await BankMovement.find({ deposito: { $gt: 0 }, $or: or }).select('banco concepto ordenantePdf').limit(50).lean();
-  return [...new Set(movs.map(m => extraerHuella(m.banco, m.concepto, m.ordenantePdf)?.clave).filter(Boolean))];
+  return [...new Set(movs.flatMap(m => huellasDe(m.banco, m.concepto, m.ordenantePdf).map(h => h.clave)))];
 }
 
 /** Cuentas / CLABEs / emisores con sus clientes. `q`: cuenta, CLABE, nombre, RFC, nota / factura o depósito (autorización, folio). */
@@ -367,15 +369,17 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
   const sinDato = [];
   for (const m of movs) {
     const h = extraerHuella(m.banco, m.concepto, m.ordenantePdf);
-    if (h) conHuella.push({ m, h }); else sinDato.push(m);
+    if (h) conHuella.push({ m, h, hs: huellasDe(m.banco, m.concepto, m.ordenantePdf) }); else sinDato.push(m);
   }
-  const claves = [...new Set(conHuella.map(x => x.h.clave))];
+  const claves = [...new Set(conHuella.flatMap(x => x.hs.map(h => h.clave)))];
   const rel = claves.length ? await OrdenanteCliente.find({ clave: { $in: claves } }).lean() : [];
   const porClave = new Map();
   for (const r of rel) {
     if (!porClave.has(r.clave)) porClave.set(r.clave, []);
     porClave.get(r.clave).push({ rfc: r.rfc, nombre: r.nombre, depositos: r.depositos, total: r.total, primerPago: r.primerPago, ultimoPago: r.ultimoPago, facturas: r.facturas.slice(0, 10) });
   }
+  // Con varias huellas (concepto y PDF), la que ya tenga rastro (2026-12-16).
+  for (const x of conHuella) x.h = x.hs.find(h => porClave.has(h.clave)) ?? x.h;
   const VentaSugerida = require('./VentaSugerida.model');
   const ventas = new Map((await VentaSugerida.find({ movId: { $in: movs.map(m => String(m._id)) } }).lean()).map(v => [v.movId, v]));
   const lista = [];
@@ -908,7 +912,7 @@ async function historial({ clave }) {
   const movs = (await BankMovement.find({ $or: [filtro, dePdf] })
     .select('banco fecha deposito concepto ordenantePdf folio numeroAutorizacion status erpLinks.folioFiscal erpLinks.serie erpLinks.folioExterno erpLinks.saldoPagado erpLinks.total erpLinks.tipoPago')
     .sort({ fecha: -1 }).limit(MAX_HISTORIAL * 3).lean())
-    .filter(m => extraerHuella(m.banco, m.concepto, m.ordenantePdf)?.clave === k)
+    .filter(m => huellasDe(m.banco, m.concepto, m.ordenantePdf).some(h => h.clave === k))
     .slice(0, MAX_HISTORIAL);
 
   const uuids = [...new Set(movs.flatMap(m => (m.erpLinks ?? []).map(l => l.folioFiscal).filter(Boolean)))];

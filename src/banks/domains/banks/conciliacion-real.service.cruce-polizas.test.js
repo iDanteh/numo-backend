@@ -1,0 +1,195 @@
+'use strict';
+
+// conciliacion-real.service.cruce-polizas.test.js — Fase C ("vista de solo lectura",
+// change conciliacion-manual-fase-c, topic sdd/conciliacion-manual-fase-c, 2026-12-16).
+//
+// `obtenerCruceConPolizas(runId)` cruza el resultado de Fase A (`ConciliacionRealRun.
+// lineas[].resultado`, ya persistido) con el resultado real de Fase B
+// (`buscarPolizaPorCxcs`, poliza-busqueda-por-cxc.repository.js) por cada CxC de los
+// `erpLinks[]` de los BankMovement de la corrida. Archivo dedicado (mismo criterio que
+// conciliacion-real.service.test.js: "Fase 4.1 RED" en archivo propio) en vez de agregar
+// al archivo general de conciliacion-real.service.test.js, que ya supera las 850 líneas.
+//
+// Fase B (poliza-busqueda-por-cxc.pure.js/.repository.js) se mockea aquí — NO se
+// reimplementa ni se reinterpreta su contrato (Map keyada por el Serie-Folio construido
+// vía `construirSerieFolio`, tal como lo prueba poliza-busqueda-por-cxc.repository.test.js).
+jest.mock('./BankMovement.model');
+jest.mock('./ConciliacionRealRun.model');
+jest.mock('../../shared/utils/mongo-tx');
+jest.mock('./bank.service', () => {
+  const real = jest.requireActual('./bank.service');
+  return { _rangoAnioMesMexico: real._rangoAnioMesMexico };
+});
+jest.mock('../polizas/poliza-busqueda-por-cxc.repository');
+
+const BankMovement = require('./BankMovement.model');
+const ConciliacionRealRun = require('./ConciliacionRealRun.model');
+const { buscarPolizaPorCxcs } = require('../polizas/poliza-busqueda-por-cxc.repository');
+const { obtenerCruceConPolizas } = require('./conciliacion-real.service');
+
+function fakeRun(overrides = {}) {
+  return {
+    runId: 'run-1',
+    banco: 'BBVA',
+    year: 2026,
+    month: 10,
+    lineas: [],
+    ...overrides,
+  };
+}
+
+describe('obtenerCruceConPolizas', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  test('runId inexistente -> NotFoundError (reusa obtenerCorrida)', async () => {
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+
+    await expect(obtenerCruceConPolizas('no-existe')).rejects.toThrow('Corrida de conciliación');
+    expect(BankMovement.find).not.toHaveBeenCalled();
+    expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
+  });
+
+  test('líneas falta/fuera_mes (sin movementIds) se incluyen con movimientos: [], sin consultar BankMovement ni Fase B', async () => {
+    const run = fakeRun({
+      lineas: [
+        { idx: 0, resultado: 'falta', fecha: new Date('2026-10-02'), concepto: 'SOLO BANCO', deposito: 500, movementIds: [] },
+        { idx: 1, resultado: 'fuera_mes', fecha: new Date('2026-09-30'), concepto: 'FUERA', deposito: 10, movementIds: [] },
+      ],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+    const resultado = await obtenerCruceConPolizas('run-1');
+
+    expect(resultado).toEqual({
+      runId: 'run-1',
+      banco: 'BBVA',
+      year: 2026,
+      month: 10,
+      lineas: [
+        { idx: 0, resultado: 'falta', fecha: run.lineas[0].fecha, concepto: 'SOLO BANCO', deposito: 500, movimientos: [] },
+        { idx: 1, resultado: 'fuera_mes', fecha: run.lineas[1].fecha, concepto: 'FUERA', deposito: 10, movimientos: [] },
+      ],
+    });
+    expect(BankMovement.find).not.toHaveBeenCalled();
+    expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
+  });
+
+  test('shape exacto: línea conciliado/registrado/diferencia/ambiguo con movimientos y cxcs cruzados contra Fase B', async () => {
+    const run = fakeRun({
+      lineas: [
+        {
+          idx: 0, resultado: 'registrado', fecha: new Date('2026-10-02'), concepto: 'PAGO E0', deposito: 1234.56,
+          movementIds: ['mov-1'],
+        },
+        {
+          idx: 1, resultado: 'ambiguo', fecha: new Date('2026-10-03'), concepto: 'PAGO AMBIGUO', deposito: 999,
+          movementIds: ['mov-1', 'mov-2'],
+        },
+      ],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+    const mov1 = {
+      _id: 'mov-1',
+      erpLinks: [{ serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...' }],
+    };
+    const mov2 = {
+      _id: 'mov-2',
+      erpLinks: [{ serie: 'B0', folioExterno: '260801108', folioFiscal: null }],
+    };
+    BankMovement.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([mov1, mov2]) });
+
+    buscarPolizaPorCxcs.mockResolvedValue(new Map([
+      ['E0-260700017', [{ polizaId: 348, polizaNumero: 802, folioContpaq: 802 }]],
+      ['B0-260801108', []],
+    ]));
+
+    const resultado = await obtenerCruceConPolizas('run-1');
+
+    expect(BankMovement.find).toHaveBeenCalledWith({ _id: { $in: ['mov-1', 'mov-2'] } }, 'erpLinks');
+    expect(resultado.lineas).toEqual([
+      {
+        idx: 0, resultado: 'registrado', fecha: run.lineas[0].fecha, concepto: 'PAGO E0', deposito: 1234.56,
+        movimientos: [
+          {
+            movementId: 'mov-1',
+            cxcs: [{
+              serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
+              polizas: [{ polizaId: 348, polizaNumero: 802, folioContpaq: 802 }],
+            }],
+          },
+        ],
+      },
+      {
+        idx: 1, resultado: 'ambiguo', fecha: run.lineas[1].fecha, concepto: 'PAGO AMBIGUO', deposito: 999,
+        movimientos: [
+          {
+            movementId: 'mov-1',
+            cxcs: [{
+              serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
+              polizas: [{ polizaId: 348, polizaNumero: 802, folioContpaq: 802 }],
+            }],
+          },
+          {
+            movementId: 'mov-2',
+            cxcs: [{
+              serie: 'B0', folioExterno: '260801108', folioFiscal: null,
+              polizas: [],
+            }],
+          },
+        ],
+      },
+    ]);
+  });
+
+  test('dedup: un mismo CxC (misma Serie-Folio) repetido en 2 movimientos de la corrida solo se consulta UNA VEZ contra Fase B', async () => {
+    const run = fakeRun({
+      lineas: [
+        { idx: 0, resultado: 'conciliado', fecha: new Date(), concepto: 'A', deposito: 100, movementIds: ['mov-1'] },
+        { idx: 1, resultado: 'conciliado', fecha: new Date(), concepto: 'B', deposito: 100, movementIds: ['mov-2'] },
+      ],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+    const erpLinkRepetido = { serie: 'E0', folioExterno: '260700017', folioFiscal: 'uuid-1' };
+    BankMovement.find.mockReturnValue({
+      lean: jest.fn().mockResolvedValue([
+        { _id: 'mov-1', erpLinks: [erpLinkRepetido] },
+        { _id: 'mov-2', erpLinks: [erpLinkRepetido] },
+      ]),
+    });
+    buscarPolizaPorCxcs.mockResolvedValue(new Map([['E0-260700017', []]]));
+
+    await obtenerCruceConPolizas('run-1');
+
+    expect(buscarPolizaPorCxcs).toHaveBeenCalledTimes(1);
+    const [cxcsArg] = buscarPolizaPorCxcs.mock.calls[0];
+    expect(cxcsArg).toEqual([{ serie: 'E0', folioExterno: '260700017' }]);
+  });
+
+  test('erpLinks vacío/ausente en un BankMovement -> cxcs: [] para ese movimiento, no error', async () => {
+    const run = fakeRun({
+      lineas: [
+        { idx: 0, resultado: 'diferencia', fecha: new Date(), concepto: 'SIN CXC', deposito: 50, movementIds: ['mov-1', 'mov-2'] },
+      ],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+    BankMovement.find.mockReturnValue({
+      lean: jest.fn().mockResolvedValue([
+        { _id: 'mov-1', erpLinks: [] },
+        { _id: 'mov-2' }, // erpLinks ausente del todo
+      ]),
+    });
+    buscarPolizaPorCxcs.mockResolvedValue(new Map());
+
+    const resultado = await obtenerCruceConPolizas('run-1');
+
+    expect(resultado.lineas[0].movimientos).toEqual([
+      { movementId: 'mov-1', cxcs: [] },
+      { movementId: 'mov-2', cxcs: [] },
+    ]);
+    // Sin ningún CxC real en toda la corrida, Fase B ni se consulta.
+    expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
+  });
+});

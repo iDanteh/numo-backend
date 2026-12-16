@@ -98,6 +98,8 @@ const { CROSS_DATE_WINDOW_MS } = require('./bank-match.predicates');
 const { _rangoAnioMesMexico } = require('./bank.service');
 const { runMatchInPool } = require('./conciliacion-matching-worker-pool');
 const { _clasificarCandidato } = require('./conciliacion-matching.pure');
+const { buscarPolizaPorCxcs } = require('../polizas/poliza-busqueda-por-cxc.repository');
+const { construirSerieFolio } = require('../polizas/poliza-busqueda-por-cxc.pure');
 const {
   NotFoundError, BadRequestError, ConflictError, UnprocessableError,
 } = require('../../shared/errors/AppError');
@@ -446,6 +448,84 @@ async function listarCorridas({ banco, year, month }) {
     .lean();
 }
 
+// ── obtenerCruceConPolizas ───────────────────────────────────────────────────
+
+/**
+ * Cruza, por cada línea de una corrida, el resultado de Fase A (ya persistido en
+ * `lineas[].resultado`) con el resultado REAL de Fase B (`buscarPolizaPorCxcs`,
+ * poliza-busqueda-por-cxc.repository.js) para cada CxC de los `erpLinks[]` de los
+ * BankMovement que esa línea matcheó. Vista de SOLO LECTURA (change
+ * conciliacion-manual-fase-c, design.md "Backend" — ver el contrato exacto de
+ * respuesta ahí). No modifica nada de Fase A ni de Fase B, ambas se consumen tal
+ * cual.
+ *
+ * @param {string} runId
+ * @returns {Promise<{runId:string, banco:string, year:number, month:number,
+ *   lineas:Array<{idx:number, resultado:string, fecha:?Date, concepto:?string,
+ *   deposito:?number, movimientos:Array<{movementId:string,
+ *   cxcs:Array<{serie:?string, folioExterno:?string, folioFiscal:?string,
+ *   polizas:Array<{polizaId:number, polizaNumero:number, folioContpaq:?number}>}>}>}>}>}
+ */
+async function obtenerCruceConPolizas(runId) {
+  const run = await obtenerCorrida(runId);
+  const lineas = run.lineas || [];
+
+  // Un solo BankMovement.find para TODA la corrida (deduplicado), mismo criterio
+  // de batching que el resto del módulo (exportarNoConciliados, más abajo).
+  const movementIds = [...new Set(
+    lineas.flatMap((l) => (l.movementIds || []).map((id) => String(id))),
+  )];
+  const movimientos = movementIds.length
+    ? await BankMovement.find({ _id: { $in: movementIds } }, 'erpLinks').lean()
+    : [];
+  const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
+
+  // Lista plana de CxC deduplicados por Serie-Folio (misma clave que arma
+  // internamente poliza-busqueda-por-cxc.repository.js) — Fase B se consulta UNA
+  // sola vez para toda la corrida, nunca una vez por movimiento/línea.
+  const cxcsPorSerieFolio = new Map();
+  for (const mov of movimientos) {
+    for (const link of mov.erpLinks || []) {
+      const serieFolio = construirSerieFolio(link);
+      if (serieFolio && !cxcsPorSerieFolio.has(serieFolio)) {
+        cxcsPorSerieFolio.set(serieFolio, { serie: link.serie ?? null, folioExterno: link.folioExterno ?? null });
+      }
+    }
+  }
+  const polizasPorSerieFolio = cxcsPorSerieFolio.size
+    ? await buscarPolizaPorCxcs([...cxcsPorSerieFolio.values()])
+    : new Map();
+
+  const lineasConCruce = lineas.map((linea) => ({
+    idx: linea.idx,
+    resultado: linea.resultado,
+    fecha: linea.fecha,
+    concepto: linea.concepto,
+    deposito: linea.deposito,
+    movimientos: (linea.movementIds || []).map((movId) => {
+      const mov = movimientoPorId.get(String(movId));
+      const cxcs = (mov?.erpLinks || []).map((link) => {
+        const serieFolio = construirSerieFolio(link);
+        return {
+          serie: link.serie ?? null,
+          folioExterno: link.folioExterno ?? null,
+          folioFiscal: link.folioFiscal ?? null,
+          polizas: serieFolio ? (polizasPorSerieFolio.get(serieFolio) ?? []) : [],
+        };
+      });
+      return { movementId: String(movId), cxcs };
+    }),
+  }));
+
+  return {
+    runId: run.runId,
+    banco: run.banco,
+    year: run.year,
+    month: run.month,
+    lineas: lineasConCruce,
+  };
+}
+
 // ── revertirCorrida ──────────────────────────────────────────────────────────
 
 /**
@@ -751,6 +831,7 @@ module.exports = {
   listarCorridas,
   revertirCorrida,
   exportarNoConciliados,
+  obtenerCruceConPolizas,
   // Exportado para los tests del clasificador (RED, Fase 4.1) — función pura, sin I/O.
   _clasificarCandidato,
 };

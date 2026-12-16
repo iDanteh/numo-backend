@@ -1310,6 +1310,20 @@ router.get('/conciliacion-real/corridas/:runId',
   }),
 );
 
+// GET /api/banks/conciliacion-real/corridas/:runId/cruce-polizas  — change
+// conciliacion-manual-fase-c (2026-12-16): vista de SOLO LECTURA que cruza el
+// resultado de Fase A (ya persistido en `lineas[].resultado`) con el resultado REAL
+// de Fase B (poliza-busqueda-por-cxc.repository.js, sin modificar) por cada CxC de
+// los BankMovement de esta corrida. Mismo permiso que GET /corridas/:runId — una
+// vista de lectura más sobre la misma corrida.
+router.get('/conciliacion-real/corridas/:runId/cruce-polizas',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    res.json(await conciliacionRealService.obtenerCruceConPolizas(req.params.runId));
+  }),
+);
+
 // POST /api/banks/conciliacion-real/corridas/:runId/revertir  — solo admin (design.md:
 // "Permissions are banks:import to run and banks:admin to revert")
 router.post('/conciliacion-real/corridas/:runId/revertir',

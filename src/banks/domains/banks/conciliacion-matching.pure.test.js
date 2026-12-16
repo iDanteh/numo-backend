@@ -480,3 +480,93 @@ describe('_clasificarCandidato (paridad, ya existente — se re-verifica acá po
       .toEqual({ resultado: 'conciliado', conciliado: true, diferencia: null });
   });
 });
+
+describe('_clasificarCandidato — split conciliado/registrado por folioFiscal (Fase A, clasificador contable)', () => {
+  test('diferencia=0, TODAS las CxC vinculadas con folioFiscal -> conciliado (facturado)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: 'UUID-1' }, { folioFiscal: 'UUID-2' }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+  });
+
+  test('diferencia=0, NINGUNA CxC vinculada tiene folioFiscal -> registrado (no facturado)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: null }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'registrado', conciliado: false, diferencia: 0 });
+  });
+
+  test('diferencia=0, CxC MIXTAS (algunas con folioFiscal, algunas sin) -> registrado (no basta con una facturada)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: 'UUID-1' }, { folioFiscal: null }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'registrado', conciliado: false, diferencia: 0 });
+  });
+
+  test('diferencia!=0 con TODAS las CxC facturadas -> diferencia (por conciliar), el folioFiscal no rescata', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 900,
+      erpLinks: [{ folioFiscal: 'UUID-1' }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'diferencia', conciliado: false, diferencia: 100 });
+  });
+
+  test('status no identificado (sin CxC real) -> diferencia (por conciliar), nunca registrado', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'no_identificado', saldoErp: null, erpLinks: [],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'diferencia', conciliado: false, diferencia: null });
+  });
+});
+
+describe('_clasificarCandidato — identificado por ficha, sin CxC (Caso real 2026-12-16, Ref. 297530)', () => {
+  test('identificado por ficha, sin erpLinks -> registrado (nunca facturado, pero sí identificado)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 35149.50, status: 'identificado', saldoErp: null,
+      erpLinks: [], ficha: '297530 30/09 GLOBAL CEDIS',
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'registrado', conciliado: false, diferencia: null });
+  });
+
+  test('identificado pero SIN ficha y SIN erpLinks -> sigue siendo diferencia (no inventar identificación)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: null,
+      erpLinks: [], ficha: null,
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'diferencia', conciliado: false, diferencia: null });
+  });
+
+  test('ficha presente pero erpLinks NO vacío -> el flujo normal de CxC manda, no se trata como ficha', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: 'UUID-1' }], ficha: '297530 30/09 GLOBAL CEDIS',
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+  });
+});
+
+describe('_clasificarCandidato — tolerancia epsilon para ruido de punto flotante (Caso real 2026-12-16, Ref. 0019663012)', () => {
+  test('diferencia prácticamente cero por redondeo (-3.6e-12) con CxC facturadas -> conciliado, NO diferencia', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 26459.03, status: 'identificado', saldoErp: 26459.030000000002,
+      erpLinks: [{ folioFiscal: 'UUID-1' }],
+    });
+    const r = _clasificarCandidato(cand);
+    expect(r.resultado).toBe('conciliado');
+    expect(r.conciliado).toBe(true);
+  });
+
+  test('diferencia real de 1 centavo NO se absorbe por el epsilon -> sigue siendo diferencia', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000.01, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: 'UUID-1' }],
+    });
+    const r = _clasificarCandidato(cand);
+    expect(r.resultado).toBe('diferencia');
+    expect(r.conciliado).toBe(false);
+    expect(r.diferencia).toBeCloseTo(0.01, 5);
+  });
+});

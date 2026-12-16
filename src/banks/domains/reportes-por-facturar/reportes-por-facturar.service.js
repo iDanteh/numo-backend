@@ -33,7 +33,7 @@ const { cobrosCajaDeGlobales } = require('./reportes-por-facturar.cobros-caja');
 const { traerFacturasRecientes } = require('./reportes-por-facturar.facturas-kore');
 const { cobrosEnOtraCaja } = require('./reportes-por-facturar.otra-caja');
 const { agregarHistorialAbonos } = require('./reportes-por-facturar.abonos');
-const { obtenerDesglosesCobroAlmacenPorCentro } = require('../erp/erp-sync.service');
+const { obtenerDesglosesCobroAlmacenPorCentro, obtenerDesglosesCobroAlmacen } = require('../erp/erp-sync.service');
 const { infoRemisiones } = require('../erp/kore-remisiones.service');
 const { aplicarCombinadas } = require('./reportes-por-facturar.resumen');
 const { BadRequestError, NotFoundError, ConflictError } = require('../../shared/errors/AppError');
@@ -240,6 +240,39 @@ const _serieK = v => String(v ?? '').trim().toUpperCase();
 // por facturar. Se descarta antes de preguntar a Kore (2026-11-24: ~80% de las
 // consultas; en kore_remisiones 7,227 de 7,228 así eran PUE y la otra no era
 // por facturar). Sin cobros reales no se descarta.
+// Cobros de cada remisión DESDE EL INICIO (2026-12-15, pedido del usuario: A0-261003399 salía con
+// $802.63 —solo el saldo a favor aplicado ese día— y debía ser lo que realmente pagó: $2,589 + $90 en
+// efectivo + $802.63 de saldo a favor = $3,481.63). /desgloses-cobro/almacen por serie+folio regresa
+// todos sus cobros; por centro solo los del rango. Si Kore falla, se queda con los del rango.
+const LOTE_HISTORIAL = 50;
+async function _cobrosDesdeInicio(rfc, cuentas) {
+  const completo = new Map();
+  for (let i = 0; i < cuentas.length; i += LOTE_HISTORIAL) {
+    const lote = cuentas.slice(i, i + LOTE_HISTORIAL);
+    try {
+      const r = await obtenerDesglosesCobroAlmacen({ rfc, series: lote.map(c => _serieK(c.serieVenta)), folios: lote.map(c => String(c.folioVenta ?? '').trim()) });
+      for (const c of r ?? []) completo.set(`${_serieK(c.serieVenta)}|${String(c.folioVenta ?? '').trim()}`, c);
+    } catch { /* ese lote: cobros del rango (se avisa en el reporte) */ }
+  }
+  return completo;
+}
+
+// Lo pagado y su forma, con signo (2026-12-15): Kore da los pagos en negativo y los CARGOS en positivo
+// (APA = el saldo a favor de la nota que se aplica a OTRA nota: A0-261001169 entregó $802.63 a
+// A0-261003399). El cargo resta en vez de sumarse como si fuera un pago.
+function _pagadoNeto(c) {
+  const cobros = c.cobros ?? [];
+  const pagos = cobros.filter(x => !(Number(x?.monto) > 0));
+  const cargos = cobros.filter(x => Number(x?.monto) > 0);
+  const importe = _r2(cobros.reduce((s, x) => s - (Number(x?.monto) || 0), 0));
+  const fp = formasPagoDeCuentas([{ ...c, cobros: pagos }]);
+  const fpCargo = cargos.length ? formasPagoDeCuentas([{ ...c, cobros: cargos }]) : null;
+  if (fp && fpCargo) {
+    for (const [k, v] of Object.entries(fpCargo)) if (typeof v === 'number') fp[k] = _r2((fp[k] || 0) - v);
+  }
+  return { importe, fp };
+}
+
 function _soloCobroCaja(c) {
   const reales = (c?.cobros ?? []).filter(x => Number(x?.monto) < 0 && _serieK(x?.serieOrigen) !== 'RET');
   return reales.length > 0 && reales.every(x => _serieK(x.serieOrigen) === 'CBT');
@@ -290,12 +323,22 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
   const saldadas = [];
   const conSaldo = [];
   let sinSaldo = 0;
-  for (const c of candidatas) {
-    const k = `${_serieK(c.serieVenta)}|${String(c.folioVenta ?? '').trim()}`;
+  const _clave = c => `${_serieK(c.serieVenta)}|${String(c.folioVenta ?? '').trim()}`;
+  const ppd = candidatas.filter(c => {
+    const ki = info.get(_clave(c));
+    return ki && ki.tipoPago === 'PPD' && esEstatusPorFacturar(ki.nombreTipoMovimiento);
+  });
+  const desdeInicio = await _cobrosDesdeInicio(rfc, ppd);
+  const sinHistorial = [];
+  for (const cRango of ppd) {
+    const k = _clave(cRango);
     const koreInfo = info.get(k);
-    if (!koreInfo || koreInfo.tipoPago !== 'PPD' || !esEstatusPorFacturar(koreInfo.nombreTipoMovimiento)) continue;
-    const importe = _r2((c.cobros ?? []).reduce((s, cobro) => s + Math.abs(Number(cobro.monto) || 0), 0));
-    if (!importe) continue;
+    const historial = desdeInicio.get(k)?.cobros?.length ? desdeInicio.get(k).cobros : null;
+    // Sin historial de Kore: solo los cobros del rango → se avisa (2026-12-15, pedido del usuario).
+    if (!historial) sinHistorial.push(`${_serieK(cRango.serieVenta)}-${String(cRango.folioVenta ?? '').trim()}`);
+    const c = historial ? { ...cRango, cobros: historial } : cRango;
+    const { importe, fp } = _pagadoNeto(c);
+    if (importe <= 0.005) continue; // solo entregó saldo a favor (o nada): no pagó
 
     // Solo las SALDADAS van a PENDIENTE GENERAR FACTURA; las que todavía deben
     // abonos van aparte, a CON PENDIENTES DE PAGO (2026-11-13, usuario: "en las
@@ -313,7 +356,6 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     const saldoFila = () => { const s = saldoPendiente; if (!saldada) saldoPendiente = null; return s; };
     const serie = _serieK(c.serieVenta);
     const folio = String(c.folioVenta ?? '').trim();
-    const fp = formasPagoDeCuentas([c]);
     // Monto de formas distintas al efectivo (transferencia, tarjeta, cheque, depósito).
     const noEfectivo = _r2((fp?.transferencia || 0) + (fp?.tarjeta || 0) + (fp?.cheque || 0) + (fp?.depositoEfectivo || 0));
     const soloEfectivo = _r2(importe - noEfectivo);
@@ -321,7 +363,7 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     // creación de la remisión (MARINA LOPEZ A0-261004828, creada el 28-oct y
     // pagada el 12-nov, salía el 28-oct y su pago no contaba como PAGO INICIAL;
     // y el depósito de un pago MIXTO se buscaba ±15 días de la creación).
-    const fechasCobro = (c.cobros ?? []).map(x => new Date(x.fecha)).filter(x => !isNaN(x));
+    const fechasCobro = (cRango.cobros ?? []).map(x => new Date(x.fecha)).filter(x => !isNaN(x)); // del rango del reporte
     const fechaCobro = fechasCobro.length ? new Date(Math.max(...fechasCobro))
       : c.fechaCreacion ? new Date(c.fechaCreacion) : new Date();
 
@@ -405,7 +447,7 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
       deKore:      true,
     });
   }
-  return { saldadas, conSaldo, sinRespuesta, sinSaldo };
+  return { saldadas, conSaldo, sinRespuesta, sinSaldo, sinHistorial };
 }
 
 // Calcula el contenido del reporte (sin guardarlo) — lo usan generar y actualizar.
@@ -446,6 +488,11 @@ async function _calcular({ rfc, centroCostoId, fechaInicio, fechaFin }, onAvance
     advertencias.push(`No se pudieron consultar cobros de Kore para remisiones sin depósito (${err?.message}) — pueden faltar renglones S/R; vuelve a actualizarlo más tarde.`);
     return { saldadas: [], conSaldo: [], sinRespuesta: 0, sinSaldo: 0 };
   });
+  if (pendientesKore.sinHistorial?.length) {
+    const n = pendientesKore.sinHistorial.length;
+    const ej = pendientesKore.sinHistorial.slice(0, 5).join(', ') + (n > 5 ? '…' : '');
+    advertencias.push(`Kore no respondió los cobros desde el inicio de ${n} remisión(es) sin depósito en Bancos (${ej}) — su importe es solo lo cobrado en el rango del reporte, no todo lo pagado; vuelve a actualizarlo más tarde.`);
+  }
   if (pendientesKore.sinSaldo) {
     advertencias.push(`Kore no respondió el saldo de ${pendientesKore.sinSaldo} remisión(es) sin depósito en Bancos — van en "CON PENDIENTES DE PAGO" porque no se pudo confirmar que estén saldadas; vuelve a actualizarlo más tarde.`);
   }

@@ -1847,6 +1847,19 @@ const guardarResultados = async ({ rfc, tipoComprobante, coinciden, soloEnSAT, s
   // de lectura en report.controller.js/comparison.controller.js.
   const esRecibidos = tipoComprobante === 'Recibidos' || (tipoComprobante ?? '').startsWith('Recibidos');
 
+  // Los conciliados a mano ("Conciliar" en Solo en SAT) no se vuelven a marcar
+  // not_in_erp ni se reabre su discrepancia (2026-12-09: la descarga manual de
+  // Emitidos 9–15 oct reabrió 34E2C399 grupo evans y 98A02407 grupo BIMBO,
+  // conciliados el 6-nov). Antes solo lo cuidaba el respaldo de Metadata.
+  if (soloEnSAT.length > 0 && !esRecibidos) {
+    const conciliados = await _uuidsConciliadosPrevios(
+      soloEnSAT.map(c => String(c.uuid || '').toUpperCase()).filter(Boolean));
+    if (conciliados.size > 0) {
+      soloEnSAT = soloEnSAT.filter(c => !conciliados.has(String(c.uuid || '').toUpperCase()));
+      logger.info(`[SatSyncJob] ${conciliados.size} CFDI(s) "solo en SAT" ya conciliados a mano: se respetan.`);
+    }
+  }
+
   // ── Coinciden — bulkWrite (puede ser la mayoría de 30k CFDIs) ─────────────
   if (coinciden.length > 0) {
     await Comparison.bulkWrite(coinciden.map(cfdi => ({
@@ -2505,4 +2518,4 @@ const reprogramarJobs = ({
   }
 })();
 
-module.exports = { _periodoDeFecha, derivarFechasERP, _mesAnteriorSiInicioDeMes, ejecutarDescargaMasiva, recuperarSolicitudesPendientes, liberarVerificandoHuerfanos,ejecutarDescargaERP, ejecutarComparacionAuto, ejecutarVerificacionPeriodo, ejecutarVerificacionEstadosCriticos, procesarDescarga, reprogramarJobs, _uuidsConciliadosPrevios, _restaurarConciliados };
+module.exports = { _periodoDeFecha, derivarFechasERP, _mesAnteriorSiInicioDeMes, ejecutarDescargaMasiva, recuperarSolicitudesPendientes, liberarVerificandoHuerfanos,ejecutarDescargaERP, ejecutarComparacionAuto, ejecutarVerificacionPeriodo, ejecutarVerificacionEstadosCriticos, procesarDescarga, reprogramarJobs, _uuidsConciliadosPrevios, _restaurarConciliados, guardarResultados };

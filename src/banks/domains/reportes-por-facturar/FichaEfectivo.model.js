@@ -29,6 +29,8 @@ const montosSchema = new mongoose.Schema({
   bonificacionGlobal:  Number,
   // 2026-11-27: devolución antes de timbrar la global que quedó como saldo a favor (efectivo en caja sin factura).
   saldoFavorDevolucion: Number,
+  // 2026-12-14: retiro por devolución / cancelación de una venta sin factura (no se resta).
+  devolucionSinFactura: Number,
   // 2026-11-27: todo el efectivo que entró a la caja en el día (con y sin factura, antes de BN y salidas).
   efectivoCobrado:     Number,
   // 2026-11-27: "Recibí efectivo" (lo cobrado del día): mostrador / cobranza / otras sucursales.
@@ -84,6 +86,8 @@ const detalleSchema = new mongoose.Schema({
   devolucionReembolsada: Number,
   saldoFavorPendiente:   Number,
   saldoFavorDe:          String,
+  // 2026-12-14: devolución / cancelación (DEV-… / CAC-…) de un retiro RETD
+  devolucionDe:          String,
   // 2026-12-01: renglón de "Recibí efectivo" (recibidoCobranza, recibidoOtrasSucursales, contadoFacturadoEfectivo…).
   recibi:                String,
 }, { _id: false });
@@ -123,6 +127,12 @@ const fichaEfectivoSchema = new mongoose.Schema({
   estado:         { type: String, enum: ['vigente', 'cancelada'], default: 'vigente' },
   creadoPor:      { id: String, nombre: String },
   canceladaPor:   { id: String, nombre: String },
+  // Actualizar (2026-12-10, pedido del usuario): se recalcula con los datos actuales; queda quién y cuándo.
+  actualizadaEn:  { type: Date, default: null },
+  actualizadaPor: { id: String, nombre: String },
+  actualizaciones: [new mongoose.Schema({
+    en: Date, por: { id: String, nombre: String }, totalAntes: Number, totalDespues: Number,
+  }, { _id: false })],
   canceladaEn:    { type: Date, default: null },
   motivoCancelacion: { type: String, default: null },
 }, { timestamps: true, collection: 'fichas_efectivo' });

@@ -252,7 +252,7 @@ async function _cobrosDesdeInicio(rfc, cuentas) {
     try {
       const r = await obtenerDesglosesCobroAlmacen({ rfc, series: lote.map(c => _serieK(c.serieVenta)), folios: lote.map(c => String(c.folioVenta ?? '').trim()) });
       for (const c of r ?? []) completo.set(`${_serieK(c.serieVenta)}|${String(c.folioVenta ?? '').trim()}`, c);
-    } catch { /* ese lote: cobros del rango */ }
+    } catch { /* ese lote: cobros del rango (se avisa en el reporte) */ }
   }
   return completo;
 }
@@ -329,10 +329,14 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     return ki && ki.tipoPago === 'PPD' && esEstatusPorFacturar(ki.nombreTipoMovimiento);
   });
   const desdeInicio = await _cobrosDesdeInicio(rfc, ppd);
+  const sinHistorial = [];
   for (const cRango of ppd) {
     const k = _clave(cRango);
     const koreInfo = info.get(k);
-    const c = desdeInicio.get(k)?.cobros?.length ? { ...cRango, cobros: desdeInicio.get(k).cobros } : cRango;
+    const historial = desdeInicio.get(k)?.cobros?.length ? desdeInicio.get(k).cobros : null;
+    // Sin historial de Kore: solo los cobros del rango → se avisa (2026-12-15, pedido del usuario).
+    if (!historial) sinHistorial.push(`${_serieK(cRango.serieVenta)}-${String(cRango.folioVenta ?? '').trim()}`);
+    const c = historial ? { ...cRango, cobros: historial } : cRango;
     const { importe, fp } = _pagadoNeto(c);
     if (importe <= 0.005) continue; // solo entregó saldo a favor (o nada): no pagó
 
@@ -443,7 +447,7 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
       deKore:      true,
     });
   }
-  return { saldadas, conSaldo, sinRespuesta, sinSaldo };
+  return { saldadas, conSaldo, sinRespuesta, sinSaldo, sinHistorial };
 }
 
 // Calcula el contenido del reporte (sin guardarlo) — lo usan generar y actualizar.
@@ -484,6 +488,11 @@ async function _calcular({ rfc, centroCostoId, fechaInicio, fechaFin }, onAvance
     advertencias.push(`No se pudieron consultar cobros de Kore para remisiones sin depósito (${err?.message}) — pueden faltar renglones S/R; vuelve a actualizarlo más tarde.`);
     return { saldadas: [], conSaldo: [], sinRespuesta: 0, sinSaldo: 0 };
   });
+  if (pendientesKore.sinHistorial?.length) {
+    const n = pendientesKore.sinHistorial.length;
+    const ej = pendientesKore.sinHistorial.slice(0, 5).join(', ') + (n > 5 ? '…' : '');
+    advertencias.push(`Kore no respondió los cobros desde el inicio de ${n} remisión(es) sin depósito en Bancos (${ej}) — su importe es solo lo cobrado en el rango del reporte, no todo lo pagado; vuelve a actualizarlo más tarde.`);
+  }
   if (pendientesKore.sinSaldo) {
     advertencias.push(`Kore no respondió el saldo de ${pendientesKore.sinSaldo} remisión(es) sin depósito en Bancos — van en "CON PENDIENTES DE PAGO" porque no se pudo confirmar que estén saldadas; vuelve a actualizarlo más tarde.`);
   }

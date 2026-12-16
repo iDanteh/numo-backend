@@ -139,6 +139,29 @@ const BNET_RE = /\bBNET\s+0*(\d+)/i;
 // día) los agrupara.
 const DEPOSITO_EFECTIVO_RE = /\bDEPOSITO EN EFECTIVO\b/i;
 
+// Banamex exporta depósitos en efectivo de sucursal con un "CAJA nnnn AUT
+// nnnnnnnn" (ej. "DEPOSITO EFECTIVO SUC. OCOTLAN | ... | CAJA 0005 AUT
+// 04940474") que el banco asigna él solo al procesar el depósito físico —
+// mismo problema de fondo que DEPOSITO_EFECTIVO_RE de BBVA (ver comentario de
+// arriba), pero con una diferencia importante: a diferencia de BBVA (donde el
+// slip bancario cae en referenciaNumerica y numeroAutorizacion queda null),
+// Banamex SÍ pobla numeroAutorizacion con ese AUT (derivarIdsBanamex,
+// bank-ids.js), y es un valor numérico "real" que pasa tieneAuthReal() sin
+// problema. Por eso _sinIdentificadorReal() debe chequear esta excepción
+// ANTES del tieneAuthReal(numeroAutorizacion) genérico, no después como la de
+// BBVA. Confirmado contra el estado de cuenta Banamex real de octubre 2026
+// (PDF "10_2026 Banamex 6971.pdf" + Conciliacion-Banamex-2026-10-NoMatcheados.xlsx):
+// el depósito "HORA 09:57 SUC 0753 | CAJA 0005 AUT 04940474 | $10,792.00" del
+// banco es la misma transacción que el BankMovement de Numo con concepto
+// "Depósito de efectivo | Sucursal: 753" (mismo monto, misma fecha, mismo
+// código de sucursal "753"/"0753"), pero numeroAutorizacion guardado en Numo
+// ("189543") no tiene ninguna relación con el AUT real del banco
+// ("4940474") — el cajero jamás puede conocer de antemano el AUT que el
+// banco le asignará al depósito. 134/169 líneas "Solo banco" de ese extracto
+// (79%) tenían su gemelo exacto fecha+tipo+monto del lado Numo, y 165/169
+// (97%) de los conceptos no-matcheados empiezan con "DEPOSITO".
+const DEPOSITO_BANAMEX_RE = /^DEPOSITO\b/i;
+
 // Ventana máxima entre fecha de operación y fecha de valor en extractos
 // bancarios. BBVA puede diferir 1-3 días hábiles; 7 días cubre cualquier caso
 // real y evita que un movimiento del mismo saldo+monto en un período distinto
@@ -429,6 +452,7 @@ module.exports = {
   BBVA_PSEUDO_AUTH_RE,
   BNET_RE,
   DEPOSITO_EFECTIVO_RE,
+  DEPOSITO_BANAMEX_RE,
   CROSS_DATE_WINDOW_MS,
   AMOUNT_TOLERANCE,
   CONCEPTO_MIN_LEN_SOFT,

@@ -18,7 +18,7 @@ describe('buscarPolizaPorCxcs', () => {
     const resultado = await buscarPolizaPorCxcs([{ serie: 'E0', folioExterno: '260700017' }]);
 
     expect(resultado.get('E0-260700017')).toEqual([
-      { polizaId: 348, polizaNumero: 802, folioContpaq: 802 },
+      { polizaId: 348, polizaNumero: 802, folioContpaq: { folio: 802, tipo: 'contado' } },
     ]);
   });
 
@@ -46,8 +46,8 @@ describe('buscarPolizaPorCxcs', () => {
     const resultado = await buscarPolizaPorCxcs([{ serie: 'B0', folioExterno: '260801108' }]);
 
     expect(resultado.get('B0-260801108')).toEqual([
-      { polizaId: 450, polizaNumero: 10, folioContpaq: 10 },
-      { polizaId: 550, polizaNumero: 20, folioContpaq: 20 },
+      { polizaId: 450, polizaNumero: 10, folioContpaq: { folio: 10, tipo: 'contado' } },
+      { polizaId: 550, polizaNumero: 20, folioContpaq: { folio: 20, tipo: 'credito' } },
     ]);
   });
 
@@ -69,5 +69,20 @@ describe('buscarPolizaPorCxcs', () => {
     expect(sql).toMatch(/estado\s*<>\s*:estadoExcluido/);
     expect(sql).toMatch(/cfdi_uuid IS NOT NULL/);
     expect(opts.replacements.estadoExcluido).toBe('cancelada');
+  });
+
+  // Bug real encontrado el 2026-12-16 contra la copia local de producción: pm.serie NO es
+  // el Serie-Folio de la venta de origen (es el serie+folio de la FACTURA, p.ej. "A0-260918464"
+  // para un CxC real "A0-260905175" con el mismo cfdi_uuid) -- de 506,349 filas con ambas
+  // columnas de ticket pobladas, pm.serie solo coincidía con serie_venta_ticket+folio_venta_ticket
+  // en 374. La clave correcta es serie_venta_ticket + '-' + folio_venta_ticket.
+  it('la query matchea por serie_venta_ticket + folio_venta_ticket, NO por pm.serie (no es el Serie-Folio de origen)', async () => {
+    sequelize.query.mockResolvedValueOnce([]);
+
+    await buscarPolizaPorCxcs([{ serie: 'A0', folioExterno: '260905175' }]);
+
+    const [sql] = sequelize.query.mock.calls[0];
+    expect(sql).toMatch(/serie_venta_ticket\s*\|\|\s*'-'\s*\|\|\s*(pm\.)?folio_venta_ticket/);
+    expect(sql).not.toMatch(/\bpm\.serie\b(?!_)/);
   });
 });

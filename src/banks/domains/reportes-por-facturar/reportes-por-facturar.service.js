@@ -370,8 +370,10 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     const historial = desdeInicio.get(k)?.cobros?.length ? desdeInicio.get(k).cobros : null;
     if (deAntes.has(k)) {
       const h = desdeInicio.get(k);
-      if (!historial) { anterioresSinConfirmar++; continue; } // Kore no respondió: no se sabe si ya se facturó
+      if (!h) { anterioresSinConfirmar++; continue; } // Kore no respondió: no se sabe si ya se facturó
       if (h.serieFactura) { facturadasMemoria.push({ k, factura: `${_serieK(h.serieFactura)}-${String(h.folioFactura ?? '').trim()}` }); continue; }
+      // Saldada sin ningún cobro (nota de crédito / bonificación; A0-260100817, A0-261002091): no pagó nada.
+      if (!historial) continue;
     }
     // Sin historial de Kore: solo los cobros del rango → se avisa (2026-12-15, pedido del usuario).
     if (!historial) sinHistorial.push(`${_serieK(cRango.serieVenta)}-${String(cRango.folioVenta ?? '').trim()}`);

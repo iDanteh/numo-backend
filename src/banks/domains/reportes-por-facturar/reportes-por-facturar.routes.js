@@ -78,6 +78,9 @@ const PERM_FICHAS = 'reportes:fichas-efectivo';
 // Anexo (detalle de cada venta): solo administrador ('*') o este permiso (2026-11-05).
 const PERM_ANEXO = 'reportes:fichas-efectivo:anexo';
 const _puedeAnexo = req => rbacStore.hasPermission(req.user?.role, PERM_ANEXO, req.user?.extraPermissions);
+// Botón "Ventas" (2026-12-17, pedido del usuario): permiso propio para quitar / agregar ventas.
+const PERM_VENTAS = 'reportes:fichas-efectivo:ventas';
+const _puedeVentas = req => rbacStore.hasPermission(req.user?.role, PERM_VENTAS, req.user?.extraPermissions);
 /**
  * Sucursales que puede consultar el usuario en Fichas de efectivo (2026-11-05):
  * null = todas (casilla "Todas"); si no, Set de ids — vacío = NINGUNA (2026-11-06,
@@ -99,7 +102,8 @@ async function _exigirSucursal(req, centroCostoId) {
 
 /** Quita el anexo (detalle / coincidencias) si el usuario no puede verlo. */
 async function _sinAnexoSiNoPuede(req, data) {
-  if (await _puedeAnexo(req)) return data;
+  // Quien usa el botón "Ventas" necesita las ventas de la ficha (la pantalla no le muestra el anexo).
+  if (await _puedeAnexo(req) || await _puedeVentas(req)) return data;
   const quitar = d => (d && typeof d === 'object') ? (({ detalle, coincidencias, ...resto }) => resto)(d) : d;
   return Array.isArray(data) ? data.map(quitar) : quitar(data);
 }
@@ -127,17 +131,17 @@ router.post('/fichas', authenticate, permit(PERM_FICHAS), asyncHandler(async (re
 // POST /api/reportes-por-facturar/fichas/guardar { rfc, centroCostoId, fechaInicio, fechaFin } (todos los bancos, sin denominación — 2026-11-17)
 router.post('/fichas/guardar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   await _exigirSucursal(req, req.body?.centroCostoId);
-  // Quitar / agregar ventas (botón "Ventas", 2026-12-17) solo quien ve el anexo.
-  if (((req.body?.quitar ?? []).length || (req.body?.agregar ?? []).length) && !(await _puedeAnexo(req))) {
+  // Quitar / agregar ventas (botón "Ventas", 2026-12-17): solo con el permiso reportes:fichas-efectivo:ventas.
+  if (((req.body?.quitar ?? []).length || (req.body?.agregar ?? []).length) && !(await _puedeVentas(req))) {
     throw new ForbiddenError('No tienes acceso para quitar o agregar ventas de la ficha');
   }
   res.status(201).json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.guardar(req.body ?? {}, req.user)));
 }));
 
 // GET /api/reportes-por-facturar/fichas/ventas-quitadas?rfc=&centroCostoId= — ventas quitadas de fichas, pendientes de
-// agregar (botón "Ventas", 2026-12-17). Solo quien ve el anexo (es detalle de ventas).
+// agregar (botón "Ventas", 2026-12-17). Solo con el permiso reportes:fichas-efectivo:ventas.
 router.get('/fichas/ventas-quitadas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
-  if (!(await _puedeAnexo(req))) throw new ForbiddenError('No tienes acceso al anexo');
+  if (!(await _puedeVentas(req))) throw new ForbiddenError('No tienes permiso para quitar o agregar ventas de la ficha');
   const { rfc, centroCostoId } = req.query;
   await _exigirSucursal(req, centroCostoId);
   res.json(await fichasGuardadas.ventasQuitadas({ rfc, centroCostoId }));

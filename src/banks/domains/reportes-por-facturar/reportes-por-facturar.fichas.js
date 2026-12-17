@@ -431,7 +431,11 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
     const concepto = _conceptoDotacion(t);
     if (!concepto) continue;
     const origen = _serie(t.almacenCajaOrigen); const destino = _serie(t.almacenCajaDestino);
-    if (origen !== serie && destino !== serie) continue;
+    // Solo entre cajas de la propia sucursal (2026-12-17, pedido del usuario: "la dotación debe ser solo
+    // de I0 o A0" en CEDIS): lo que va o viene de otra sucursal no cuenta. Entre cajas solo de la junta
+    // (I0 → I0) va en la primera serie de la sucursal para no repetirse.
+    if (!propias.has(origen) || !propias.has(destino)) continue;
+    if (origen !== serie && destino !== serie && !(serie === seriesSucursal.map(_serie)[0] && !deSucursal.has(origen) && !deSucursal.has(destino))) continue;
     const fecha = t.fechaRecepcion || t.fechaSolicitud;
     if (!fecha || _diaMx(fecha) !== dia) continue;
     const monto = Math.abs(Number(t.monto) || 0);

@@ -1211,12 +1211,9 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   _juntaPpdACobranza({ filas, detalle });
   _contadoFacturado({ filas, detalle });
   const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
-  // Lo sin factura (no suma) va al final del anexo, con su desglose (2026-11-25).
-  const _alFinal = d => (SIN_FACTURA.includes(d.concepto) ? 1 : 0);
-  detalle.sort((a, b) => _alFinal(a) - _alFinal(b) || a.dia.localeCompare(b.dia) || a.serie.localeCompare(b.serie)
-    || CONCEPTOS.indexOf(a.concepto) - CONCEPTOS.indexOf(b.concepto) || String(a.fecha).localeCompare(String(b.fecha)));
+  _ordenarDetalle(detalle);
 
-  const totales = Object.fromEntries([...CONCEPTOS, 'totalEntregar'].map(k => [k, _r2(filas.reduce((s, f) => s + f[k], 0))]));
+  const totales = _totalesDe(filas);
   const guardadas = require('./reportes-por-facturar.fichas-guardadas');
   const yaEnFicha = await guardadas.cajasYaGuardadas({ rfc, cajas: filas.map(f => `${f.serie}|${f.dia}`) });
   return {
@@ -1239,6 +1236,31 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
     // Lo que el guardado tiene que registrar (no se manda a la pantalla).
     ...(ajustesAplicados ? { _ajustes: ajustesAplicados } : {}),
   };
+}
+
+// Lo sin factura (no suma) va al final del anexo, con su desglose (2026-11-25).
+function _ordenarDetalle(detalle) {
+  const _alFinal = d => (SIN_FACTURA.includes(d.concepto) ? 1 : 0);
+  detalle.sort((a, b) => _alFinal(a) - _alFinal(b) || a.dia.localeCompare(b.dia) || a.serie.localeCompare(b.serie)
+    || CONCEPTOS.indexOf(a.concepto) - CONCEPTOS.indexOf(b.concepto) || String(a.fecha).localeCompare(String(b.fecha)));
+}
+
+const _totalesDe = filas => Object.fromEntries([...CONCEPTOS, 'totalEntregar'].map(k => [k, _r2(filas.reduce((s, f) => s + (Number(f[k]) || 0), 0))]));
+
+/**
+ * Ficha ya calculada (guardada 10 min al generarla, ver fichas-calculo.js) con las ventas quitadas /
+ * agregadas de ahora (2026-12-17): mismo resultado que calcularFicha con `ajustes`, sin volver a Kore.
+ * Vuelve a leer las ventas quitadas registradas y las fichas guardadas de esos días.
+ */
+async function aplicarAjustesACalculo({ rfc, ficha, ajustes = null }) {
+  const aj = await _aplicarAjustes({ rfc, series: ficha.series, fechaFin: ficha.fechaFin, filas: ficha.cortes, detalle: ficha.detalle, ajustes });
+  _ordenarDetalle(ficha.detalle);
+  ficha.totales = _totalesDe(ficha.cortes);
+  const guardadas = require('./reportes-por-facturar.fichas-guardadas');
+  ficha.yaEnFicha = await guardadas.cajasYaGuardadas({ rfc, cajas: ficha.cortes.map(f => `${f.serie}|${f.dia}`) });
+  delete ficha._ajustes;
+  if (aj) ficha._ajustes = aj;
+  return ficha;
 }
 
 const _claveVenta = d => [d.serie, d.dia, d.concepto, d.remision ?? '', d.cobro ?? ''].join('|');
@@ -1367,4 +1389,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, _aplicarAjustes, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

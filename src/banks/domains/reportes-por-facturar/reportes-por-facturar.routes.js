@@ -124,7 +124,10 @@ router.get('/fichas/bancos', authenticate, permit(PERM_FICHAS), asyncHandler(asy
 router.post('/fichas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   const { rfc, centroCostoId, fechaInicio, fechaFin } = req.body ?? {};
   await _exigirSucursal(req, centroCostoId);
-  res.json(await _sinAnexoSiNoPuede(req, await fichas.calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin })));
+  const ficha = await fichas.calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin });
+  // 2026-12-17: el cálculo se guarda 10 min para que "Guardar e imprimir" no vuelva a pedir todo a Kore.
+  const calculoId = await require('./reportes-por-facturar.fichas-calculo').guardarCalculo({ rfc, ficha, user: req.user });
+  res.json(await _sinAnexoSiNoPuede(req, { ...ficha, calculoId }));
 }));
 
 // ── Fichas guardadas (2026-11-05): rastro venta → factura / global → ficha ──

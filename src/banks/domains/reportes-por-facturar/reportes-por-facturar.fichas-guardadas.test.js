@@ -126,3 +126,32 @@ test('actualizar: no cambia nada si Kore no respondió, si está cancelada o si 
   await expect(svc.actualizar({ rfc: 'R', id: 'x' }, {})).rejects.toThrow(/cancelada/);
   expect(FichaEfectivo.findOneAndUpdate).not.toHaveBeenCalled();
 });
+
+// 2026-12-17: "Guardar e imprimir" usa el cálculo de la ficha generada hace menos de 10 min (no vuelve a Kore).
+describe('guardar con el cálculo ya hecho', () => {
+  const calculos = require('./reportes-por-facturar.fichas-calculo');
+  afterEach(() => jest.restoreAllMocks());
+
+  test('con calculoId vigente no recalcula y aplica las ventas quitadas sobre ese cálculo', async () => {
+    const previo = { centroCostoId: 3, sucursal: 'C', series: ['C0'], fechaInicio: '2026-10-31', fechaFin: '2026-10-31', cortes: [{ serie: 'C0', dia: '2026-10-31', totalEntregar: 10 }], totales: { totalEntregar: 10 }, detalle: [], incompleta: false };
+    jest.spyOn(calculos, 'leerCalculo').mockResolvedValue(previo);
+    const borrar = jest.spyOn(calculos, 'borrarCalculo').mockResolvedValue();
+    fichas.listarBancos.mockResolvedValue([]);
+    fichas.aplicarAjustesACalculo = jest.fn(async ({ ficha }) => ({ ...ficha, yaEnFicha: [] }));
+    FichaEfectivo.create.mockImplementation(async d => ({ ...d, _id: 'n', toObject() { return d; } }));
+    fichas.calcularFicha.mockClear();
+    await svc.guardar({ rfc: 'R', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', calculoId: 'abc' }, { dbId: '7' });
+    expect(fichas.calcularFicha).not.toHaveBeenCalled();
+    expect(fichas.aplicarAjustesACalculo).toHaveBeenCalledWith(expect.objectContaining({ rfc: 'R', ficha: previo, ajustes: null }));
+    expect(borrar).toHaveBeenCalledWith('abc');
+  });
+
+  test('sin cálculo vigente recalcula como antes', async () => {
+    jest.spyOn(calculos, 'leerCalculo').mockResolvedValue(null);
+    fichas.listarBancos.mockResolvedValue([]);
+    fichas.calcularFicha.mockResolvedValue({ centroCostoId: 3, series: ['C0'], fechaInicio: '2026-10-31', fechaFin: '2026-10-31', cortes: [{ serie: 'C0', dia: '2026-10-31' }], totales: {}, detalle: [], yaEnFicha: [], incompleta: false });
+    FichaEfectivo.create.mockImplementation(async d => ({ ...d, _id: 'n', toObject() { return d; } }));
+    await svc.guardar({ rfc: 'R', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', calculoId: 'viejo' }, { dbId: '7' });
+    expect(fichas.calcularFicha).toHaveBeenCalled();
+  });
+});

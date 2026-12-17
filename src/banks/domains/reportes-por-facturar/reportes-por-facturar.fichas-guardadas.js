@@ -66,8 +66,9 @@ async function cajasYaGuardadas({ rfc, cajas }) {
  * denominación — la ficha lleva TODOS los bancos de Bancos (con su cuenta, sin
  * importe; se llena a mano).
  */
-async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [] }, user) {
-  const { calcularFicha, listarBancos } = require('./reportes-por-facturar.fichas');
+async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [], calculoId = null }, user) {
+  const { calcularFicha, aplicarAjustesACalculo, listarBancos } = require('./reportes-por-facturar.fichas');
+  const calculos = require('./reportes-por-facturar.fichas-calculo');
   const bancos = (await listarBancos()).map(b => ({ banco: b.banco, numeroCuenta: b.numeroCuenta ?? null, importe: null }));
 
   // Botón "Ventas" (2026-12-17): quitar ventas con su motivo y agregar ventas quitadas pendientes.
@@ -79,7 +80,12 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
     quitar: quitar.map(q => ({ serie: String(q?.serie ?? ''), dia: String(q?.dia ?? ''), concepto: String(q?.concepto ?? ''), remision: q?.remision ?? null, cobro: q?.cobro ?? null })),
     motivo: m.slice(0, 500), agregar: agregar.map(String),
   } : null;
-  const ficha = await calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajustes });
+  // 2026-12-17: con el cálculo de la ficha generada hace menos de 10 min (mismo usuario, sucursal y
+  // fechas) no se vuelve a pedir todo a Kore; si no hay, se recalcula como antes.
+  const previo = await calculos.leerCalculo({ id: calculoId, rfc, centroCostoId, fechaInicio, fechaFin, user });
+  const ficha = previo
+    ? await aplicarAjustesACalculo({ rfc, ficha: previo, ajustes })
+    : await calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajustes });
   if (ficha.incompleta) throw new ConflictError('Kore no respondió alguna caja; vuelve a generar la ficha antes de guardarla.');
   if (!ficha.cortes.length) throw new BadRequestError('No hay efectivo en la caja en esas fechas');
   if (ficha.yaEnFicha.length) {
@@ -107,6 +113,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
     }
   }
   if (ficha._ajustes) await _registrarAjustes({ rfc, doc, ficha, user });
+  if (previo) await calculos.borrarCalculo(calculoId);
   return doc.toObject();
 }
 

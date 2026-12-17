@@ -11,6 +11,7 @@ jest.mock('../erp/KoreRemision.model', () => ({ find: jest.fn(() => ({ select: (
 jest.mock('../erp/kore-remisiones.service', () => ({ infoRemisiones: jest.fn() }));
 jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn(() => ({ select: () => ({ lean: async () => [] }) })) }));
 jest.mock('./reportes-por-facturar.fichas-guardadas', () => ({ cajasYaGuardadas: jest.fn(async () => []) }));
+jest.mock('./VentaQuitadaFicha.model', () => ({ find: jest.fn(() => ({ lean: async () => [], sort: () => ({ lean: async () => [] }) })), insertMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({})), deleteMany: jest.fn(async () => ({})) }));
 jest.mock('../erp/kore-caja.service', () => ({ buscarTransferenciasCajas: jest.fn(async () => ({ raw: [] })) }));
 jest.mock('./reportes-por-facturar.facturas-kore', () => ({ traerFacturasRecientes: jest.fn(async () => ({ dias: [], nuevas: 0, error: null })) }));
 
@@ -594,4 +595,34 @@ test('calcularFicha: dotaciones de caja del día son informativas (no cambian el
   // La de A0 → C0 (otra sucursal) no cuenta: solo entre cajas de la propia sucursal (2026-12-17).
   expect(r.totales).toMatchObject({ miscelaneaEfectivo: 50, totalEntregar: 50, dotacionFondo: 2000, dotacionGastos: 0, dotacionViaticos: 0, regresoFondo: 0 });
   expect(r.detalle.find(d => d.concepto === 'dotacionFondo')).toMatchObject({ importe: 2000, cliente: 'FONDO, dotación por traslado' });
+});
+
+// 2026-12-17 (botón "Ventas"): quitar un renglón que suma (con motivo) y agregar una venta quitada pendiente.
+test('_aplicarAjustes: quita el renglón (resta del total, va a ventaQuitada) y agrega la pendiente al último día', async () => {
+  const VQ = require('./VentaQuitadaFicha.model');
+  VQ.find.mockReturnValueOnce({ lean: async () => [] })
+    .mockReturnValueOnce({ lean: async () => [{ _id: 'q1', estado: 'quitada', serie: 'A0', dia: '2026-12-10', remision: 'A0-9', cobro: 'CBT-9', importe: 300, motivo: 'se depositó aparte' }] });
+  const filas = [{ serie: 'A0', dia: '2026-12-15', efectivoFacturado: 1000, ventaQuitada: 0, ventaAgregada: 0, totalEntregar: 1000 }];
+  const detalle = [
+    { serie: 'A0', dia: '2026-12-15', concepto: 'efectivoFacturado', remision: 'A0-1', cobro: 'CBT-1', importe: 450, facturado: 400 },
+    { serie: 'A0', dia: '2026-12-15', concepto: 'efectivoFacturado', remision: 'A0-2', cobro: 'CBT-2', importe: 600, facturado: 600 },
+  ];
+  const r = await fichas._aplicarAjustes({ rfc: 'R', series: ['A0'], fechaFin: '2026-12-15', filas, detalle,
+    ajustes: { quitar: [{ serie: 'A0', dia: '2026-12-15', concepto: 'efectivoFacturado', remision: 'A0-1', cobro: 'CBT-1' }], motivo: 'no llegó el efectivo', agregar: ['q1'] } });
+  expect(filas[0]).toMatchObject({ efectivoFacturado: 600, ventaQuitada: 400, ventaAgregada: 300, totalEntregar: 900 });
+  expect(detalle[0]).toMatchObject({ concepto: 'ventaQuitada', conceptoOriginal: 'efectivoFacturado', motivo: 'no llegó el efectivo' });
+  expect(detalle[2]).toMatchObject({ concepto: 'ventaAgregada', remision: 'A0-9', cobradoEl: '2026-12-10', importe: 300, ventaQuitadaId: 'q1' });
+  expect(r.quitados).toHaveLength(1);
+  expect(r.quitados[0]).toMatchObject({ concepto: 'efectivoFacturado', importe: 400, motivo: 'no llegó el efectivo' });
+  expect(r.agregados).toEqual(['q1']);
+});
+
+test('_aplicarAjustes: una venta ya quitada en otra ficha guardada se quita sola al recalcular', async () => {
+  const VQ = require('./VentaQuitadaFicha.model');
+  VQ.find.mockReturnValueOnce({ lean: async () => [{ serie: 'A0', dia: '2026-12-15', concepto: 'efectivoFacturado', remision: 'A0-2', cobro: 'CBT-2', motivo: 'm' }] });
+  const filas = [{ serie: 'A0', dia: '2026-12-15', efectivoFacturado: 600, ventaQuitada: 0, totalEntregar: 600 }];
+  const detalle = [{ serie: 'A0', dia: '2026-12-15', concepto: 'efectivoFacturado', remision: 'A0-2', cobro: 'CBT-2', importe: 600, facturado: 600 }];
+  const r = await fichas._aplicarAjustes({ rfc: 'R', series: ['A0'], fechaFin: '2026-12-15', filas, detalle, ajustes: null });
+  expect(r).toBeNull();
+  expect(filas[0]).toMatchObject({ efectivoFacturado: 0, ventaQuitada: 600, totalEntregar: 0 });
 });

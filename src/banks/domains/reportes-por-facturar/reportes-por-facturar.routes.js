@@ -127,7 +127,20 @@ router.post('/fichas', authenticate, permit(PERM_FICHAS), asyncHandler(async (re
 // POST /api/reportes-por-facturar/fichas/guardar { rfc, centroCostoId, fechaInicio, fechaFin } (todos los bancos, sin denominación — 2026-11-17)
 router.post('/fichas/guardar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   await _exigirSucursal(req, req.body?.centroCostoId);
+  // Quitar / agregar ventas (botón "Ventas", 2026-12-17) solo quien ve el anexo.
+  if (((req.body?.quitar ?? []).length || (req.body?.agregar ?? []).length) && !(await _puedeAnexo(req))) {
+    throw new ForbiddenError('No tienes acceso para quitar o agregar ventas de la ficha');
+  }
   res.status(201).json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.guardar(req.body ?? {}, req.user)));
+}));
+
+// GET /api/reportes-por-facturar/fichas/ventas-quitadas?rfc=&centroCostoId= — ventas quitadas de fichas, pendientes de
+// agregar (botón "Ventas", 2026-12-17). Solo quien ve el anexo (es detalle de ventas).
+router.get('/fichas/ventas-quitadas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeAnexo(req))) throw new ForbiddenError('No tienes acceso al anexo');
+  const { rfc, centroCostoId } = req.query;
+  await _exigirSucursal(req, centroCostoId);
+  res.json(await fichasGuardadas.ventasQuitadas({ rfc, centroCostoId }));
 }));
 
 // GET /api/reportes-por-facturar/fichas/guardadas?rfc=&centroCostoId=&q= (q = folio de ficha, remisión o factura / global)

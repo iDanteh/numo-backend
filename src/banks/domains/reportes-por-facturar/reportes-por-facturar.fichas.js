@@ -74,7 +74,8 @@ const CAMPOS_GLOBAL = 'receptor global informacionGlobal';
 // miscelaneaEfectivo (2026-11-05): ventas MISCELÁNEA (MIS, 'TIENDITA TYC') en su propio renglón — antes caían en por facturar.
 // Orden (2026-11-25, pedido del usuario): efectivo facturado, consignación facturada, cobranza
 // facturado, abonos, venta miscelánea, otras sucursales; luego lo que se resta.
-const ENTRADAS = ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectivo', 'abonosEfectivo', 'miscelaneaEfectivo', 'cobroOtraSucursal'];
+// ventaAgregada (2026-12-17, botón "Ventas"): venta quitada de la ficha de otro día que se agrega a ésta.
+const ENTRADAS = ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectivo', 'abonosEfectivo', 'miscelaneaEfectivo', 'cobroOtraSucursal', 'ventaAgregada'];
 // retiroEfectivo (RETEF) ya NO resta (2026-11-26, decisión del usuario): Kore no dice para qué es y
 // los grandes salen del efectivo acumulado de días anteriores (CEDIS 20-nov RET-261113428 $278,200
 // a las 09:59). Va como informativo y en el anexo.
@@ -112,7 +113,9 @@ const INFORMATIVOS = ['retiroEfectivo', 'depositoEfectivo', 'saldoFavor', 'bonif
   // contadoFacturadoEfectivo (2026-11-30, pedido del usuario: hoja CONTADO FACTURADO de su Excel, CEDIS
   // 21-nov 14,276.76 = CID PACHECO A0-261103464 + MATEOS SANCHEZ A0-261100733): efectivo cobrado ese día
   // en la caja con FACTURA INDIVIDUAL (no global); "Mostrador Kore - Efectivo" solo cuenta globales.
-  'contadoFacturadoEfectivo', ...DOTACIONES];
+  'contadoFacturadoEfectivo', ...DOTACIONES,
+  // ventaQuitada (2026-12-17, botón "Ventas"): venta facturada quitada de la ficha con su motivo; no suma.
+  'ventaQuitada'];
 // Efectivo de consignación SIN factura (2026-11-25): no suma al total; va al final del anexo.
 // cobroOtraSucursalSinFactura (2026-11-26, pedido del usuario; Atzompa E0-261102072 cobrada en
 // CEDIS 24-nov sin factura): no suma hasta que se facture; ese día suma en ESTA caja.
@@ -1140,7 +1143,7 @@ async function _completarDetalle({ rfc, detalle }) {
  * consultan una por una para no provocar 429 en Kore. `yaEnFicha`: cajas
  * (serie + día) que ya están en una ficha guardada vigente.
  */
-async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
+async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajustes = null }) {
   fechaFin = fechaFin || fechaInicio;
   if (!rfc) throw new BadRequestError('RFC requerido');
   if (centroCostoId == null || centroCostoId === '') throw new BadRequestError('Elige la sucursal');
@@ -1207,6 +1210,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
   }));
   _juntaPpdACobranza({ filas, detalle });
   _contadoFacturado({ filas, detalle });
+  const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
   // Lo sin factura (no suma) va al final del anexo, con su desglose (2026-11-25).
   const _alFinal = d => (SIN_FACTURA.includes(d.concepto) ? 1 : 0);
   detalle.sort((a, b) => _alFinal(a) - _alFinal(b) || a.dia.localeCompare(b.dia) || a.serie.localeCompare(b.serie)
@@ -1232,7 +1236,73 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
     retiroEfectivoInformativo: true,
     // Fichas desde 2026-12-17: devoluciones, gastos, viáticos y faltante son leyenda (no restan).
     salidasInformativas: true,
+    // Lo que el guardado tiene que registrar (no se manda a la pantalla).
+    ...(ajustesAplicados ? { _ajustes: ajustesAplicados } : {}),
   };
+}
+
+const _claveVenta = d => [d.serie, d.dia, d.concepto, d.remision ?? '', d.cobro ?? ''].join('|');
+/**
+ * Botón "Ventas" de la ficha (2026-12-17, pedido del usuario). Quita de la ficha los renglones que suman
+ * registrados como quitados (VentaQuitadaFicha, de cualquier ficha guardada) y los que se piden ahora
+ * (`ajustes.quitar` con `ajustes.motivo`): pasan a `ventaQuitada` (informativo) y restan de su concepto
+ * y del total. Agrega a esta ficha (último día, primera serie) las ventas quitadas pendientes que se
+ * piden (`ajustes.agregar`, ids) y las que ya agregó la ficha `ajustes.fichaId` (al Actualizar).
+ * @returns {{ quitados: object[], agregados: string[] } | null} lo nuevo que el guardado debe registrar
+ */
+async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes }) {
+  const VentaQuitada = require('./VentaQuitadaFicha.model');
+  const dias = new Set(filas.map(f => f.dia));
+  const registradas = dias.size
+    ? await VentaQuitada.find({ rfc, serie: { $in: series }, dia: { $in: [...dias] } }).lean()
+    : [];
+  const motivoDe = new Map(registradas.map(r => [_claveVenta(r), r.motivo]));
+  const nuevas = new Set((ajustes?.quitar ?? []).map(q => _claveVenta(q)).filter(k => !motivoDe.has(k)));
+  const motivoNuevo = String(ajustes?.motivo ?? '').trim();
+  const quitados = [];
+  for (const d of detalle) {
+    if (!ENTRADAS.includes(d.concepto) || d.concepto === 'ventaAgregada') continue;
+    const k = _claveVenta(d);
+    const nueva = nuevas.has(k);
+    if (!nueva && !motivoDe.has(k)) continue;
+    const fila = filas.find(f => f.serie === d.serie && f.dia === d.dia);
+    if (!fila) continue;
+    const importe = _r2(d.facturado ?? d.importe);
+    fila[d.concepto] = _r2(fila[d.concepto] - importe);
+    fila.ventaQuitada = _r2((fila.ventaQuitada || 0) + importe);
+    fila.totalEntregar = _r2(fila.totalEntregar - importe);
+    d.conceptoOriginal = d.concepto;
+    d.concepto = 'ventaQuitada';
+    d.motivo = nueva ? motivoNuevo : motivoDe.get(k);
+    if (nueva) { quitados.push({ ...d, concepto: d.conceptoOriginal, importe }); nuevas.delete(k); }
+  }
+  if (nuevas.size) throw new BadRequestError('Alguna venta a quitar ya no está en la ficha; vuelve a generarla.');
+
+  const ids = (ajustes?.agregar ?? []).map(String);
+  const filtros = [];
+  if (ids.length) filtros.push({ _id: { $in: ids }, estado: 'quitada' });
+  if (ajustes?.fichaId) filtros.push({ fichaAgregaId: ajustes.fichaId, estado: 'agregada' });
+  const porAgregar = filtros.length ? await VentaQuitada.find({ rfc, $or: filtros }).lean() : [];
+  if (ids.length && porAgregar.filter(r => r.estado === 'quitada').length !== ids.length) {
+    throw new BadRequestError('Alguna venta por agregar ya se agregó a otra ficha; vuelve a abrir Ventas.');
+  }
+  for (const r of porAgregar) {
+    const serie = r.agregadaSerie || series[0];
+    let fila = filas.find(f => f.serie === serie && f.dia === fechaFin) ?? filas[filas.length - 1];
+    if (!fila) {
+      fila = { serie, dia: fechaFin, sucursal: null, ...Object.fromEntries(CONCEPTOS.map(k => [k, 0])), totalEntregar: 0 };
+      filas.push(fila);
+    }
+    fila.ventaAgregada = _r2((fila.ventaAgregada || 0) + r.importe);
+    fila.totalEntregar = _r2(fila.totalEntregar + r.importe);
+    detalle.push({
+      dia: fila.dia, serie: fila.serie, concepto: 'ventaAgregada', remision: r.remision, factura: r.factura, cobro: r.cobro,
+      cliente: r.cliente, fecha: r.fecha, importe: r.importe, facturado: r.importe, cobradoEl: r.dia, motivo: r.motivo,
+      ventaQuitadaId: String(r._id),
+    });
+  }
+  if (!ajustes) return null;
+  return { quitados, agregados: ids, serieAgregada: series[0] };
 }
 
 /**
@@ -1297,4 +1367,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, _aplicarAjustes, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

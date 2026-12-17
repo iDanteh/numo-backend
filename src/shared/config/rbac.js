@@ -182,6 +182,15 @@ const PERMISSIONS = Object.freeze({
   // pendiente del usuario, admin lo tiene por el wildcard '*'.
   BANKS_CFDI_READ:      'banks:cfdi:read',
 
+  // Buscar y vincular Fichas de efectivo (reportes-por-facturar, feature de Daniel) desde
+  // el modal ERP (botón "Ficha de efectivo +"/panel de candidatas) — permiso propio y
+  // exclusivo (2026-12-17, pedido explícito del usuario, mismo criterio que
+  // BANKS_CFDI_READ/BANKS_TRANSFERENCIAS_CAJA): antes usaba banks:erp:read, que también
+  // da acceso a todo lo demás del modal ajeno a este feature. Sin asignar a ningún rol
+  // todavía, admin lo tiene por el wildcard '*'. Gatea solo la BÚSQUEDA/panel — los chips
+  // de fichas YA vinculadas siguen visibles con banks:erp:read, sin cambios.
+  BANKS_FICHA_EFECTIVO_BUSCAR: 'banks:ficha-efectivo:buscar',
+
   // Ver la bandeja de auditoría (bitácora, solo lectura) de reversiones de CxC aplicadas por
   // el webhook de Kore. Permiso nuevo, sin asignar a ningún rol todavía — mismo criterio que
   // BANKS_CFDI_READ: decisión pendiente del usuario, admin lo tiene por el wildcard '*'.

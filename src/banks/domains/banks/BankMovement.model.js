@@ -193,6 +193,44 @@ const bankMovementSchema = new mongoose.Schema({
     default: [],
   },
 
+  // IDs de Fichas de efectivo (reportes-por-facturar, feature de Daniel) vinculadas a este
+  // movimiento — arquitectura-erp-modal-fichas-efectivo (2026-12-17). Deliberadamente separado
+  // de erpIds/erpLinks (CxC): coexisten y ambos suman al mismo saldoErp (ver aplicarLogicaErp en
+  // bank.service.js). NO confundir con `ficha`/`fichaBy`/etc. más abajo — eso es la ficha FÍSICA
+  // (ticket/comprobante del depósito), un concepto totalmente distinto al de FichaEfectivo.model.js.
+  fichaEfectivoIds: { type: [mongoose.Schema.Types.ObjectId], ref: 'FichaEfectivo', default: [] },
+
+  // Snapshot por cada Ficha de efectivo vinculada: folio+año (el folio de FichaEfectivo es único
+  // solo por {anio,folio}, no global — hay que guardar ambos para no ambigüar), sucursal y el
+  // importe (FichaEfectivo.totales.totalEntregar) al momento de la vinculación. Este `importe`
+  // es lo que aplicarLogicaErp() suma a saldoErp, igual que erpLinks[].saldoPagadoTotal.
+  fichaEfectivoLinks: {
+    type: [{
+      fichaEfectivoId: { type: mongoose.Schema.Types.ObjectId, ref: 'FichaEfectivo', required: true },
+      folio:           { type: Number, default: null },
+      anio:            { type: Number, default: null },
+      sucursal:        { type: String, default: null },
+      centroCostoId:   { type: Number, default: null },
+      importe:         { type: Number, default: null },
+    }],
+    default: [],
+  },
+
+  // arquitectura-erp-modal-fichas-efectivo (2026-12-17): eje SEPARADO de `status` (mismo
+  // criterio que conciliacionReal, arriba) — indica que las Fichas de efectivo vinculadas,
+  // por sí solas, cuadran con el depósito. NO reemplaza ni toca `status`/STATUS_VALIDOS
+  // (72 archivos del backend dependen de ese enum con solo sus 4 valores actuales — decisión
+  // explícita del usuario de no tocarlo). Lo calculan setFichaEfectivoIds()/
+  // updateFichaEfectivoIds() (bank.service.js), las únicas 2 funciones que tocan
+  // fichaEfectivoLinks.
+  fichaEfectivoEstado: {
+    type: {
+      estado:      { type: String, enum: ['vinculado', null], default: null },
+      vinculadoEn: { type: Date, default: null },
+    },
+    default: null,
+  },
+
   // Snapshot de la contraparte cuando este movimiento es un lado de un traspaso entre
   // cuentas propias (ej. BBVA categorizado "Traspaso entre cuentas propias" con retiro
   // espejo real en Banamex mismo día/monto). Lo llena traspasos-internos.service.js al
@@ -238,6 +276,11 @@ const bankMovementSchema = new mongoose.Schema({
       nombre:  { type: String, default: null },
       fechaId: { type: Date,   default: null },
       erpId:   { type: String, default: null },  // CxC que este usuario asoció
+      // Ficha de efectivo que este usuario asoció — arquitectura-erp-modal-fichas-efectivo
+      // (2026-12-17). Mutuamente exclusivo con erpId en la práctica (cada entrada viene de
+      // vincular UNA CxC o UNA ficha), pero no se valida a nivel de schema — lo hace el
+      // servicio (setFichaEfectivoIds/setErpIds nunca escriben ambos en la misma entrada).
+      fichaEfectivoId: { type: mongoose.Schema.Types.ObjectId, ref: 'FichaEfectivo', default: null },
       source:  { type: String, default: null },  // 'conciliacion-import' para bulk imports por Excel
       runId:   { type: String, default: null },  // ID único de la operación bulk (permite revert selectivo)
     }],
@@ -328,14 +371,20 @@ const bankMovementSchema = new mongoose.Schema({
     type: [{
       at:         { type: Date,   required: true },
       accion:     { type: String, enum: ['vinculado', 'desvinculado', 'ajustado'], required: true },
-      erpId:      { type: String, required: true },
+      // erpId YA NO es required (arquitectura-erp-modal-fichas-efectivo, 2026-12-17): una
+      // entrada trae erpId (CxC) O fichaEfectivoId (ficha de efectivo), nunca ambos — lo
+      // exige el servicio (setErpIds/setFichaEfectivoIds), no el schema.
+      erpId:      { type: String, default: null },
+      fichaEfectivoId: { type: mongoose.Schema.Types.ObjectId, ref: 'FichaEfectivo', default: null },
       // 'manual' = updateErpIds/setErpIds (usuario con banks:erp:unlink o quien vinculó);
+      // 'ficha-efectivo-manual' = updateFichaEfectivoIds/setFichaEfectivoIds (mismo criterio,
+      // para vínculos de Ficha de efectivo en vez de CxC);
       // 'kore-reversion' = Kore avisó una reversión/cancelación (erp-reversion.service.js);
       // 'transferencia-caja-reversion' = reservado para un futuro registro de auditoría
       // cuando desvincular un erpId sintético CAJA-<koreId> revierte la CajaTransferencia
       // asociada (ver caja-transferencia-revert.service.js) — hoy esa reversión ocurre en
       // CajaTransferencia, no agrega una entrada propia acá todavía.
-      origen:     { type: String, enum: ['manual', 'kore-reversion', 'transferencia-caja-reversion'], required: true },
+      origen:     { type: String, enum: ['manual', 'ficha-efectivo-manual', 'kore-reversion', 'transferencia-caja-reversion'], required: true },
       userId:     { type: String, default: null }, // null cuando origen es 'kore-reversion'
       userNombre: { type: String, default: null },
       motivo:     { type: String, default: null }, // ej. el motivo que mandó Kore en la reversión
@@ -432,6 +481,7 @@ bankMovementSchema.index({ status: 1, primeraIdentificacionAt: 1 });
 // (tiempo y backlog) ahora filtran status + createdAt >= INDICADORES_DESDE.
 bankMovementSchema.index({ status: 1, createdAt: 1 });
 bankMovementSchema.index({ erpIds: 1, isActive: 1 });
+bankMovementSchema.index({ fichaEfectivoIds: 1, isActive: 1 });
 // Soporta getCorteConciliacion() (bank-indicadores.service.js): filtra `status` + `fecha` para
 // `rezagados`/`identificadosEnPeriodo` — ninguno de los índices de arriba cubre `fecha` junto a
 // `status` (son sobre `createdAt`/`primeraIdentificacionAt`, campos distintos). Agregado

@@ -92,7 +92,7 @@ const _totalBorrador = ficha => _r2((Number(ficha.totales?.totalEntregar) || 0) 
 const _totales = ficha => [['Total del borrador', _dinero(_totalBorrador(ficha))], ['Total de la ficha guardada', _dinero(ficha.totales?.totalEntregar)]];
 const FUENTE = "font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const TEMAS = {
-  quitar:   { color: '#b45309', fondo: '#fffbeb', etiqueta: 'Ventas quitadas' },
+  quitar:   { color: '#b45309', fondo: '#fffbeb', etiqueta: 'Ventas retiradas' },
   agregar:  { color: '#047857', fondo: '#ecfdf5', etiqueta: 'Ventas agregadas' },
   ajustes:  { color: '#1e40af', fondo: '#eff6ff', etiqueta: 'Ventas ajustadas' },
   cancelar: { color: '#b91c1c', fondo: '#fef2f2', etiqueta: 'Ficha cancelada' },
@@ -161,8 +161,8 @@ const COL_QUITADA = [
 ];
 const COL_AGREGADA = [
   { t: 'Día de la venta', v: f => _fecha(f.dia), nw: true }, { t: 'Remisión', v: f => f.remision ?? '', nw: true }, { t: 'Cliente', v: f => f.cliente ?? '' },
-  { t: 'Se quitó en', v: f => (f.fichaQuitaFolio != null ? `Ficha ${_folio(f.fichaQuitaFolio)}` : ''), nw: true },
-  { t: 'Motivo al quitarla', v: f => f.motivo ?? '' }, { t: 'Importe', v: f => _dinero(f.importe), der: true },
+  { t: 'Se retiró en', v: f => (f.fichaQuitaFolio != null ? `Ficha ${_folio(f.fichaQuitaFolio)}` : ''), nw: true },
+  { t: 'Motivo al retirarla', v: f => f.motivo ?? '' }, { t: 'Importe', v: f => _dinero(f.importe), der: true },
 ];
 
 /** Correo de ventas quitadas / agregadas al guardar una ficha; null si no hay nada que avisar. */
@@ -172,15 +172,15 @@ function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], mo
   if (!config.correos?.length || (!q.length && !a.length)) return null;
   const folio = _folio(ficha.folio);
   const tema = q.length && a.length ? 'ajustes' : q.length ? 'quitar' : 'agregar';
-  const acciones = [q.length ? `quitó ${_plural(q.length, 'venta', 'ventas')} (${_dinero(_suma(q))})` : null,
+  const acciones = [q.length ? `retiró ${_plural(q.length, 'venta', 'ventas')} (${_dinero(_suma(q))})` : null,
     a.length ? `agregó ${_plural(a.length, 'venta', 'ventas')} (${_dinero(_suma(a))})` : null].filter(Boolean);
-  const titulo = tema === 'ajustes' ? `Se ajustaron ventas en la ficha ${folio}` : tema === 'quitar' ? `Se quitaron ventas de la ficha ${folio}` : `Se agregaron ventas a la ficha ${folio}`;
+  const titulo = tema === 'ajustes' ? `Se ajustaron ventas en la ficha ${folio}` : tema === 'quitar' ? `Se retiraron ventas de la ficha ${folio}` : `Se agregaron ventas a la ficha ${folio}`;
   const intro = `<b>${_esc(usuario || 'Un usuario')}</b> ${_esc(acciones.join(' y '))} al guardar la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
-    ${q.length ? 'Las ventas quitadas no suman en esta ficha y quedan disponibles para agregarse en otra.' : ''}`;
+    ${q.length ? 'Las ventas retiradas no suman en esta ficha y quedan disponibles para agregarse en otra.' : ''}`;
   const cuerpo = _resumen(ficha, usuario, _totales(ficha))
-    + (q.length ? _tabla('Ventas quitadas', 'No se recibió su efectivo en la caja de esta ficha.', q, COL_QUITADA, TEMAS.quitar.color)
-      + _motivo('Por qué se quitaron', q[0]?.motivo, TEMAS.quitar.color) : '')
-    + (a.length ? _tabla('Ventas agregadas', 'Ventas quitadas de otras fichas que ahora suman en esta.', a, COL_AGREGADA, TEMAS.agregar.color)
+    + (q.length ? _tabla('Ventas retiradas', 'No se recibió su efectivo en la caja de esta ficha.', q, COL_QUITADA, TEMAS.quitar.color)
+      + _motivo('Por qué se retiraron', q[0]?.motivo, TEMAS.quitar.color) : '')
+    + (a.length ? _tabla('Ventas agregadas', 'Ventas retiradas de otras fichas que ahora suman en esta.', a, COL_AGREGADA, TEMAS.agregar.color)
       + _motivo('Por qué se agregaron', motivoAgregar || a[0]?.agregadaMotivo, TEMAS.agregar.color) : '');
   const subject = `Ficha de efectivo ${folio} · ${ficha.sucursal ?? ''} · ${acciones.join(' y ')}`;
   return { to: config.correos, subject, html: _plantilla({ tema, titulo, intro, cuerpo }) };
@@ -211,13 +211,13 @@ function armarCorreoCancelacion({ config, ficha, usuario, motivo, vuelvenASumar 
   const folio = _folio(ficha.folio);
   const regresan = vuelvenASumar.length + regresanAPendientes.length;
   const intro = `<b>${_esc(usuario || 'Un usuario')}</b> canceló la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
-    ${regresan ? `Se ${regresan === 1 ? 'regresa 1 venta' : `regresan ${regresan} ventas`} a como estaban antes de esta ficha.` : 'La ficha no tenía ventas quitadas ni agregadas: no se regresa ninguna.'}`;
+    ${regresan ? `Se ${regresan === 1 ? 'regresa 1 venta' : `regresan ${regresan} ventas`} a como estaban antes de esta ficha.` : 'La ficha no tenía ventas retiradas ni agregadas: no se regresa ninguna.'}`;
   const cuerpo = _resumen(ficha, usuario, _totales(ficha))
     + _motivo('Motivo de la cancelación', motivo, TEMAS.cancelar.color)
-    + _tabla('Vuelven a sumar en su día', 'Se habían quitado en esta ficha; al cancelarla ya no están quitadas y entran otra vez en la ficha de su día.', vuelvenASumar, COL_QUITADA, TEMAS.quitar.color)
+    + _tabla('Vuelven a sumar en su día', 'Se habían retirado en esta ficha; al cancelarla ya no están retiradas y entran otra vez en la ficha de su día.', vuelvenASumar, COL_QUITADA, TEMAS.quitar.color)
     + _tabla('Regresan a "Agregar"', 'Se habían agregado en esta ficha; vuelven a quedar pendientes para agregarse en otra.', regresanAPendientes, COL_AGREGADA, TEMAS.agregar.color)
-    + _tabla('Siguen en otra ficha', 'Se quitaron en esta ficha pero ya se habían agregado en otra; ahí se quedan.',
-      yaEnOtra.map(v => ({ ...v, fichaQuitaFolio: v.fichaAgregaFolio })), COL_AGREGADA.map(c => (c.t === 'Se quitó en' ? { ...c, t: 'Agregada en' } : c)), '#475569');
+    + _tabla('Siguen en otra ficha', 'Se retiraron en esta ficha pero ya se habían agregado en otra; ahí se quedan.',
+      yaEnOtra.map(v => ({ ...v, fichaQuitaFolio: v.fichaAgregaFolio })), COL_AGREGADA.map(c => (c.t === 'Se retiró en' ? { ...c, t: 'Agregada en' } : c)), '#475569');
   const subject = `Ficha de efectivo ${folio} · ${ficha.sucursal ?? ''} · cancelada${regresan ? ` · se ${regresan === 1 ? 'regresa 1 venta' : `regresan ${regresan} ventas`}` : ''}`;
   return { to: config.correos, subject, html: _plantilla({ tema: 'cancelar', titulo: `Se canceló la ficha ${folio}`, intro, cuerpo }) };
 }
@@ -242,7 +242,7 @@ async function enviarPrueba({ correos } = {}, user) {
   const ok = await require('../../../shared/services/email.service').enviarCorreo({
     to: lista, subject: 'NUMO · Prueba de Alertas de efectivo',
     html: _plantilla({ tema: 'ajustes', titulo: 'Correo de prueba', intro: `Este correo confirma que <b>Alertas de efectivo</b> puede escribirte. Lo envió <b>${_esc(user?.nombre ?? user?.email ?? 'un administrador')}</b> desde la Central de configuración.`,
-      cuerpo: '<p style="font-size:14px;line-height:1.6;color:#334155;margin:16px 0">A partir de ahora recibirás aquí los avisos que estén activos: ventas quitadas de una ficha, ventas agregadas y fichas canceladas. Cada aviso indica la ficha, la sucursal, el usuario, el motivo y el detalle de cada venta.</p>' }),
+      cuerpo: '<p style="font-size:14px;line-height:1.6;color:#334155;margin:16px 0">A partir de ahora recibirás aquí los avisos que estén activos: ventas retiradas de una ficha, ventas agregadas y fichas canceladas. Cada aviso indica la ficha, la sucursal, el usuario, el motivo y el detalle de cada venta.</p>' }),
   });
   if (!ok) throw new BadRequestError('No se pudo enviar el correo (revisa la configuración de correo del servidor)');
   return { enviado: true, correos: lista };

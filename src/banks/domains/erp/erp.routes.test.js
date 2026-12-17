@@ -1828,23 +1828,23 @@ describe('POST /fichas-efectivo-transferencias/:id/confirmar', () => {
   test('responde 403 sin banks:transferencias-caja', async () => {
     const res = await request(app)
       .post('/fichas-efectivo-transferencias/m-1/confirmar')
-      .send({ movementId: 'mov-1' })
+      .send({ movementIds: ['mov-1'] })
       .set('x-test-permissions', JSON.stringify([]));
 
     expect(res.status).toBe(403);
     expect(confirmarMatchFichaEfectivoTransferencia).not.toHaveBeenCalled();
   });
 
-  test('delega en confirmarMatch con el movementId del body y el usuario autenticado', async () => {
-    confirmarMatchFichaEfectivoTransferencia.mockResolvedValue({ match: { _id: 'm-1', estatusMatch: 'matcheada' }, movimiento: {} });
+  test('delega en confirmarMatch con los movementIds del body y el usuario autenticado', async () => {
+    confirmarMatchFichaEfectivoTransferencia.mockResolvedValue({ match: { _id: 'm-1', estatusMatch: 'matcheada' }, movimientos: [] });
 
     const res = await request(app)
       .post('/fichas-efectivo-transferencias/m-1/confirmar')
-      .send({ movementId: 'mov-1' })
+      .send({ movementIds: ['mov-a', 'mov-b'] })
       .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
 
     expect(res.status).toBe(200);
-    expect(confirmarMatchFichaEfectivoTransferencia).toHaveBeenCalledWith('m-1', 'mov-1', expect.objectContaining({ _id: 'user-test' }));
+    expect(confirmarMatchFichaEfectivoTransferencia).toHaveBeenCalledWith('m-1', ['mov-a', 'mov-b'], expect.objectContaining({ _id: 'user-test' }));
     expect(res.body.match.estatusMatch).toBe('matcheada');
   });
 
@@ -1854,7 +1854,7 @@ describe('POST /fichas-efectivo-transferencias/:id/confirmar', () => {
 
     const res = await request(app)
       .post('/fichas-efectivo-transferencias/m-1/confirmar')
-      .send({ movementId: 'mov-1' })
+      .send({ movementIds: ['mov-1'] })
       .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
 
     expect(res.status).toBe(409);

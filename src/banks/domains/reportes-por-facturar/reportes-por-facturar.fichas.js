@@ -1351,11 +1351,12 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     detalle.push({
       dia: fila.dia, serie: fila.serie, concepto: 'ventaAgregada', remision: r.remision, factura: r.factura, cobro: r.cobro,
       cliente: r.cliente, fecha: r.fecha, importe: r.importe, facturado: r.importe, cobradoEl: r.dia, motivo: r.motivo,
+      motivoAgregar: ajustes?.motivoAgregar || r.agregadaMotivo || null,
       ventaQuitadaId: String(r._id),
     });
   }
   if (!ajustes) return null;
-  return { quitados, agregados: ids, serieAgregada: series[0] };
+  return { quitados, agregados: ids, serieAgregada: series[0], motivoAgregar: ajustes.motivoAgregar || null };
 }
 
 /**

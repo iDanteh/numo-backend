@@ -260,6 +260,9 @@ const PERMISSIONS = Object.freeze({
   // Botón "Ventas" de la ficha (2026-12-17, pedido del usuario: permiso propio): quitar ventas con su
   // motivo y agregar las quitadas a otra ficha. También solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_VENTAS: 'reportes:fichas-efectivo:ventas',
+  // Fuera de plazo (2026-12-17, pedido del usuario): ver la sección "Fuera de plazo" y autorizar (desbloquear)
+  // las ventas retiradas que vencieron el periodo de Alertas de efectivo. También solo lo asigna el administrador.
+  REPORTES_FICHAS_EFECTIVO_FUERA_PLAZO: 'reportes:fichas-efectivo:fuera-plazo',
 
   // Cuentas y clientes (Reportes, 2026-12-10): rastro cuenta/CLABE/emisor → cliente y
   // sugerencias para los depósitos no identificados. Sin rol asignado de inicio (admin por '*').

@@ -23,6 +23,9 @@ const schema = new mongoose.Schema({
   notificarQuitar:  { type: Boolean, default: true },
   notificarAgregar: { type: Boolean, default: true },
   notificarCancelar: { type: Boolean, default: true },
+  // Fuera de plazo (2026-12-17): aviso cuando una sucursal se bloquea y cuando se desbloquea.
+  notificarBloqueo:    { type: Boolean, default: true },
+  notificarDesbloqueo: { type: Boolean, default: true },
   // Formato del correo editable (2026-12-17, pedido del usuario): encabezado, asuntos, títulos y pie.
   formato:          { type: Object, default: null },
   actualizadoPor:   { type: Object, default: null },
@@ -41,6 +44,10 @@ const FORMATO_DEFAULT = Object.freeze({
   tituloModificada: 'Se modificó la ficha {folio}',
   asuntoCancelada:  'Ficha cancelada {folio} · {sucursal} · {acciones}',
   tituloCancelada:  'Se canceló la ficha {folio}',
+  asuntoBloqueo:    'Fichas bloqueadas · {sucursal} · {acciones}',
+  tituloBloqueo:    'Se bloquearon las fichas de {sucursal}',
+  asuntoDesbloqueo: 'Fichas desbloqueadas · {sucursal} · {acciones}',
+  tituloDesbloqueo: 'Se desbloquearon las fichas de {sucursal}',
   asuntoPrueba:     'NUMO · Prueba de fichas generadas, canceladas o modificadas',
   pie:              'Aviso automático de NUMO. Los destinatarios y los avisos se cambian en Central de configuración › Alertas de efectivo.',
 });
@@ -56,7 +63,7 @@ function _limpiarFormato(f) {
   return out;
 }
 const _llenar = (texto, vars) => String(texto).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
-const _defaults = () => ({ diasAgregar: DIAS_AGREGAR_DEFAULT, correos: [], notificarQuitar: true, notificarAgregar: true, notificarCancelar: true, actualizadoPor: null, actualizadoEn: null });
+const _defaults = () => ({ diasAgregar: DIAS_AGREGAR_DEFAULT, correos: [], notificarQuitar: true, notificarAgregar: true, notificarCancelar: true, notificarBloqueo: true, notificarDesbloqueo: true, actualizadoPor: null, actualizadoEn: null });
 
 async function obtenerConfig() {
   const doc = await FichaAlertasConfig.findOne({ clave: CLAVE }).lean();
@@ -64,6 +71,7 @@ async function obtenerConfig() {
   return {
     diasAgregar: Number(c.diasAgregar) || 0, correos: c.correos ?? [],
     notificarQuitar: !!c.notificarQuitar, notificarAgregar: !!c.notificarAgregar, notificarCancelar: c.notificarCancelar !== false,
+    notificarBloqueo: c.notificarBloqueo !== false, notificarDesbloqueo: c.notificarDesbloqueo !== false,
     formato: _formato(c.formato), formatoDefault: { ...FORMATO_DEFAULT }, variables: VARIABLES,
     actualizadoPor: c.actualizadoPor?.nombre ?? null, actualizadoEn: c.actualizadoEn,
   };
@@ -83,7 +91,7 @@ function _limpiarCorreos(correos) {
   return unicos;
 }
 
-async function guardarConfig({ diasAgregar, correos, notificarQuitar, notificarAgregar, notificarCancelar = true, formato = null }, user) {
+async function guardarConfig({ diasAgregar, correos, notificarQuitar, notificarAgregar, notificarCancelar = true, notificarBloqueo = true, notificarDesbloqueo = true, formato = null }, user) {
   await _soloAdmin(user);
   const dias = Number(diasAgregar);
   if (!Number.isInteger(dias) || dias < 0 || dias > 3650) throw new BadRequestError('Los días deben ser un número entero entre 0 (sin límite) y 3650');
@@ -91,6 +99,7 @@ async function guardarConfig({ diasAgregar, correos, notificarQuitar, notificarA
   const fmt = _limpiarFormato(formato);
   await FichaAlertasConfig.updateOne({ clave: CLAVE }, { $set: {
     diasAgregar: dias, correos: lista, notificarQuitar: !!notificarQuitar, notificarAgregar: !!notificarAgregar, notificarCancelar: !!notificarCancelar, formato: fmt,
+    notificarBloqueo: notificarBloqueo !== false, notificarDesbloqueo: notificarDesbloqueo !== false,
     actualizadoPor: { id: user?.dbId ?? user?._id ?? null, nombre: user?.nombre ?? user?.email ?? null }, actualizadoEn: new Date(),
   } }, { upsert: true });
   return obtenerConfig();
@@ -129,6 +138,8 @@ const TEMAS = {
   agregar:  { color: '#047857', fondo: '#ecfdf5', etiqueta: 'Ventas agregadas' },
   ajustes:  { color: '#1e40af', fondo: '#eff6ff', etiqueta: 'Ventas ajustadas' },
   cancelar: { color: '#b91c1c', fondo: '#fef2f2', etiqueta: 'Ficha cancelada' },
+  bloqueo:    { color: '#7f1d1d', fondo: '#fef2f2', etiqueta: 'Fichas bloqueadas' },
+  desbloqueo: { color: '#0f766e', fondo: '#f0fdfa', etiqueta: 'Fichas desbloqueadas' },
 };
 
 function _dato(etiqueta, valor) {
@@ -271,6 +282,61 @@ async function notificarCancelacion(datos) {
   }
 }
 
+// ── Fuera de plazo (2026-12-17): bloqueo y desbloqueo de las fichas de una sucursal ──
+const COL_FUERA_PLAZO = [
+  { t: 'Día de la venta', v: f => _fecha(f.dia), nw: true }, { t: 'Remisión', v: f => f.remision ?? '', nw: true }, { t: 'Cliente', v: f => f.cliente ?? '' },
+  { t: 'Se retiró en', v: f => (f.fichaQuitaFolio != null ? `Ficha ${_folio(f.fichaQuitaFolio)}` : ''), nw: true },
+  { t: 'Días vencida', v: f => String(f.diasVencida ?? ''), nw: true },
+  { t: 'Motivo al retirarla', v: f => f.motivo ?? '' }, { t: 'Importe', v: f => _dinero(f.importe), der: true },
+];
+const _hoy = () => _fecha(new Date(Date.now() - 6 * 3600000).toISOString().slice(0, 10));
+const _resumenSucursal = (sucursal, usuario, ventas, extra = []) => {
+  const datos = [['Sucursal', sucursal ?? '—'], ['Fecha', _hoy()], ['Usuario', usuario], ['Ventas', String(ventas.length)], ['Importe', _dinero(_suma(ventas))], ...extra];
+  const filas = [];
+  for (let i = 0; i < datos.length; i += 3) filas.push(datos.slice(i, i + 3));
+  return `<table role="presentation" width="100%" cellspacing="6" cellpadding="0" style="border-collapse:separate;margin:4px -6px 8px">
+    ${filas.map(f => `<tr>${f.map(([e, v]) => _dato(e, v)).join('')}${'<td width="33%"></td>'.repeat(3 - f.length)}</tr>`).join('')}</table>`;
+};
+const _accionesFP = ventas => `${_plural(ventas.length, 'venta fuera de plazo', 'ventas fuera de plazo')} (${_dinero(_suma(ventas))})`;
+
+function armarCorreoBloqueo({ config, sucursal, ventas = [], desde = null }) {
+  if (!config.notificarBloqueo || !config.correos?.length || !ventas.length) return null;
+  const formato = _formato(config.formato);
+  const vars = { folio: '', sucursal: sucursal ?? '', fecha: _hoy(), usuario: 'NUMO', acciones: _accionesFP(ventas), borrador: '', guardada: '' };
+  const intro = `<b>${_esc(sucursal ?? 'La sucursal')}</b> ya no puede generar fichas de efectivo: tiene ${_esc(_plural(ventas.length, 'venta retirada', 'ventas retiradas'))}
+    que no se ${ventas.length === 1 ? 'agregó' : 'agregaron'} a ninguna ficha dentro del plazo${desde ? ` (solo se pueden agregar las del ${_esc(_fecha(desde))} en adelante)` : ''}.
+    Para desbloquearla, alguien con el permiso <b>Fuera de plazo</b> debe autorizarlas en Fichas de efectivo › Fuera de plazo, con el motivo por el que venció el plazo.`;
+  const cuerpo = _resumenSucursal(sucursal, 'NUMO (automático)', ventas)
+    + _tabla('Ventas fuera de plazo', 'Retiradas de una ficha y sin agregar a otra.', ventas, COL_FUERA_PLAZO, TEMAS.bloqueo.color);
+  return { to: config.correos, subject: _llenar(formato.asuntoBloqueo, vars), html: _plantilla({ tema: 'bloqueo', titulo: _llenar(formato.tituloBloqueo, vars), intro, cuerpo, formato }) };
+}
+
+function armarCorreoDesbloqueo({ config, sucursal, ventas = [], motivo, usuario, siguenBloqueadas = 0 }) {
+  if (!config.notificarDesbloqueo || !config.correos?.length || !ventas.length) return null;
+  const formato = _formato(config.formato);
+  const vars = { folio: '', sucursal: sucursal ?? '', fecha: _hoy(), usuario: usuario || '', acciones: `autorizó ${_accionesFP(ventas)}`, borrador: '', guardada: '' };
+  const intro = `<b>${_esc(usuario || 'Un usuario')}</b> autorizó ${_esc(_plural(ventas.length, 'venta fuera de plazo', 'ventas fuera de plazo'))} de <b>${_esc(sucursal ?? '')}</b>.
+    ${siguenBloqueadas ? `<b>La sucursal sigue bloqueada</b>: faltan ${_esc(_plural(siguenBloqueadas, 'venta', 'ventas'))} por autorizar.` : 'La sucursal ya puede generar fichas.'}
+    Estas ventas se agregan obligatoriamente a la siguiente ficha que se guarde de la sucursal.`;
+  const cuerpo = _resumenSucursal(sucursal, usuario || '—', ventas)
+    + _motivo('Por qué venció el plazo', motivo, TEMAS.desbloqueo.color)
+    + _tabla('Ventas autorizadas', 'Van en la siguiente ficha de la sucursal.', ventas, COL_FUERA_PLAZO, TEMAS.desbloqueo.color);
+  return { to: config.correos, subject: _llenar(formato.asuntoDesbloqueo, vars), html: _plantilla({ tema: 'desbloqueo', titulo: _llenar(formato.tituloDesbloqueo, vars), intro, cuerpo, formato }) };
+}
+
+async function _enviar(armar, datos, etiqueta) {
+  try {
+    const correo = armar({ config: await obtenerConfig(), ...datos });
+    if (!correo) return false;
+    return await require('../../../shared/services/email.service').enviarCorreo(correo);
+  } catch (err) {
+    require('../../../shared/utils/logger').logger.warn(`[FichasAlertas] No se pudo avisar ${etiqueta}: ${err.message}`);
+    return false;
+  }
+}
+const notificarBloqueo = datos => _enviar(armarCorreoBloqueo, datos, 'el bloqueo');
+const notificarDesbloqueo = datos => _enviar(armarCorreoDesbloqueo, datos, 'el desbloqueo');
+
 /** Correo de prueba a los correos guardados (o a los que se manden). */
 async function enviarPrueba({ correos, formato: formatoPrueba = null } = {}, user) {
   await _soloAdmin(user);
@@ -281,7 +347,7 @@ async function enviarPrueba({ correos, formato: formatoPrueba = null } = {}, use
   const ok = await require('../../../shared/services/email.service').enviarCorreo({
     to: lista, subject: formato.asuntoPrueba,
     html: _plantilla({ tema: 'ajustes', titulo: 'Correo de prueba', formato, intro: `Este correo confirma que <b>Alertas de efectivo</b> puede escribirte. Lo envió <b>${_esc(user?.nombre ?? user?.email ?? 'un administrador')}</b> desde la Central de configuración.`,
-      cuerpo: '<p style="font-size:14px;line-height:1.6;color:#334155;margin:16px 0">A partir de ahora recibirás aquí los avisos que estén activos: ventas retiradas de una ficha, ventas agregadas y fichas canceladas. Cada aviso indica la ficha, la sucursal, el usuario, el motivo y el detalle de cada venta.</p>' }),
+      cuerpo: '<p style="font-size:14px;line-height:1.6;color:#334155;margin:16px 0">A partir de ahora recibirás aquí los avisos que estén activos: ventas retiradas de una ficha, ventas agregadas, fichas canceladas y sucursales bloqueadas o desbloqueadas por ventas fuera de plazo. Cada aviso indica la ficha, la sucursal, el usuario, el motivo y el detalle de cada venta.</p>' }),
   });
   if (!ok) throw new BadRequestError('No se pudo enviar el correo (revisa la configuración de correo del servidor)');
   return { enviado: true, correos: lista };
@@ -302,10 +368,18 @@ async function vistaPrevia({ tipo = 'modificada', formato = null } = {}, user) {
   ];
   const agregadas = [{ dia: '2026-12-15', remision: 'A0-261202488', cliente: 'CONSTRUCTORA DE EJEMPLO', fichaQuitaFolio: 11998, motivo: 'EL CAJERO NO ENTREGÓ', importe: 4096.33 }];
   const usuario = user?.nombre ?? 'Usuario de ejemplo';
+  const fp = retiradas.map((v, i) => ({ ...v, fichaQuitaFolio: 11890 + i, diasVencida: 3 + i }));
+  if (tipo === 'bloqueo' || tipo === 'desbloqueo') {
+    config.notificarBloqueo = true; config.notificarDesbloqueo = true;
+    const c = tipo === 'bloqueo'
+      ? armarCorreoBloqueo({ config, sucursal: 'CEDIS', ventas: fp, desde: '2026-11-17' })
+      : armarCorreoDesbloqueo({ config, sucursal: 'CEDIS', ventas: fp, motivo: 'EL CAJERO ESTUVO DE INCAPACIDAD Y NO SE REVISÓ A TIEMPO', usuario });
+    return { subject: c.subject, html: c.html };
+  }
   const c = tipo === 'cancelada'
     ? armarCorreoCancelacion({ config, ficha, usuario, motivo: 'SE CAPTURÓ CON LA SUCURSAL EQUIVOCADA', vuelvenASumar: retiradas, regresanAPendientes: agregadas })
     : armarCorreo({ config, ficha, usuario, quitados: retiradas, agregados: agregadas, motivoAgregar: 'EL CAJERO ENTREGÓ EL EFECTIVO' });
   return { subject: c.subject, html: c.html };
 }
 
-module.exports = { vistaPrevia, FORMATO_DEFAULT, obtenerConfig, guardarConfig, diaMinimoAgregar, armarCorreo, armarCorreoCancelacion, notificarAjustes, notificarCancelacion, enviarPrueba, FichaAlertasConfig, DIAS_AGREGAR_DEFAULT };
+module.exports = { armarCorreoBloqueo, armarCorreoDesbloqueo, notificarBloqueo, notificarDesbloqueo, vistaPrevia, FORMATO_DEFAULT, obtenerConfig, guardarConfig, diaMinimoAgregar, armarCorreo, armarCorreoCancelacion, notificarAjustes, notificarCancelacion, enviarPrueba, FichaAlertasConfig, DIAS_AGREGAR_DEFAULT };

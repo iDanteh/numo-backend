@@ -43,9 +43,14 @@ const USER = { _id: 'user-1', nombre: 'Ana', role: 'contabilidad' };
 function fakeMatch(overrides = {}) {
   return {
     _id: 'm-1', fichaEfectivoId: 'f-1', importe: 1500, estatusMatch: 'pendiente',
+    folio: 12001, anio: 2026,
     toObject: function () { return { ...this }; },
     ...overrides,
   };
+}
+
+function fakeUpdateOneQuery() {
+  return { session: jest.fn().mockResolvedValue({}) };
 }
 
 beforeEach(() => {
@@ -82,6 +87,7 @@ test('acepta la categoría sin importar mayúsculas/acentos (mismo criterio que 
   BankMovement.find = jest.fn().mockResolvedValue([
     { _id: 'mov-1', categoria: 'DEPOSITO EN EFECTIVO', erpLinks: [], deposito: 1500 },
   ]);
+  BankMovement.updateOne = jest.fn().mockReturnValue(fakeUpdateOneQuery());
   setErpIds.mockResolvedValue({ _id: 'mov-1', banco: 'BBVA' });
 
   await expect(confirmarMatch('m-1', ['mov-1'], USER)).resolves.toBeDefined();
@@ -117,6 +123,8 @@ test('match 1:1 válido: llama setErpIds con erpId sintético FICHA-<fichaEfecti
   BankMovement.find = jest.fn().mockResolvedValue([
     { _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 1500, banco: 'bbva' },
   ]);
+  const updateOneQuery = fakeUpdateOneQuery();
+  BankMovement.updateOne = jest.fn().mockReturnValue(updateOneQuery);
   const updatedMov = { _id: 'mov-1', banco: 'bbva', erpLinks: [{ erpId: 'FICHA-f-1' }] };
   setErpIds.mockResolvedValue(updatedMov);
 
@@ -132,6 +140,14 @@ test('match 1:1 válido: llama setErpIds con erpId sintético FICHA-<fichaEfecti
   expect(user).toBe(USER);
   expect(opts.session).toBe(mockSession);
 
+  // Autocompleta ficha/fichaBy/fichaNombre/fichaAt con el folio REAL de la ficha — ya no
+  // hace falta que el usuario lo escriba a mano en el modal (ver comentario del archivo).
+  expect(BankMovement.updateOne).toHaveBeenCalledWith(
+    { _id: 'mov-1' },
+    { $set: expect.objectContaining({ ficha: '12001/2026', fichaBy: 'user-1', fichaNombre: 'Ana' }) },
+  );
+  expect(updateOneQuery.session).toHaveBeenCalledWith(mockSession);
+
   expect(FichaEfectivoMatch.updateOne).toHaveBeenCalledWith(
     { _id: 'm-1' },
     { $set: expect.objectContaining({
@@ -142,10 +158,10 @@ test('match 1:1 válido: llama setErpIds con erpId sintético FICHA-<fichaEfecti
     { session: mockSession },
   );
   expect(mockSession.commitTransaction).toHaveBeenCalled();
-  expect(emitToBanco).toHaveBeenCalledWith('bbva', 'bank:movement:updated', updatedMov);
+  expect(emitToBanco).toHaveBeenCalledWith('bbva', 'bank:movement:updated', expect.objectContaining({ _id: 'mov-1', ficha: '12001/2026' }));
   expect(emitToAll).toHaveBeenCalledWith('bank:ficha-pendiente:changed', { movementId: 'mov-1' });
   expect(res.match.estatusMatch).toBe('matcheada');
-  expect(res.movimientos).toEqual([updatedMov]);
+  expect(res.movimientos).toEqual([{ ...updatedMov, ficha: '12001/2026', fichaBy: 'user-1', fichaNombre: 'Ana', fichaAt: expect.any(Date) }]);
 });
 
 test('match con split real (2 depósitos): llama setErpIds una vez por movimiento, cada uno con SU propio deposito', async () => {
@@ -155,6 +171,7 @@ test('match con split real (2 depósitos): llama setErpIds una vez por movimient
     { _id: 'mov-a', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 350475 },
     { _id: 'mov-b', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 45000 },
   ]);
+  BankMovement.updateOne = jest.fn().mockReturnValue(fakeUpdateOneQuery());
   setErpIds
     .mockResolvedValueOnce({ _id: 'mov-a', banco: 'BBVA' })
     .mockResolvedValueOnce({ _id: 'mov-b', banco: 'Banamex' });
@@ -168,7 +185,12 @@ test('match con split real (2 depósitos): llama setErpIds una vez por movimient
   expect(emitToAll).toHaveBeenCalledTimes(2);
   expect(emitToAll).toHaveBeenCalledWith('bank:ficha-pendiente:changed', { movementId: 'mov-a' });
   expect(emitToAll).toHaveBeenCalledWith('bank:ficha-pendiente:changed', { movementId: 'mov-b' });
-  expect(res.movimientos).toEqual([{ _id: 'mov-a', banco: 'BBVA' }, { _id: 'mov-b', banco: 'Banamex' }]);
+  // Ambos movimientos del split quedan con LA MISMA ficha (son la misma FichaEfectivo).
+  expect(BankMovement.updateOne).toHaveBeenCalledTimes(2);
+  expect(res.movimientos).toEqual([
+    { _id: 'mov-a', banco: 'BBVA', ficha: '12001/2026', fichaBy: 'user-1', fichaNombre: 'Ana', fichaAt: expect.any(Date) },
+    { _id: 'mov-b', banco: 'Banamex', ficha: '12001/2026', fichaBy: 'user-1', fichaNombre: 'Ana', fichaAt: expect.any(Date) },
+  ]);
 });
 
 test('Mongo standalone (sin transacciones): cae al fallback sin session', async () => {
@@ -177,6 +199,7 @@ test('Mongo standalone (sin transacciones): cae al fallback sin session', async 
   BankMovement.find = jest.fn().mockResolvedValue([
     { _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 1500 },
   ]);
+  BankMovement.updateOne = jest.fn().mockReturnValue({ session: jest.fn() });
   mongoose.connection.startSession.mockRejectedValue(Object.assign(new Error('Transaction numbers are only allowed on a replica set'), { code: 20 }));
   setErpIds.mockResolvedValue({ _id: 'mov-1', banco: 'BBVA', status: 'identificado' });
 

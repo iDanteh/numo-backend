@@ -19,6 +19,18 @@
 //
 // CORRECCIÓN 2026-12-17 (bug real reportado por el usuario): el erpId sintético ya NO lleva
 // bancoIndex — 1 match es por FICHA completa, no por banco (ver FichaEfectivoMatch.model.js).
+//
+// AJUSTE 2026-12-17 #2 (pedido explícito del usuario): a diferencia de 'transferencia-caja'
+// (donde "ficha" es un folio FÍSICO que nadie conoce hasta que alguien lo escribe a mano, sin
+// ningún documento digital de respaldo), acá YA sabemos exactamente qué Ficha de efectivo
+// explica el depósito — es el propio match.fichaEfectivoId. Pedirle al usuario que lo
+// vuelva a tipear en el modal ("Paso 1 · Nº ficha") es redundante y, peor, dejaba la columna
+// "IDS ERP" de banks.component.html en "—" hasta que alguien lo hiciera a mano. Se autocompleta
+// `ficha` (mov.ficha/fichaBy/fichaNombre/fichaAt, el mismo campo que erp-modal.component.ts
+// llena con setFicha()) al confirmar, con el folio REAL de la ficha — el modal/columna lo
+// muestran igual que si lo hubiera tecleado el usuario, solo que ya no hace falta pedírselo
+// (ver fichaObligatoriaCompleta en erp-modal.component.ts, que ahora solo exige el comprobante
+// para este origen).
 
 const BankMovement = require('../banks/BankMovement.model');
 const FichaEfectivoMatch = require('./FichaEfectivoMatch.model');
@@ -34,6 +46,14 @@ function _erpIdSintetico(match) {
 
 async function _confirmarConSesion(match, movimientos, user, session) {
   const erpId = _erpIdSintetico(match);
+  // Mismo formato ya usado en todo el resto de la UI para una Ficha de efectivo real
+  // (ver banks.component.html: "Ficha {{link.folio}}/{{link.anio}}").
+  const fichaFields = {
+    ficha:       `${match.folio}/${match.anio}`,
+    fichaBy:     user?._id ?? user?.auth0Sub ?? null,
+    fichaNombre: user?.nombre ?? null,
+    fichaAt:     new Date(),
+  };
   const actualizados = [];
 
   for (const mov of movimientos) {
@@ -45,7 +65,15 @@ async function _confirmarConSesion(match, movimientos, user, session) {
       saldoPagado:      mov.deposito,
       total:            mov.deposito,
     }], user, { session });
-    actualizados.push(updated);
+
+    // setErpIds ya persistió erpLinks/status (ver su propio comentario, devuelve solo un
+    // subconjunto de campos) — acá solo agregamos ficha/fichaBy/fichaNombre/fichaAt, que
+    // esa función no toca. Update independiente, misma sesión/transacción.
+    const fichaQuery = BankMovement.updateOne({ _id: mov._id }, { $set: fichaFields });
+    // eslint-disable-next-line no-await-in-loop
+    await (session ? fichaQuery.session(session) : fichaQuery);
+
+    actualizados.push({ ...updated, ...fichaFields });
   }
 
   await FichaEfectivoMatch.updateOne(

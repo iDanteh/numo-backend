@@ -34,6 +34,8 @@ const ventaQuitadaFichaSchema = new mongoose.Schema({
   agregadaSerie:   { type: String, default: null },
   agregadaPor:     { id: String, nombre: String },
   agregadaEn:      { type: Date, default: null },
+  // Por qué se agrega (obligatorio desde 2026-12-17, pedido del usuario).
+  agregadaMotivo:  { type: String, default: null },
   fichaAgregaId:    { type: mongoose.Schema.Types.ObjectId, default: null },
   fichaAgregaFolio: { type: Number, default: null },
 }, { timestamps: true, collection: 'fichas_ventas_quitadas' });

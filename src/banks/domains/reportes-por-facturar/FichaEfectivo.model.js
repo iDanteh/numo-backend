@@ -100,6 +100,8 @@ const detalleSchema = new mongoose.Schema({
   recibi:                String,
   // 2026-12-17 (botón "Ventas"): por qué se quitó o de qué venta quitada viene el renglón agregado.
   motivo:                String,
+  // Venta agregada: por qué se agregó (2026-12-17).
+  motivoAgregar:         String,
   conceptoOriginal:      String,
   ventaQuitadaId:        String,
 }, { _id: false });

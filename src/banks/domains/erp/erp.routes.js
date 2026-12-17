@@ -39,6 +39,9 @@ const { confirmarMatch }                 = require('./caja-transferencia-confirm
 const { descartarManual }                = require('./caja-transferencia-descartar-manual.service');
 const { listarPendientesDeFicha }        = require('./caja-transferencia-ficha-pendiente.service');
 const { normalizarAuthLista }            = require('./erp-auth.utils');
+// arquitectura-erp-modal-fichas-efectivo (2026-12-17): candidatas de Fichas de efectivo
+// (reportes-por-facturar, feature de Daniel) para vincular desde erp-modal — no toca su código.
+const { buscarCandidatas: buscarFichaEfectivoCandidatas } = require('./ficha-efectivo-candidatas.service');
 const { sincronizarTransferenciasCajasManual }
                                           = require('./caja-transferencia-sync.service');
 const { consultarTransaccionesNetpay }    = require('./netpay-transacciones.service');
@@ -255,6 +258,18 @@ router.get('/cuentas-pendientes', authenticate, permit(PERMISSIONS.BANKS_ERP_REA
     data: cuentas,
     pagination: { page: safePage, totalPaginas, total },
   });
+}));
+
+// GET /api/erp/fichas-efectivo-candidatas — Fichas de efectivo (reportes-por-facturar,
+// feature de Daniel) VIGENTES para vincular desde "Vincular CxC del ERP" (erp-modal).
+// Parámetros: rfc (requerido), centroCostoId, folio, anio, fechaDesde, fechaHasta, limite.
+// No expone `detalle` (ventas) — queda para una fase posterior con su propio permiso.
+// 2026-12-17 (pedido explícito del usuario): banks:erp:read -> banks:ficha-efectivo:buscar,
+// permiso propio y exclusivo para este botón (antes banks:erp:read daba acceso de más,
+// igual que CxC/CFDI/transferencias-caja ya tienen el suyo propio).
+router.get('/fichas-efectivo-candidatas', authenticate, permit(PERMISSIONS.BANKS_FICHA_EFECTIVO_BUSCAR), asyncHandler(async (req, res) => {
+  const { rfc, centroCostoId, folio, anio, fechaDesde, fechaHasta, limite } = req.query;
+  res.json(await buscarFichaEfectivoCandidatas({ rfc, centroCostoId, folio, anio, fechaDesde, fechaHasta, limite }));
 }));
 
 // GET /api/erp/cuenta-por-serie-folio — resuelve UNA CxC puntual contra Kore por

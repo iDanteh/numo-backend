@@ -47,6 +47,7 @@ const PERM_META = {
   'banks:erp:anticipos': { label: 'Filtrar CxC por anticipos en el modal ERP', module: 'Bancos' },
   'banks:erp:solo-pendientes': { label: 'Ver todas las CxC del ERP (no solo pendientes) y ajustar manualmente la selección de abonos', module: 'Bancos' },
   'banks:cfdi:read':    { label: 'Buscar CFDIs por serie-folio en el modal ERP', module: 'Bancos' },
+  'banks:ficha-efectivo:buscar': { label: 'Buscar y vincular Fichas de efectivo en el modal ERP', module: 'Bancos' },
   // 2026-09-03: faltaba en este catálogo — sin entrada acá caía al fallback module:'General'
   // (ver perm.module abajo), aunque es un permiso de Bancos como cualquier otro de esta lista.
   'banks:erp:reversiones': { label: 'Ver bandeja de reversiones de CxC (Kore)', module: 'Bancos' },
@@ -59,6 +60,9 @@ const PERM_META = {
   // tabla de movimientos. Alguien puede tener uno sin el otro.
   'banks:cobranza:identificados:all': { label: 'Ver todos los movimientos identificados (tabla de Bancos)', module: 'Bancos' },
   'banks:categorizacion': { label: 'Ver columna Categoría y botón Reglas (función legada)', module: 'Bancos' },
+  // 2026-12-17 (pedido explícito del usuario): vivía sin entrada en este catálogo, caía al
+  // fallback module:'General' (ver perm.module abajo) pese a ser un permiso de Bancos.
+  'banks:conciliacion-real': { label: 'Conciliación contra el estado de cuenta real', module: 'Bancos' },
   'account-plan:read':  { label: 'Ver catálogo contable',           module: 'Contabilidad' },
   'account-plan:write': { label: 'Editar catálogo contable',        module: 'Contabilidad' },
   'polizas:read':       { label: 'Ver pólizas contables',           module: 'Contabilidad' },
@@ -108,6 +112,11 @@ const PERM_META = {
   'loyalty:tarjetas:nivel':  { label: 'Cambiar nivel de una tarjeta',         module: 'Lealtad' },
   'loyalty:config':          { label: 'Configurar % por nivel, motivos y sucursales', module: 'Lealtad' },
   'loyalty:auditoria':       { label: 'Ver auditoría de Lealtad (eventos OTP, ventas fallidas/canceladas)', module: 'Lealtad' },
+  // 2026-12-17 (pedido explícito del usuario): ambos vivían sin entrada en este catálogo,
+  // caían al fallback module:'General' (ver perm.module abajo) pese a ser permisos de
+  // Lealtad como el resto del bloque de arriba.
+  'loyalty:importar':        { label: 'Migración de clientes legados (Club Tuberos)', module: 'Lealtad' },
+  'loyalty:comisiones':      { label: 'Pago de comisiones', module: 'Lealtad' },
   'kiosco:admin':            { label: 'Entrar al panel del Kiosco de facturación', module: 'Kiosco' },
 };
 

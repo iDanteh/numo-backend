@@ -138,6 +138,7 @@ async function seedBancos(fallos) {
       'NOMBRE_CAJA_DESTINO_PERMITIDAS — Filtro de transferencias entre cajas (JSON array de strings): solo se sincronizan transferencias cuyo nombreCajaDestino esté en esta lista. Vacío/[] = sin filtro (se sincroniza todo).',
       'TRANSFERENCIAS_DATE_WINDOW_DAYS — Ventana de fecha (± días) del matching de transferencias entre cajas contra Depósito en efectivo. Distinta de DATE_WINDOW_DAYS (esa es del motor ERP↔CxC).',
       'NETPAY_DATE_WINDOW_DAYS — Ventana de fecha (± días) del matching Netpay↔BBVA (liquidación de terminal contra depósito bancario). Distinta de TRANSFERENCIAS_DATE_WINDOW_DAYS (ese matching es contra Depósito en efectivo, este contra BBVA).',
+      'FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS — Ventana de fecha (días hacia adelante desde el cierre del periodo) del matching de Fichas de efectivo contra Depósito en efectivo. Solo adelante, a diferencia de TRANSFERENCIAS_DATE_WINDOW_DAYS (± días).',
       'FICHAS_IMAGEN_FOLDER_ID — Carpeta de Drive para el respaldo de una ficha bancaria (misma cuenta que COMPROBANTES_IMAGEN_FOLDER_ID en Solicitudes de Cobro, GOOGLE_SERVICE_ACCOUNT_KEY2 — compartirle esta carpeta). Declarado desde la UI.',
       'CORTE_PERIODO_COBRANZA / CORTE_PERIODO_CONTABILIDAD — Periodo ("semanal"/"mensual") del slide "Corte de conciliación" que ve cada rol (ver bank-indicadores.service.js#getPeriodoCortePorRol). Antes hardcodeado en el frontend.',
       // Acortadas para entrar en config_sections.modulos_afectados (ARRAY(STRING(255)) —
@@ -272,6 +273,25 @@ async function seedBancos(fallos) {
       usuarioNombre: 'seed-script',
     });
     console.log('[seed-banks] bancos.NETPAY_DATE_WINDOW_DAYS = 2 (default de arranque — ajustable desde la UI)');
+  });
+
+  // FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS (2026-12-17, matching de Fichas de
+  // efectivo contra Depósito en efectivo) — mismo criterio "solo si no existe" que
+  // TRANSFERENCIAS_DATE_WINDOW_DAYS/NETPAY_DATE_WINDOW_DAYS. Default=10 (pedido explícito
+  // del usuario, caso real: una ficha depositada 7 días después del cierre del periodo —
+  // el default interno de 5 del código, VENTANA_DEFAULT_DIAS, se subió también a 10).
+  await _sembrarClave(fallos, 'bancos', 'FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS', async () => {
+    const yaExiste = await svc.getValue('bancos', 'FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS').then(() => true).catch(() => false);
+    if (yaExiste) {
+      console.log('[seed-banks] bancos.FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS ya existe — no se pisa.');
+      return;
+    }
+    await svc.setValue('bancos', 'FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS', '10', {
+      esSecreto: false, tipo: 'numero',
+      descripcion: 'Ventana de fecha (días hacia ADELANTE desde fechaFin de la ficha) del matching de Fichas de efectivo contra Depósito en efectivo. Default de arranque, ajustable desde la UI.',
+      usuarioNombre: 'seed-script',
+    });
+    console.log('[seed-banks] bancos.FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS = 10 (default de arranque — ajustable desde la UI)');
   });
 
   // FICHAS_IMAGEN_FOLDER_ID (2026-09-03) — NO se siembra desde acá a propósito: el usuario

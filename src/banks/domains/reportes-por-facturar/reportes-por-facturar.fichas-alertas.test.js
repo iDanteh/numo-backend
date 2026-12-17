@@ -1,0 +1,64 @@
+'use strict';
+
+jest.mock('../users/permisos-solo-admin', () => ({ esAdmin: jest.fn() }));
+jest.mock('../../../shared/services/email.service', () => ({ enviarCorreo: jest.fn(async () => true) }));
+jest.mock('./VentaQuitadaFicha.model', () => ({ find: jest.fn(() => ({ lean: async () => [] })) }));
+
+const { esAdmin } = require('../users/permisos-solo-admin');
+const email = require('../../../shared/services/email.service');
+const VentaQuitada = require('./VentaQuitadaFicha.model');
+const alertas = require('./reportes-por-facturar.fichas-alertas');
+const M = alertas.FichaAlertasConfig;
+
+beforeEach(() => {
+  jest.restoreAllMocks();
+  email.enviarCorreo.mockClear();
+});
+
+test('sin configuración guardada: 30 días, sin correos, avisa quitar y agregar', async () => {
+  jest.spyOn(M, 'findOne').mockReturnValue({ lean: async () => null });
+  expect(await alertas.obtenerConfig()).toMatchObject({ diasAgregar: 30, correos: [], notificarQuitar: true, notificarAgregar: true });
+});
+
+test('solo el administrador guarda; valida días y correos', async () => {
+  const upd = jest.spyOn(M, 'updateOne').mockResolvedValue({});
+  jest.spyOn(M, 'findOne').mockReturnValue({ lean: async () => null });
+  esAdmin.mockResolvedValue(false);
+  await expect(alertas.guardarConfig({ diasAgregar: 10, correos: [] }, {})).rejects.toThrow(/administrador/);
+  esAdmin.mockResolvedValue(true);
+  await expect(alertas.guardarConfig({ diasAgregar: -1, correos: [] }, {})).rejects.toThrow(/días/);
+  await expect(alertas.guardarConfig({ diasAgregar: 5, correos: 'malo' }, {})).rejects.toThrow(/Correo inválido/);
+  await alertas.guardarConfig({ diasAgregar: 15, correos: 'A@x.mx, b@x.mx; a@x.mx', notificarQuitar: true, notificarAgregar: false }, { nombre: 'Admin' });
+  expect(upd).toHaveBeenCalledWith({ clave: 'fichas-efectivo' }, { $set: expect.objectContaining({ diasAgregar: 15, correos: ['a@x.mx', 'b@x.mx'], notificarAgregar: false }) }, { upsert: true });
+});
+
+test('diaMinimoAgregar: N días atrás en hora de México; 0 = sin límite', () => {
+  const ahora = new Date('2026-12-17T03:00:00Z'); // 16-dic 21:00 en México
+  expect(alertas.diaMinimoAgregar(30, ahora)).toBe('2026-11-16');
+  expect(alertas.diaMinimoAgregar(0, ahora)).toBeNull();
+});
+
+test('correo con quitadas (motivo y usuario) y agregadas; respeta los avisos apagados', () => {
+  const ficha = { folio: 12006, sucursal: 'CEDIS', fechaInicio: '2026-12-16', fechaFin: '2026-12-16', totales: { totalEntregar: 402678.92 } };
+  const quitados = [{ dia: '2026-12-16', remision: 'A0-1', cobro: 'CPF-1', cliente: 'JUAN <X>', importe: 100, motivo: 'SIN EFECTIVO' }];
+  const agregados = [{ dia: '2026-12-15', remision: 'A0-2', importe: 50, fichaQuitaFolio: 12000, motivo: 'otro' }];
+  const base = { correos: ['a@x.mx'], notificarQuitar: true, notificarAgregar: true };
+  const c = alertas.armarCorreo({ config: base, ficha, usuario: 'Ana', quitados, agregados });
+  expect(c.subject).toBe('Ficha de efectivo 12006 CEDIS 16/12/26: se quitaron 1 venta y se agregaron 1 venta');
+  expect(c.html).toContain('Ana');
+  expect(c.html).toContain('SIN EFECTIVO');
+  expect(c.html).toContain('JUAN &lt;X&gt;');
+  expect(c.html).toContain('12000');
+  expect(alertas.armarCorreo({ config: { ...base, notificarQuitar: false }, ficha, usuario: 'Ana', quitados, agregados: [] })).toBeNull();
+  expect(alertas.armarCorreo({ config: { ...base, correos: [] }, ficha, usuario: 'Ana', quitados, agregados })).toBeNull();
+});
+
+test('notificarAjustes manda el correo a los configurados y nunca truena', async () => {
+  jest.spyOn(M, 'findOne').mockReturnValue({ lean: async () => ({ correos: ['a@x.mx'], notificarQuitar: true, notificarAgregar: true, diasAgregar: 30 }) });
+  VentaQuitada.find.mockReturnValue({ lean: async () => [{ dia: '2026-12-15', remision: 'A0-2', importe: 50 }] });
+  const ok = await alertas.notificarAjustes({ rfc: 'R', ficha: { folio: 1, sucursal: 'C', fechaInicio: '2026-12-16', fechaFin: '2026-12-16' }, usuario: 'Ana', quitados: [], agregadosIds: ['x'] });
+  expect(ok).toBe(true);
+  expect(email.enviarCorreo).toHaveBeenCalledWith(expect.objectContaining({ to: ['a@x.mx'] }));
+  jest.spyOn(M, 'findOne').mockImplementation(() => { throw new Error('mongo'); });
+  await expect(alertas.notificarAjustes({ rfc: 'R', ficha: {}, quitados: [{ importe: 1 }] })).resolves.toBe(false);
+});

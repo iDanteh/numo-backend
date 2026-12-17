@@ -7,6 +7,7 @@ jest.mock('./VentaQuitadaFicha.model', () => ({ find: jest.fn(() => ({ lean: asy
 jest.mock('../../shared/models/Counter', () => ({ nextSeq: jest.fn(async () => ({ seq: 1 })) }));
 jest.mock('../users/permisos-solo-admin', () => ({ esAdmin: jest.fn() }));
 jest.mock('./reportes-por-facturar.fichas', () => ({ calcularFicha: jest.fn(), listarBancos: jest.fn() }));
+jest.mock('./reportes-por-facturar.fichas-alertas', () => ({ obtenerConfig: jest.fn(async () => ({ diasAgregar: 0, correos: [] })), diaMinimoAgregar: jest.fn(() => null), notificarAjustes: jest.fn(async () => false) }));
 
 const FichaEfectivo = require('./FichaEfectivo.model');
 const { esAdmin } = require('../users/permisos-solo-admin');

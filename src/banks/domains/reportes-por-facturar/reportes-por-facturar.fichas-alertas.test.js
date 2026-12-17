@@ -51,7 +51,9 @@ test('correo con quitadas (motivo y usuario) y agregadas; respeta los avisos apa
   expect(c2.html).toContain('$1,000.00');
   expect(c2.html).toContain('Total de la ficha guardada');
   expect(c2.html).toContain('$950.00');
-  expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · retiró 1 venta ($100.00) y agregó 1 venta ($50.00)');
+  expect(c.subject).toBe('Ficha modificada 12006 · CEDIS · retiró 1 venta ($100.00) y agregó 1 venta ($50.00)');
+  expect(c.html).toContain('NUMO · Fichas generadas, canceladas o modificadas');
+  expect(c.html).toContain('Se modificó la ficha 12006');
   expect(c.html).toContain('Ana');
   expect(c.html).toContain('SIN EFECTIVO');
   expect(c.html).toContain('JUAN &lt;X&gt;');
@@ -75,11 +77,32 @@ test('correo de cancelación: motivo y ventas que se regresan; apagado → null'
   const base = { correos: ['a@x.mx'], notificarCancelar: true };
   const c = alertas.armarCorreoCancelacion({ config: base, ficha, usuario: 'Admin', motivo: 'SE CAPTURÓ MAL',
     vuelvenASumar: [{ dia: '2026-12-16', remision: 'A0-1', importe: 100 }], regresanAPendientes: [{ dia: '2026-12-10', remision: 'A0-9', importe: 20, fichaQuitaFolio: 11990 }] });
-  expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · cancelada · se regresan 2 ventas');
+  expect(c.subject).toBe('Ficha cancelada 12006 · CEDIS · se regresan 2 ventas');
   expect(c.html).toContain('SE CAPTURÓ MAL');
   expect(c.html).toContain('Vuelven a sumar en su día');
   expect(c.html).toContain('Regresan a &quot;Agregar&quot;');
   expect(c.html).toContain('A0-9');
   expect(alertas.armarCorreoCancelacion({ config: { ...base, notificarCancelar: false }, ficha, motivo: 'x' })).toBeNull();
-  expect(alertas.armarCorreoCancelacion({ config: base, ficha, motivo: 'x' }).subject).toBe('Ficha de efectivo 12006 · CEDIS · cancelada');
+  expect(alertas.armarCorreoCancelacion({ config: base, ficha, motivo: 'x' }).subject).toBe('Ficha cancelada 12006 · CEDIS · sin ventas por regresar');
+});
+
+test('formato editable: encabezado, asunto, título y pie con variables; vacío = el de fábrica', () => {
+  const ficha = { folio: 7, sucursal: 'HIDALGO', fechaInicio: '2026-12-16', fechaFin: '2026-12-16', totales: { totalEntregar: 90, ventaQuitada: 10 } };
+  const config = { correos: ['a@x.mx'], notificarQuitar: true, notificarAgregar: true, notificarCancelar: true,
+    formato: { encabezado: 'TUBOS · Fichas', asuntoModificada: '[{sucursal}] ficha {folio} de {usuario}: {borrador} → {guardada}', tituloModificada: 'Cambios en {folio} del {fecha}', pie: 'Línea 1\nLínea 2', asuntoCancelada: '' } };
+  const c = alertas.armarCorreo({ config, ficha, usuario: 'Ana', quitados: [{ importe: 10, motivo: 'm' }] });
+  expect(c.subject).toBe('[HIDALGO] ficha 00007 de Ana: $100.00 → $90.00');
+  expect(c.html).toContain('TUBOS · Fichas');
+  expect(c.html).toContain('Cambios en 00007 del 16/12/26');
+  expect(c.html).toContain('Línea 1<br>Línea 2');
+  expect(alertas.armarCorreoCancelacion({ config, ficha, usuario: 'Ana', motivo: 'x' }).subject).toBe('Ficha cancelada 00007 · HIDALGO · sin ventas por regresar');
+});
+
+test('vista previa solo para el administrador y sin enviar', async () => {
+  esAdmin.mockResolvedValue(false);
+  await expect(alertas.vistaPrevia({}, {})).rejects.toThrow(/administrador/);
+  esAdmin.mockResolvedValue(true);
+  const v = await alertas.vistaPrevia({ tipo: 'cancelada', formato: { tituloCancelada: 'Adiós {folio}' } }, { nombre: 'Admin' });
+  expect(v.html).toContain('Adiós 12006');
+  expect(email.enviarCorreo).not.toHaveBeenCalled();
 });

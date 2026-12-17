@@ -166,6 +166,10 @@ router.put('/fichas/alertas-config', authenticate, asyncHandler(async (req, res)
 router.post('/fichas/alertas-config/prueba', authenticate, asyncHandler(async (req, res) => {
   res.json(await fichasAlertas.enviarPrueba(req.body ?? {}, req.user));
 }));
+// Vista previa del correo con el formato que se está editando (no envía nada).
+router.post('/fichas/alertas-config/vista-previa', authenticate, asyncHandler(async (req, res) => {
+  res.json(await fichasAlertas.vistaPrevia(req.body ?? {}, req.user));
+}));
 
 // GET /api/reportes-por-facturar/fichas/guardadas?rfc=&centroCostoId=&q= (q = folio de ficha, remisión o factura / global)
 router.get('/fichas/guardadas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {

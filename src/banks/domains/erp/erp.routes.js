@@ -44,6 +44,18 @@ const { normalizarAuthLista }            = require('./erp-auth.utils');
 const { buscarCandidatas: buscarFichaEfectivoCandidatas } = require('./ficha-efectivo-candidatas.service');
 const { sincronizarTransferenciasCajasManual }
                                           = require('./caja-transferencia-sync.service');
+// ficha-efectivo-transferencia (2026-12-17, roadmap avisado por el usuario): reemplazo de
+// "Transferencias entre cajas" — mismo patrón sync/match/confirm/descartar-manual, pero
+// matcheando contra FichaEfectivo.bancos[] en vez de transferencias de Kore.
+const { sincronizarPendientes: sincronizarFichaEfectivoTransferencias }
+                                          = require('./ficha-efectivo-transferencia-sync.service');
+const { buscarCandidatosBatch: buscarCandidatosFichaEfectivoTransferencias }
+                                          = require('./ficha-efectivo-transferencia-match.service');
+const { confirmarMatch: confirmarMatchFichaEfectivoTransferencia }
+                                          = require('./ficha-efectivo-transferencia-confirm.service');
+const { descartarManual: descartarManualFichaEfectivoTransferencia }
+                                          = require('./ficha-efectivo-transferencia-descartar-manual.service');
+const FichaEfectivoMatch                  = require('./FichaEfectivoMatch.model');
 const { consultarTransaccionesNetpay }    = require('./netpay-transacciones.service');
 // netpay-matching-v2 (Fase 3, route wiring): obtenerBandejaNetpay (candidate picker en vivo,
 // netpay-match.service.js) y confirmarMatchNetpay/descartarMatchNetpay (ya eliminados del
@@ -508,6 +520,54 @@ router.post('/transferencias-cajas/:id/descartar-manual', authenticate, permit(P
 // Mismo permiso que PATCH /movements/:id/ficha (banks:ficha, bank.routes.js).
 router.get('/transferencias-cajas/pendientes-ficha', authenticate, permit(PERMISSIONS.BANKS_FICHA), asyncHandler(async (req, res) => {
   const resultado = await listarPendientesDeFicha();
+  res.json(resultado);
+}));
+
+// ── Ficha de efectivo: transferencias (2026-12-17, roadmap avisado por el usuario) ─────────
+// Reemplazo de "Transferencias entre cajas": mismo permiso banks:transferencias-caja (se
+// reusa a propósito, no se crea uno nuevo — es la misma sección conceptual, solo cambia la
+// fuente del matching). NO se toca ninguna ruta de arriba (CajaTransferencia sigue existiendo
+// para lo ya confirmado en producción con origen:'transferencia-caja').
+
+// POST /api/erp/fichas-efectivo-transferencias/sincronizar-manual — sincronización bajo
+// demanda (sin cron: no hay nada externo que traer, ver ficha-efectivo-transferencia-sync.service.js).
+router.post('/fichas-efectivo-transferencias/sincronizar-manual', authenticate, permit(PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA), asyncHandler(async (req, res) => {
+  const resultado = await sincronizarFichaEfectivoTransferencias();
+  res.json(resultado);
+}));
+
+// GET /api/erp/fichas-efectivo-transferencias/bandeja — sincroniza primero (barato: todo
+// local, sin llamada externa) y luego lista los 'pendiente' con sus candidatos ya calculados
+// (en vivo, nunca cacheados), mismo shape que GET /transferencias-cajas/bandeja.
+router.get('/fichas-efectivo-transferencias/bandeja', authenticate, permit(PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA), asyncHandler(async (req, res) => {
+  await sincronizarFichaEfectivoTransferencias();
+
+  const pendientes = await FichaEfectivoMatch.find({ estatusMatch: 'pendiente' })
+    .sort({ fechaFin: 1 }).lean();
+
+  const candidatosPorId = await buscarCandidatosFichaEfectivoTransferencias(pendientes);
+  const conCandidatos = pendientes.map((m) => ({
+    match: m,
+    candidatos: candidatosPorId.get(String(m._id)) ?? [],
+  }));
+
+  res.json({
+    pendientes: conCandidatos,
+  });
+}));
+
+// POST /api/erp/fichas-efectivo-transferencias/:id/confirmar — confirma un match sugerido
+// contra el BankMovement elegido por el usuario. Re-valida elegibilidad y monto server-side.
+router.post('/fichas-efectivo-transferencias/:id/confirmar', authenticate, permit(PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA), asyncHandler(async (req, res) => {
+  const { movementIds } = req.body;
+  const resultado = await confirmarMatchFichaEfectivoTransferencia(req.params.id, movementIds, req.user);
+  res.json(resultado);
+}));
+
+// POST /api/erp/fichas-efectivo-transferencias/:id/descartar-manual — descarta manualmente un
+// match 'pendiente' sin candidatos. NUNCA vincula nada contra BankMovement.
+router.post('/fichas-efectivo-transferencias/:id/descartar-manual', authenticate, permit(PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA), asyncHandler(async (req, res) => {
+  const resultado = await descartarManualFichaEfectivoTransferencia(req.params.id, req.user);
   res.json(resultado);
 }));
 

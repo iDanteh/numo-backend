@@ -86,6 +86,10 @@ const _fecha = d => { const [y, m, dd] = String(d ?? '').slice(0, 10).split('-')
 const _folio = n => (n != null && n !== '' ? String(n).padStart(5, '0') : '');
 const _suma = filas => filas.reduce((s, f) => s + (Number(f.importe) || 0), 0);
 const _plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
+// Total del borrador = lo que daba la ficha generada, antes de quitar / agregar ventas (2026-12-17).
+const _r2 = n => Math.round((Number(n) || 0) * 100) / 100;
+const _totalBorrador = ficha => _r2((Number(ficha.totales?.totalEntregar) || 0) + (Number(ficha.totales?.ventaQuitada) || 0) - (Number(ficha.totales?.ventaAgregada) || 0));
+const _totales = ficha => [['Total del borrador', _dinero(_totalBorrador(ficha))], ['Total de la ficha guardada', _dinero(ficha.totales?.totalEntregar)]];
 const FUENTE = "font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const TEMAS = {
   quitar:   { color: '#b45309', fondo: '#fffbeb', etiqueta: 'Ventas quitadas' },
@@ -173,7 +177,7 @@ function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], mo
   const titulo = tema === 'ajustes' ? `Se ajustaron ventas en la ficha ${folio}` : tema === 'quitar' ? `Se quitaron ventas de la ficha ${folio}` : `Se agregaron ventas a la ficha ${folio}`;
   const intro = `<b>${_esc(usuario || 'Un usuario')}</b> ${_esc(acciones.join(' y '))} al guardar la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
     ${q.length ? 'Las ventas quitadas no suman en esta ficha y quedan disponibles para agregarse en otra.' : ''}`;
-  const cuerpo = _resumen(ficha, usuario, [['Total a depositar', _dinero(ficha.totales?.totalEntregar)]])
+  const cuerpo = _resumen(ficha, usuario, _totales(ficha))
     + (q.length ? _tabla('Ventas quitadas', 'No se recibió su efectivo en la caja de esta ficha.', q, COL_QUITADA, TEMAS.quitar.color)
       + _motivo('Por qué se quitaron', q[0]?.motivo, TEMAS.quitar.color) : '')
     + (a.length ? _tabla('Ventas agregadas', 'Ventas quitadas de otras fichas que ahora suman en esta.', a, COL_AGREGADA, TEMAS.agregar.color)
@@ -208,7 +212,7 @@ function armarCorreoCancelacion({ config, ficha, usuario, motivo, vuelvenASumar 
   const regresan = vuelvenASumar.length + regresanAPendientes.length;
   const intro = `<b>${_esc(usuario || 'Un usuario')}</b> canceló la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
     ${regresan ? `Se ${regresan === 1 ? 'regresa 1 venta' : `regresan ${regresan} ventas`} a como estaban antes de esta ficha.` : 'La ficha no tenía ventas quitadas ni agregadas: no se regresa ninguna.'}`;
-  const cuerpo = _resumen(ficha, usuario, [['Total que tenía', _dinero(ficha.totales?.totalEntregar)]])
+  const cuerpo = _resumen(ficha, usuario, _totales(ficha))
     + _motivo('Motivo de la cancelación', motivo, TEMAS.cancelar.color)
     + _tabla('Vuelven a sumar en su día', 'Se habían quitado en esta ficha; al cancelarla ya no están quitadas y entran otra vez en la ficha de su día.', vuelvenASumar, COL_QUITADA, TEMAS.quitar.color)
     + _tabla('Regresan a "Agregar"', 'Se habían agregado en esta ficha; vuelven a quedar pendientes para agregarse en otra.', regresanAPendientes, COL_AGREGADA, TEMAS.agregar.color)

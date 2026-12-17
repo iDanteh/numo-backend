@@ -25,6 +25,22 @@ const { BadRequestError, NotFoundError, ConflictError, ForbiddenError } = requir
  */
 const POR_MES_MAX = 999;
 const folioTexto = n => String(n ?? '').padStart(5, '0');
+const _r2c = n => Math.round((Number(n) || 0) * 100) / 100;
+
+/**
+ * Ventas que suman a lo que se deposita (2026-12-17): renglones del detalle con concepto de ENTRADAS
+ * (importe facturado = cobrado − BN). Es lo que Bancos usa para asociar la ficha con el depósito.
+ */
+function ventasDeposito(detalle, totalEntregar) {
+  const { ENTRADAS } = require('./reportes-por-facturar.fichas');
+  const ventas = (detalle ?? []).filter(d => ENTRADAS.includes(d.concepto)).map(d => ({
+    dia: d.dia ?? null, serie: d.serie ?? null, concepto: d.concepto, remision: d.remision ?? null, factura: d.factura ?? null,
+    facturaUuid: d.facturaUuid ?? null, esGlobal: !!d.esGlobal, cliente: d.cliente ?? null, cobro: d.cobro ?? null,
+    cobradoEl: d.cobradoEl ?? null, importe: _r2c(d.facturado ?? d.importe),
+  }));
+  const total = _r2c(ventas.reduce((s, v) => s + v.importe, 0));
+  return { ventas, total, cuadra: totalEntregar == null ? null : Math.abs(total - Number(totalEntregar)) < 0.01 };
+}
 const _anioMesMx = (d = new Date()) => {
   const [anio, mes] = d.toLocaleDateString('en-CA', { timeZone: 'America/Mexico_City' }).split('-').map(Number);
   return { anio, mes };
@@ -131,6 +147,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
     bancos, sucursalBanco: null,
     denominaciones: [], totalContado: null, diferencia: null,
     totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
+    deposito: ventasDeposito(ficha.detalle, ficha.totales?.totalEntregar),
     retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo, salidasInformativas: !!ficha.salidasInformativas,
     creadoPor: _usuario(user),
       });
@@ -251,6 +268,7 @@ async function actualizar({ rfc, id }, user) {
         sucursal: ficha.sucursal ?? actual.sucursal, series: ficha.series,
         cajas: ficha.cortes.map(c => `${c.serie}|${c.dia}`),
         totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
+        deposito: ventasDeposito(ficha.detalle, ficha.totales?.totalEntregar),
         retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo, salidasInformativas: !!ficha.salidasInformativas,
         actualizadaEn: ahora, actualizadaPor: por,
       },
@@ -336,4 +354,15 @@ async function ventasQuitadas({ rfc, centroCostoId }) {
   })) };
 }
 
-module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizar, actualizarAnexo, ventasQuitadas };
+/** Ventas que suman al depósito de una ficha guardada (las calcula si es una ficha anterior a 2026-12-17). */
+async function obtenerVentasDeposito({ rfc, id }) {
+  const doc = await FichaEfectivo.findOne({ _id: id, rfc }).select('folio anio sucursal centroCostoId estado totales.totalEntregar deposito detalle').lean().catch(() => null);
+  if (!doc) throw new NotFoundError('Ficha no encontrada');
+  const dep = doc.deposito?.ventas?.length || doc.deposito?.total != null ? doc.deposito : ventasDeposito(doc.detalle, doc.totales?.totalEntregar);
+  return {
+    id: String(doc._id), folio: doc.folio, anio: doc.anio, sucursal: doc.sucursal, centroCostoId: doc.centroCostoId, estado: doc.estado,
+    totalEntregar: doc.totales?.totalEntregar ?? null, ventas: dep.ventas ?? [], total: dep.total ?? 0, cuadra: dep.cuadra ?? null,
+  };
+}
+
+module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizar, actualizarAnexo, ventasQuitadas, ventasDeposito, obtenerVentasDeposito };

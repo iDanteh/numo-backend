@@ -29,7 +29,9 @@ const ventaQuitadaFichaSchema = new mongoose.Schema({
   quitadaEn:     { type: Date, default: Date.now },
   fichaQuitaId:    { type: mongoose.Schema.Types.ObjectId, default: null },
   fichaQuitaFolio: { type: Number, default: null },
-  estado:        { type: String, enum: ['quitada', 'agregada'], default: 'quitada', index: true },
+  // 'liberada' (2026-12-17): fuera de plazo que quien desbloquea decidió NO agregar; se libera con una
+  // autorización numerada (formato llenado) y ya no está pendiente ni bloquea.
+  estado:        { type: String, enum: ['quitada', 'agregada', 'liberada'], default: 'quitada', index: true },
   agregadaDia:     { type: String, default: null },
   agregadaSerie:   { type: String, default: null },
   agregadaPor:     { id: String, nombre: String },
@@ -47,6 +49,16 @@ const ventaQuitadaFichaSchema = new mongoose.Schema({
     autorizadaPor: { id: String, nombre: String },
     autorizadaEn:  { type: Date, default: null },
     motivo:        { type: String, default: null },
+  },
+  // Autorización de liberación (2026-12-17, pedido del usuario): número + formato que llenó quien libera.
+  liberacion: {
+    numero:      { type: String, default: null, index: true },
+    en:          { type: Date, default: null },
+    por:         { id: String, nombre: String },
+    destino:     { type: String, default: null },
+    responsable: { type: String, default: null },
+    referencia:  { type: String, default: null },
+    explicacion: { type: String, default: null },
   },
 }, { timestamps: true, collection: 'fichas_ventas_quitadas' });
 

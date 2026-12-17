@@ -177,6 +177,20 @@ router.post('/fichas/fuera-plazo/autorizar', authenticate, permit(PERM_FICHAS), 
   res.json(await fueraPlazo.autorizar({ rfc, ids, motivo, centroCostoIds: permitidas }, req.user));
 }));
 
+// Liberar sin agregar (2026-12-17): número de la siguiente autorización y guardado del formato.
+router.get('/fichas/fuera-plazo/liberar/siguiente', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req))) throw new ForbiddenError('No tienes permiso para liberar ventas fuera de plazo');
+  res.json(await fueraPlazo.siguienteNumeroLiberacion());
+}));
+// POST /fichas/fuera-plazo/liberar { rfc, ids, motivo, formato } — desbloquea SIN agregar las ventas.
+router.post('/fichas/fuera-plazo/liberar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req))) throw new ForbiddenError('No tienes permiso para liberar ventas fuera de plazo');
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  const { rfc, ids, motivo, formato } = req.body ?? {};
+  res.json(await fueraPlazo.liberar({ rfc, ids, motivo, formato, centroCostoIds: permitidas }, req.user));
+}));
+
 // Alertas de efectivo (2026-12-17): configuración que solo el administrador ve y cambia (Central de
 // configuración): días de las ventas en "Agregar", correos (Brevo) y avisos de quitar / agregar.
 const fichasAlertas = require('./reportes-por-facturar.fichas-alertas');

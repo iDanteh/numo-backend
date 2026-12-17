@@ -14,7 +14,7 @@ const _match = (d, q) => Object.entries(q).every(([k, v]) => {
   }
   return v === null ? val == null : String(val) === String(v);
 });
-const _q = q => { const r = docs.filter(d => _match(d, q)).map(d => ({ ...d })); const o = { lean: async () => r, sort: () => o }; return o; };
+const _q = q => { const r = docs.filter(d => _match(d, q)).map(d => ({ ...d })); const o = { lean: async () => r, sort: () => o, limit: () => o }; return o; };
 jest.mock('./VentaQuitadaFicha.model', () => ({
   find: jest.fn(q => _q(q)),
   updateMany: jest.fn(async (q, { $set }) => {
@@ -28,6 +28,11 @@ jest.mock('./reportes-por-facturar.fichas-alertas', () => ({
   diaMinimoAgregar: jest.fn(() => '2026-11-17'),
   notificarBloqueo: jest.fn(async () => true),
   notificarDesbloqueo: jest.fn(async () => true),
+}));
+let mockSeqLib = 0;
+jest.mock('../../shared/models/Counter', () => ({
+  findById: jest.fn(() => ({ lean: async () => (mockSeqLib ? { seq: mockSeqLib } : null) })),
+  nextSeq: jest.fn(async () => ({ seq: ++mockSeqLib })),
 }));
 const alertas = require('./reportes-por-facturar.fichas-alertas');
 const fp = require('./reportes-por-facturar.fichas-fuera-plazo');
@@ -88,4 +93,28 @@ test('listar: vencidas y autorizadas pendientes, filtradas por sucursal', async 
 test('aviso de madrugada: solo las nuevas, una vez', async () => {
   expect(await fp.avisarBloqueosNuevos()).toBe(2);
   expect(await fp.avisarBloqueosNuevos()).toBe(0);
+});
+
+const FORMATO = { destino: 'faltante_responsable', responsable: 'Juan Pérez', explicacion: 'El cajero reconoce el faltante y se le descuenta.', confirmo: true };
+
+test('liberar: valida el formato, asigna número, no queda pendiente ni bloquea y avisa', async () => {
+  mockSeqLib = 0;
+  expect((await fp.siguienteNumeroLiberacion(new Date('2026-12-17T18:00:00Z'))).numero).toBe('AUT-26-0001');
+  const base = { rfc: 'R', ids: [ID1], motivo: 'Nadie revisó las retiradas a tiempo' };
+  await expect(fp.liberar({ ...base, formato: { ...FORMATO, destino: 'x' } }, {})).rejects.toThrow(/qué pasó con el efectivo/);
+  await expect(fp.liberar({ ...base, formato: { ...FORMATO, explicacion: 'corto' } }, {})).rejects.toThrow(/20 letras/);
+  await expect(fp.liberar({ ...base, formato: { ...FORMATO, destino: 'deposito_otro_medio' } }, {})).rejects.toThrow(/referencia/);
+  await expect(fp.liberar({ ...base, formato: { ...FORMATO, confirmo: false } }, {})).rejects.toThrow(/Confirma/);
+  await expect(fp.liberar({ rfc: 'R', ids: [ID1, ID3], motivo: base.motivo, formato: FORMATO }, {})).rejects.toThrow(/una sola sucursal/);
+  const r = await fp.liberar({ ...base, formato: FORMATO }, { nombre: 'Ana' });
+  expect(r.numero).toMatch(/^AUT-\d{2}-0001$/);
+  expect(r.siguenBloqueadas).toBe(0);
+  expect(docs[0]).toMatchObject({ estado: 'liberada', liberacion: { numero: r.numero, responsable: 'Juan Pérez', destino: 'faltante_responsable' } });
+  await expect(fp.exigirSinBloqueo({ rfc: 'R', centroCostoId: 5 })).resolves.toBeUndefined();
+  expect(await fp.autorizadasPendientes({ rfc: 'R', centroCostoId: 5 })).toEqual([]);
+  expect(alertas.notificarDesbloqueo.mock.calls[0][0].liberacion).toMatchObject({ numero: r.numero, destinoTexto: 'Faltante a cargo de un responsable' });
+  const l = await fp.listar({ rfc: 'R' });
+  expect(l.ventas.map(v => v.remision)).toEqual(['H0-1']);
+  expect(l.liberadas.map(v => v.liberacion.numero)).toEqual([r.numero]);
+  await expect(fp.liberar({ ...base, formato: FORMATO }, {})).rejects.toThrow(/ya se liberó/);
 });

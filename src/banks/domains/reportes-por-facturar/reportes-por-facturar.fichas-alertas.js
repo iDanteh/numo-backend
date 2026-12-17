@@ -311,16 +311,23 @@ function armarCorreoBloqueo({ config, sucursal, ventas = [], desde = null }) {
   return { to: config.correos, subject: _llenar(formato.asuntoBloqueo, vars), html: _plantilla({ tema: 'bloqueo', titulo: _llenar(formato.tituloBloqueo, vars), intro, cuerpo, formato }) };
 }
 
-function armarCorreoDesbloqueo({ config, sucursal, ventas = [], motivo, usuario, siguenBloqueadas = 0 }) {
+function armarCorreoDesbloqueo({ config, sucursal, ventas = [], motivo, usuario, siguenBloqueadas = 0, liberacion = null }) {
   if (!config.notificarDesbloqueo || !config.correos?.length || !ventas.length) return null;
   const formato = _formato(config.formato);
   const vars = { folio: '', sucursal: sucursal ?? '', fecha: _hoy(), usuario: usuario || '', acciones: `autorizó ${_accionesFP(ventas)}`, borrador: '', guardada: '' };
   const intro = `<b>${_esc(usuario || 'Un usuario')}</b> autorizó ${_esc(_plural(ventas.length, 'venta fuera de plazo', 'ventas fuera de plazo'))} de <b>${_esc(sucursal ?? '')}</b>.
     ${siguenBloqueadas ? `<b>La sucursal sigue bloqueada</b>: faltan ${_esc(_plural(siguenBloqueadas, 'venta', 'ventas'))} por autorizar.` : 'La sucursal ya puede generar fichas.'}
-    Estas ventas se agregan obligatoriamente a la siguiente ficha que se guarde de la sucursal.`;
+    ${liberacion
+      ? `Se decidió <b>no agregarlas a ninguna ficha</b>: quedan liberadas con la autorización <b>${_esc(liberacion.numero)}</b>.`
+      : 'Estas ventas se agregan obligatoriamente a la siguiente ficha que se guarde de la sucursal.'}`;
+  const datosLib = liberacion ? _motivo(`Autorización ${liberacion.numero} · ${liberacion.destinoTexto ?? ''}`,
+    `Responsable: ${liberacion.responsable ?? '—'}${liberacion.referencia ? ` · Referencia: ${liberacion.referencia}` : ''}\n${liberacion.explicacion ?? ''}`, TEMAS.desbloqueo.color) : '';
   const cuerpo = _resumenSucursal(sucursal, usuario || '—', ventas)
     + _motivo('Por qué venció el plazo', motivo, TEMAS.desbloqueo.color)
-    + _tabla('Ventas autorizadas', 'Van en la siguiente ficha de la sucursal.', ventas, COL_FUERA_PLAZO, TEMAS.desbloqueo.color);
+    + datosLib
+    + (liberacion
+      ? _tabla('Ventas liberadas', 'No se agregan a ninguna ficha.', ventas, COL_FUERA_PLAZO, TEMAS.desbloqueo.color)
+      : _tabla('Ventas autorizadas', 'Van en la siguiente ficha de la sucursal.', ventas, COL_FUERA_PLAZO, TEMAS.desbloqueo.color));
   return { to: config.correos, subject: _llenar(formato.asuntoDesbloqueo, vars), html: _plantilla({ tema: 'desbloqueo', titulo: _llenar(formato.tituloDesbloqueo, vars), intro, cuerpo, formato }) };
 }
 

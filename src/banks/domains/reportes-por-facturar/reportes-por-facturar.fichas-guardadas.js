@@ -76,6 +76,16 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   const m = String(motivo ?? '').trim();
   if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que quitas');
   const conAjustes = quitar.length || agregar.length;
+  // Alertas de efectivo (2026-12-17): solo se agregan ventas dentro del periodo que configuró el administrador.
+  if (agregar.length) {
+    const alertas = require('./reportes-por-facturar.fichas-alertas');
+    const desde = alertas.diaMinimoAgregar((await alertas.obtenerConfig()).diasAgregar);
+    if (desde) {
+      const VentaQuitada = require('./VentaQuitadaFicha.model');
+      const viejas = await VentaQuitada.countDocuments({ rfc, _id: { $in: agregar.map(String).filter(id => /^[0-9a-f]{24}$/i.test(id)) }, dia: { $lt: desde } });
+      if (viejas) throw new BadRequestError(`Solo se pueden agregar ventas del ${desde} en adelante (periodo de Alertas de efectivo)`);
+    }
+  }
   const ajustes = conAjustes ? {
     quitar: quitar.map(q => ({ serie: String(q?.serie ?? ''), dia: String(q?.dia ?? ''), concepto: String(q?.concepto ?? ''), remision: q?.remision ?? null, cobro: q?.cobro ?? null })),
     motivo: m.slice(0, 500), agregar: agregar.map(String),
@@ -112,7 +122,14 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
       if (err?.code !== 11000 || intento >= 3) throw err;
     }
   }
-  if (ficha._ajustes) await _registrarAjustes({ rfc, doc, ficha, user });
+  if (ficha._ajustes) {
+    await _registrarAjustes({ rfc, doc, ficha, user });
+    // Aviso por correo (Alertas de efectivo, 2026-12-17); no detiene ni retrasa el guardado.
+    require('./reportes-por-facturar.fichas-alertas').notificarAjustes({
+      rfc, ficha: doc, usuario: _usuario(user).nombre,
+      quitados: ficha._ajustes.quitados ?? [], agregadosIds: ficha._ajustes.agregados ?? [],
+    }).catch(() => {});
+  }
   if (previo) await calculos.borrarCalculo(calculoId);
   return doc.toObject();
 }
@@ -256,12 +273,16 @@ async function _registrarAjustes({ rfc, doc, ficha, user }) {
 async function ventasQuitadas({ rfc, centroCostoId }) {
   if (!rfc) throw new BadRequestError('RFC requerido');
   const VentaQuitada = require('./VentaQuitadaFicha.model');
-  const docs = await VentaQuitada.find({ rfc, centroCostoId: Number(centroCostoId), estado: 'quitada' }).sort({ dia: 1, fecha: 1 }).lean();
-  return docs.map(d => ({
+  // Periodo de Alertas de efectivo (2026-12-17): solo las de los últimos N días (0 = todas).
+  const alertas = require('./reportes-por-facturar.fichas-alertas');
+  const { diasAgregar } = await alertas.obtenerConfig();
+  const desde = alertas.diaMinimoAgregar(diasAgregar);
+  const docs = await VentaQuitada.find({ rfc, centroCostoId: Number(centroCostoId), estado: 'quitada', ...(desde ? { dia: { $gte: desde } } : {}) }).sort({ dia: 1, fecha: 1 }).lean();
+  return { diasAgregar, desde, ventas: docs.map(d => ({
     id: String(d._id), serie: d.serie, dia: d.dia, concepto: d.concepto, remision: d.remision, factura: d.factura, cobro: d.cobro,
     cliente: d.cliente, fecha: d.fecha, importe: d.importe, motivo: d.motivo, quitadaPor: d.quitadaPor?.nombre ?? null,
     quitadaEn: d.quitadaEn, fichaQuitaFolio: d.fichaQuitaFolio != null ? folioTexto(d.fichaQuitaFolio) : null,
-  }));
+  })) };
 }
 
 module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizar, actualizarAnexo, ventasQuitadas };

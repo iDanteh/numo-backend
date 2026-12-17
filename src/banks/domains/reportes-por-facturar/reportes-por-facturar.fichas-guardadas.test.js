@@ -6,7 +6,7 @@ jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn(), create: jest.fn(), 
 jest.mock('./VentaQuitadaFicha.model', () => ({ find: jest.fn(() => ({ lean: async () => [], sort: () => ({ lean: async () => [] }) })), insertMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({})), deleteMany: jest.fn(async () => ({})) }));
 jest.mock('../../shared/models/Counter', () => ({ nextSeq: jest.fn(async () => ({ seq: 1 })) }));
 jest.mock('../users/permisos-solo-admin', () => ({ esAdmin: jest.fn() }));
-jest.mock('./reportes-por-facturar.fichas', () => ({ calcularFicha: jest.fn(), listarBancos: jest.fn() }));
+jest.mock('./reportes-por-facturar.fichas', () => ({ calcularFicha: jest.fn(), listarBancos: jest.fn(), ENTRADAS: ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectivo', 'abonosEfectivo', 'miscelaneaEfectivo', 'cobroOtraSucursal', 'ventaAgregada'] }));
 jest.mock('./reportes-por-facturar.fichas-alertas', () => ({ obtenerConfig: jest.fn(async () => ({ diasAgregar: 0, correos: [] })), diaMinimoAgregar: jest.fn(() => null), notificarAjustes: jest.fn(async () => false), notificarCancelacion: jest.fn(async () => false) }));
 
 const FichaEfectivo = require('./FichaEfectivo.model');
@@ -99,6 +99,22 @@ test('listar con página: salta, limita y cuenta vigentes / canceladas sin el fi
   expect(FichaEfectivo.find.mock.calls[0][0]).toEqual({ rfc: 'R', estado: 'cancelada' });
   expect(FichaEfectivo.countDocuments.mock.calls.map(c => c[0])).toEqual([{ rfc: 'R', estado: 'vigente' }, { rfc: 'R', estado: 'cancelada' }]);
   expect(r).toMatchObject({ total: 7, pagina: 2, porPagina: 5, conteo: { vigente: 40, cancelada: 7 }, items: [{ id: 'a', folio: 3 }] });
+});
+
+test('ventasDeposito: solo los renglones que suman (facturado), y si cuadra con el total', () => {
+  const detalle = [
+    { concepto: 'consignacionFacturada', remision: 'A0-1', importe: 120, facturado: 100 },
+    { concepto: 'cobranzaEfectivo', remision: 'A0-2', importe: 50 },
+    { concepto: 'ventaAgregada', remision: 'A0-3', importe: 30, facturado: 30 },
+    { concepto: 'pagoGastos', importe: 40 },
+    { concepto: 'efectivoPorFacturar', remision: 'A0-4', importe: 70 },
+    { concepto: 'ventaQuitada', remision: 'A0-5', importe: 10 },
+    { concepto: 'retiroEfectivo', importe: 500 },
+  ];
+  const r = svc.ventasDeposito(detalle, 180);
+  expect(r.ventas.map(v => [v.remision, v.importe])).toEqual([['A0-1', 100], ['A0-2', 50], ['A0-3', 30]]);
+  expect(r).toMatchObject({ total: 180, cuadra: true });
+  expect(svc.ventasDeposito(detalle, 140).cuadra).toBe(false);
 });
 
 test('cancelar: solo admin y con motivo', async () => {

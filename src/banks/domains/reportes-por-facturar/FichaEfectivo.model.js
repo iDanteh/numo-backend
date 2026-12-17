@@ -40,6 +40,11 @@ const montosSchema = new mongoose.Schema({
   recibidoDiasAnteriores: Number, // 2026-11-27: cobrado antes, facturado (global timbrada) hoy
   mostradorKoreEfectivo: Number,  // 2026-11-27: facturado en efectivo de las globales propias con cobros del día
   contadoFacturadoEfectivo: Number, // 2026-11-30: efectivo del día con factura individual (hoja CONTADO FACTURADO)
+  // 2026-12-17: dotaciones de caja (transferencias entre cajas de Kore), solo informativas.
+  dotacionFondo:       Number,
+  regresoFondo:        Number,
+  dotacionGastos:      Number,
+  dotacionViaticos:    Number,
   totalEntregar:       Number,
 }, { _id: false });
 
@@ -121,6 +126,8 @@ const fichaEfectivoSchema = new mongoose.Schema({
   totales:        montosSchema,
   // 2026-11-26: el retiro de efectivo (RETEF) es informativo, no resta (fichas anteriores: sí restaba).
   retiroEfectivoInformativo: { type: Boolean, default: false },
+  // 2026-12-17: devoluciones, gastos, viáticos y faltante ya no restan (leyenda). Fichas anteriores: sí restaban.
+  salidasInformativas: { type: Boolean, default: false },
   cortes:         [corteSchema],
   detalle:        [detalleSchema],
   anexoActualizadoEn: { type: Date, default: null },

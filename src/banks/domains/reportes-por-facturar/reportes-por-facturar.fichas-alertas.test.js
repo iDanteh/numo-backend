@@ -17,7 +17,7 @@ beforeEach(() => {
 
 test('sin configuración guardada: 30 días, sin correos, avisa quitar y agregar', async () => {
   jest.spyOn(M, 'findOne').mockReturnValue({ lean: async () => null });
-  expect(await alertas.obtenerConfig()).toMatchObject({ diasAgregar: 30, correos: [], notificarQuitar: true, notificarAgregar: true });
+  expect(await alertas.obtenerConfig()).toMatchObject({ diasAgregar: 30, correos: [], notificarQuitar: true, notificarAgregar: true, notificarCancelar: true });
 });
 
 test('solo el administrador guarda; valida días y correos', async () => {
@@ -43,8 +43,9 @@ test('correo con quitadas (motivo y usuario) y agregadas; respeta los avisos apa
   const quitados = [{ dia: '2026-12-16', remision: 'A0-1', cobro: 'CPF-1', cliente: 'JUAN <X>', importe: 100, motivo: 'SIN EFECTIVO' }];
   const agregados = [{ dia: '2026-12-15', remision: 'A0-2', importe: 50, fichaQuitaFolio: 12000, motivo: 'otro' }];
   const base = { correos: ['a@x.mx'], notificarQuitar: true, notificarAgregar: true };
-  const c = alertas.armarCorreo({ config: base, ficha, usuario: 'Ana', quitados, agregados });
-  expect(c.subject).toBe('Ficha de efectivo 12006 CEDIS 16/12/26: se quitaron 1 venta y se agregaron 1 venta');
+  const c = alertas.armarCorreo({ config: base, ficha, usuario: 'Ana', quitados, agregados, motivoAgregar: 'LLEGÓ EL EFECTIVO' });
+  expect(c.html).toContain('LLEGÓ EL EFECTIVO');
+  expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · quitó 1 venta ($100.00) y agregó 1 venta ($50.00)');
   expect(c.html).toContain('Ana');
   expect(c.html).toContain('SIN EFECTIVO');
   expect(c.html).toContain('JUAN &lt;X&gt;');
@@ -61,4 +62,18 @@ test('notificarAjustes manda el correo a los configurados y nunca truena', async
   expect(email.enviarCorreo).toHaveBeenCalledWith(expect.objectContaining({ to: ['a@x.mx'] }));
   jest.spyOn(M, 'findOne').mockImplementation(() => { throw new Error('mongo'); });
   await expect(alertas.notificarAjustes({ rfc: 'R', ficha: {}, quitados: [{ importe: 1 }] })).resolves.toBe(false);
+});
+
+test('correo de cancelación: motivo y ventas que se regresan; apagado → null', () => {
+  const ficha = { folio: 12006, sucursal: 'CEDIS', fechaInicio: '2026-12-16', fechaFin: '2026-12-16', totales: { totalEntregar: 10 } };
+  const base = { correos: ['a@x.mx'], notificarCancelar: true };
+  const c = alertas.armarCorreoCancelacion({ config: base, ficha, usuario: 'Admin', motivo: 'SE CAPTURÓ MAL',
+    vuelvenASumar: [{ dia: '2026-12-16', remision: 'A0-1', importe: 100 }], regresanAPendientes: [{ dia: '2026-12-10', remision: 'A0-9', importe: 20, fichaQuitaFolio: 11990 }] });
+  expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · cancelada · se regresan 2 ventas');
+  expect(c.html).toContain('SE CAPTURÓ MAL');
+  expect(c.html).toContain('Vuelven a sumar en su día');
+  expect(c.html).toContain('Regresan a &quot;Agregar&quot;');
+  expect(c.html).toContain('A0-9');
+  expect(alertas.armarCorreoCancelacion({ config: { ...base, notificarCancelar: false }, ficha, motivo: 'x' })).toBeNull();
+  expect(alertas.armarCorreoCancelacion({ config: base, ficha, motivo: 'x' }).subject).toBe('Ficha de efectivo 12006 · CEDIS · cancelada');
 });

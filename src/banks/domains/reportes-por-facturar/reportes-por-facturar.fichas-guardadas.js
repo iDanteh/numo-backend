@@ -66,7 +66,7 @@ async function cajasYaGuardadas({ rfc, cajas }) {
  * denominación — la ficha lleva TODOS los bancos de Bancos (con su cuenta, sin
  * importe; se llena a mano).
  */
-async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [], calculoId = null }, user) {
+async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [], motivoAgregar = '', calculoId = null }, user) {
   const { calcularFicha, aplicarAjustesACalculo, listarBancos } = require('./reportes-por-facturar.fichas');
   const calculos = require('./reportes-por-facturar.fichas-calculo');
   const bancos = (await listarBancos()).map(b => ({ banco: b.banco, numeroCuenta: b.numeroCuenta ?? null, importe: null }));
@@ -75,6 +75,8 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   if (!Array.isArray(quitar) || !Array.isArray(agregar) || quitar.length > 5000 || agregar.length > 5000) throw new BadRequestError('Ventas inválidas');
   const m = String(motivo ?? '').trim();
   if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que quitas');
+  const mA = String(motivoAgregar ?? '').trim();
+  if (agregar.length && mA.length < 5) throw new BadRequestError('Escribe por qué se agregan las ventas');
   const conAjustes = quitar.length || agregar.length;
   // Alertas de efectivo (2026-12-17): solo se agregan ventas dentro del periodo que configuró el administrador.
   if (agregar.length) {
@@ -88,7 +90,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   }
   const ajustes = conAjustes ? {
     quitar: quitar.map(q => ({ serie: String(q?.serie ?? ''), dia: String(q?.dia ?? ''), concepto: String(q?.concepto ?? ''), remision: q?.remision ?? null, cobro: q?.cobro ?? null })),
-    motivo: m.slice(0, 500), agregar: agregar.map(String),
+    motivo: m.slice(0, 500), agregar: agregar.map(String), motivoAgregar: mA.slice(0, 500),
   } : null;
   // 2026-12-17: con el cálculo de la ficha generada hace menos de 10 min (mismo usuario, sucursal y
   // fechas) no se vuelve a pedir todo a Kore; si no hay, se recalcula como antes.
@@ -127,7 +129,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
     // Aviso por correo (Alertas de efectivo, 2026-12-17); no detiene ni retrasa el guardado.
     require('./reportes-por-facturar.fichas-alertas').notificarAjustes({
       rfc, ficha: doc, usuario: _usuario(user).nombre,
-      quitados: ficha._ajustes.quitados ?? [], agregadosIds: ficha._ajustes.agregados ?? [],
+      quitados: ficha._ajustes.quitados ?? [], agregadosIds: ficha._ajustes.agregados ?? [], motivoAgregar: ficha._ajustes.motivoAgregar ?? null,
     }).catch(() => {});
   }
   if (previo) await calculos.borrarCalculo(calculoId);
@@ -240,11 +242,21 @@ async function cancelar({ rfc, id, motivo }, user) {
   // Botón "Ventas" (2026-12-17): lo que quitó esta ficha vuelve a sumar (si no se agregó a otra) y lo que
   // agregó regresa a pendiente.
   const VentaQuitada = require('./VentaQuitadaFicha.model');
+  // Para el aviso por correo (Alertas de efectivo, 2026-12-17): qué ventas se regresan.
+  const [vuelvenASumar, regresanAPendientes, yaEnOtra] = await Promise.all([
+    VentaQuitada.find({ rfc, fichaQuitaId: doc._id, estado: 'quitada' }).lean(),
+    VentaQuitada.find({ rfc, fichaAgregaId: doc._id, estado: 'agregada' }).lean(),
+    VentaQuitada.find({ rfc, fichaQuitaId: doc._id, estado: 'agregada' }).lean(),
+  ]).catch(() => [[], [], []]);
   await VentaQuitada.deleteMany({ rfc, fichaQuitaId: doc._id, estado: 'quitada' });
   await VentaQuitada.updateMany({ rfc, fichaAgregaId: doc._id, estado: 'agregada' }, {
-    $set: { estado: 'quitada', agregadaDia: null, agregadaSerie: null, agregadaEn: null, fichaAgregaId: null, fichaAgregaFolio: null },
+    $set: { estado: 'quitada', agregadaDia: null, agregadaSerie: null, agregadaEn: null, fichaAgregaId: null, fichaAgregaFolio: null, agregadaMotivo: null },
     $unset: { agregadaPor: 1 },
   });
+  require('./reportes-por-facturar.fichas-alertas').notificarCancelacion({
+    ficha: doc, usuario: _usuario(user).nombre, motivo: doc.motivoCancelacion,
+    vuelvenASumar: vuelvenASumar ?? [], regresanAPendientes: regresanAPendientes ?? [], yaEnOtra: yaEnOtra ?? [],
+  }).catch(() => {});
   return { ...doc, id: String(doc._id) };
 }
 
@@ -264,6 +276,7 @@ async function _registrarAjustes({ rfc, doc, ficha, user }) {
   if (agregados.length) {
     await VentaQuitada.updateMany({ rfc, _id: { $in: agregados }, estado: 'quitada' }, { $set: {
       estado: 'agregada', agregadaDia: doc.fechaFin, agregadaSerie: serieAgregada, agregadaPor: por, agregadaEn: new Date(),
+      agregadaMotivo: ficha._ajustes.motivoAgregar ?? null,
       fichaAgregaId: doc._id, fichaAgregaFolio: doc.folio,
     } });
   }

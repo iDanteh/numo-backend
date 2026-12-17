@@ -11,6 +11,7 @@ jest.mock('../erp/KoreRemision.model', () => ({ find: jest.fn(() => ({ select: (
 jest.mock('../erp/kore-remisiones.service', () => ({ infoRemisiones: jest.fn() }));
 jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn(() => ({ select: () => ({ lean: async () => [] }) })) }));
 jest.mock('./reportes-por-facturar.fichas-guardadas', () => ({ cajasYaGuardadas: jest.fn(async () => []) }));
+jest.mock('../erp/kore-caja.service', () => ({ buscarTransferenciasCajas: jest.fn(async () => ({ raw: [] })) }));
 jest.mock('./reportes-por-facturar.facturas-kore', () => ({ traerFacturasRecientes: jest.fn(async () => ({ dias: [], nuevas: 0, error: null })) }));
 
 const CFDI = require('../../../visor/models/CFDI');
@@ -96,17 +97,18 @@ test('calcularFicha: efectivo de la caja del día por concepto, menos devolucion
     efectivoFacturado: 1050, efectivoPorFacturar: 170.39, miscelaneaEfectivo: 40, cobranzaEfectivo: 450, abonosEfectivo: 0,
     devoluciones: 20.78, retiroEfectivo: 100, faltante: 0.55, depositoEfectivo: 400, saldoFavor: 70,
     // Sin factura (170.39) ya NO suma (2026-11-25); el retiro de efectivo (100) ya NO resta (2026-11-26).
-    // Pago de gastos (25) y de viáticos (10) restan (2026-11-26).
+    // 2026-12-17: devoluciones (20.78), gastos (25), viáticos (10) y faltante (0.55) ya NO restan (leyenda).
     pagoGastos: 25, pagoViaticos: 10,
-    totalEntregar: 1483.67,
+    totalEntregar: 1540,
   });
-  expect(r.totales.totalEntregar).toBe(1483.67);
+  expect(r.totales.totalEntregar).toBe(1540);
   expect(r.retiroEfectivoInformativo).toBe(true);
+  expect(r.salidasInformativas).toBe(true);
   expect(r.sucursal).toBe('CONSTRUCASA');
   expect(r.advertencias).toBeNull();
   expect(r.incompleta).toBe(false);
   // Rastro: el detalle suma lo mismo que el total y cada cobro trae remisión / factura / global.
-  expect(Math.round(r.detalle.filter(d => !['efectivoPorFacturar', 'retiroEfectivo'].includes(d.concepto)).reduce((s, d) => s + d.importe, 0) * 100) / 100).toBe(1483.67);
+  expect(Math.round(r.detalle.filter(d => fichas.ENTRADAS.includes(d.concepto)).reduce((s, d) => s + d.importe, 0) * 100) / 100).toBe(1540);
   // Lo sin factura va al final del anexo.
   expect(r.detalle[r.detalle.length - 1]).toMatchObject({ concepto: 'efectivoPorFacturar', remision: 'C0-2' });
   expect(r.detalle.find(d => d.concepto === 'miscelaneaEfectivo')).toMatchObject({ cobro: 'MIS-1', importe: 40 });
@@ -549,4 +551,46 @@ test('calcularFicha: RETD de venta sin factura es informativo; con factura resta
   expect(r.detalle.filter(d => d.concepto === 'devolucionSinFactura').map(d => [d.remision, d.devolucionDe, d.importe]))
     .toEqual([['C0-316', 'CAC-082503', -3699.91], ['C0-334', 'CAC-082505', -2.38]]);
   expect(r.advertencias.join(' ')).toMatch(/no se encontró la venta de 1 retiro/);
+});
+
+// 2026-12-17 (pedido del usuario): en la ficha de CEDIS las remisiones I0 (PROMOTORIA, sucursal junta) no son
+// cobro de otra sucursal: suman como propias (efectivo facturado, consignación, cobranza…).
+test('calcularFicha CEDIS: cobro de una remisión I0 suma como propio, no como otra sucursal', async () => {
+  CFDI.find.mockReturnValue(lean([{ uuid: 'G5', serie: 'I0', folio: '5', fecha: '2026-11-01T12:00:00Z', receptor: { rfc: 'XAXX010101000', nombre: 'PUBLICO EN GENERAL' }, global: true, source: 'ERP' }]));
+  erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async ({ fechaDesde }) =>
+    (fechaDesde.startsWith('2026-11-01') ? [{ cuentaId: 'k5', serieVenta: 'I0', folioVenta: '50', serieFactura: 'I0', folioFactura: '5',
+      cobros: [cobro('CBT', 300, [EF(300)], { claveCentro: 'A0', fecha: '2026-11-01T18:00:00Z' })] }] : []));
+  erp.obtenerDesglosesSalidasCajaPorAlmacen.mockResolvedValue([]);
+  const r = await fichas.calcularFicha({ rfc: 'X', centroCostoId: 1, fechaInicio: '2026-11-01', fechaFin: '2026-11-01' });
+  expect(r.totales.cobroOtraSucursal).toBe(0);
+  expect(r.totales.efectivoFacturado).toBe(300);
+  expect(r.detalle.find(d => d.remision === 'I0-50')).toMatchObject({ concepto: 'efectivoFacturado', factura: 'I0-5', recibi: 'recibidoMostrador' });
+});
+
+test('_conceptoDotacion: fondo al abrir, regreso del fondo, gastos y viáticos; cierre de sesión no', () => {
+  const t = (nombreTipoTransferencia, observacion) => fichas._conceptoDotacion({ nombreTipoTransferencia, observacion });
+  expect(t('INICIO DE SESIÓN', 'FONDO INICIAL, dotación por traslado')).toBe('dotacionFondo');
+  expect(t('NORMAL', 'RETIRO POR DOTACION, AUT')).toBe('regresoFondo');
+  expect(t('NORMAL', 'PAGO DE GASTOS, aut')).toBe('dotacionGastos');
+  expect(t('NORMAL', 'APOYO VIATICOS LUVIA MATUZ')).toBe('dotacionViaticos');
+  expect(t('NORMAL', 'Gasto: $3600 Viaticos Jose Francisco')).toBe('dotacionViaticos');
+  expect(t('CIERRE DE SESIÓN', 'DOTACION')).toBeNull();
+  expect(t('NORMAL', 'RECIBIDO')).toBeNull();
+});
+
+test('calcularFicha: dotaciones de caja del día son informativas (no cambian el total)', async () => {
+  const kc = require('../erp/kore-caja.service');
+  kc.buscarTransferenciasCajas.mockResolvedValueOnce({ raw: [
+    { nombreTipoTransferencia: 'INICIO DE SESIÓN', observacion: 'FONDO, dotación por traslado', monto: 2000, almacenCajaOrigen: 'C0', almacenCajaDestino: 'C0', nombreCajaOrigen: 'GERENCIA', nombreCajaDestino: 'VENTAS 1', fechaRecepcion: '2026-11-01T15:00:00Z' },
+    { nombreTipoTransferencia: 'NORMAL', observacion: 'PAGO DE GASTOS, aut', monto: 1160, almacenCajaOrigen: 'A0', almacenCajaDestino: 'C0', fechaRecepcion: '2026-11-01T16:00:00Z' },
+    { nombreTipoTransferencia: 'NORMAL', observacion: 'VIATICOS LUVIA', monto: 400, almacenCajaOrigen: 'H0', almacenCajaDestino: 'H0', fechaRecepcion: '2026-11-01T16:00:00Z' },
+    { nombreTipoTransferencia: 'NORMAL', observacion: 'RETIRO POR DOTACION', monto: 2000, almacenCajaOrigen: 'C0', almacenCajaDestino: 'C0', fechaRecepcion: '2026-11-02T08:00:00Z' },
+  ] });
+  erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async ({ fechaDesde }) =>
+    fechaDesde.startsWith('2026-11-01') ? [{ serieVenta: 'C0', folioVenta: '9', serieFactura: null, cobros: [cobro('MIS', 50, [EF(50)], { fecha: '2026-11-01T18:00:00Z' })] }] : []);
+  erp.obtenerDesglosesSalidasCajaPorAlmacen.mockResolvedValue([]);
+  CFDI.find.mockReturnValue(lean([]));
+  const r = await fichas.calcularFicha({ rfc: 'X', centroCostoId: 3, fechaInicio: '2026-11-01', fechaFin: '2026-11-01' });
+  expect(r.totales).toMatchObject({ miscelaneaEfectivo: 50, totalEntregar: 50, dotacionFondo: 2000, dotacionGastos: 1160, dotacionViaticos: 0, regresoFondo: 0 });
+  expect(r.detalle.find(d => d.concepto === 'dotacionGastos')).toMatchObject({ importe: 1160, cliente: 'PAGO DE GASTOS, aut' });
 });

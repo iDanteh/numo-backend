@@ -150,6 +150,23 @@ router.get('/fichas/ventas-quitadas', authenticate, permit(PERM_FICHAS), asyncHa
   res.json(await fichasGuardadas.ventasQuitadas({ rfc, centroCostoId }));
 }));
 
+// Alertas de efectivo (2026-12-17): configuración que solo el administrador ve y cambia (Central de
+// configuración): días de las ventas en "Agregar", correos (Brevo) y avisos de quitar / agregar.
+const fichasAlertas = require('./reportes-por-facturar.fichas-alertas');
+const _exigirAdmin = async req => {
+  if (!(await require('../users/permisos-solo-admin').esAdmin(req.user))) throw new ForbiddenError('Solo un administrador puede ver las alertas de efectivo');
+};
+router.get('/fichas/alertas-config', authenticate, asyncHandler(async (req, res) => {
+  await _exigirAdmin(req);
+  res.json(await fichasAlertas.obtenerConfig());
+}));
+router.put('/fichas/alertas-config', authenticate, asyncHandler(async (req, res) => {
+  res.json(await fichasAlertas.guardarConfig(req.body ?? {}, req.user));
+}));
+router.post('/fichas/alertas-config/prueba', authenticate, asyncHandler(async (req, res) => {
+  res.json(await fichasAlertas.enviarPrueba(req.body ?? {}, req.user));
+}));
+
 // GET /api/reportes-por-facturar/fichas/guardadas?rfc=&centroCostoId=&q= (q = folio de ficha, remisión o factura / global)
 router.get('/fichas/guardadas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   const { rfc, centroCostoId, q } = req.query;

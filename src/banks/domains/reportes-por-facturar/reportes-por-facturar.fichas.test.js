@@ -626,3 +626,33 @@ test('_aplicarAjustes: una venta ya quitada en otra ficha guardada se quita sola
   expect(r).toBeNull();
   expect(filas[0]).toMatchObject({ efectivoFacturado: 0, ventaQuitada: 600, totalEntregar: 0 });
 });
+
+// 2026-12-17: no volver a preguntar a Kore una remisión ya consultada después del timbrado de su global.
+describe('_movimientosAlDia', () => {
+  const { _movimientosAlDia } = require('./reportes-por-facturar.fichas');
+  const timbrado = new Date('2026-12-16T20:00:00Z');
+  test('sin memoria o sin movimientos guardados → se pregunta', () => {
+    expect(_movimientosAlDia(undefined, timbrado)).toBe(false);
+    expect(_movimientosAlDia({ consultadoEn: new Date('2026-12-17T10:00:00Z') }, timbrado)).toBe(false);
+  });
+  test('consultada 1 h o más después del timbrado → no se pregunta', () => {
+    expect(_movimientosAlDia({ abonos: [], consultadoEn: new Date('2026-12-16T21:00:00Z') }, timbrado)).toBe(true);
+  });
+  test('consultada antes del timbrado o sin timbrado conocido → se pregunta', () => {
+    expect(_movimientosAlDia({ abonos: [], consultadoEn: new Date('2026-12-16T20:30:00Z') }, timbrado)).toBe(false);
+    expect(_movimientosAlDia({ abonos: [], consultadoEn: new Date('2026-12-17T10:00:00Z') }, undefined)).toBe(false);
+  });
+});
+
+describe('_saldoDeCobrosGuardado', () => {
+  const { _saldoDeCobrosGuardado } = require('./reportes-por-facturar.fichas');
+  const g = { consultadoEn: new Date('2026-12-16T20:00:00Z'), abonos: [{ movimiento: 'CPF-1', fecha: '2026-12-16T15:00:00Z', saldo: 0 }] };
+  test('trae el movimiento del cobro y se consultó después → no se pregunta', () => {
+    expect(_saldoDeCobrosGuardado(g, ['CPF-1'])).toBe(true);
+  });
+  test('falta un cobro, se consultó casi al momento o no hay memoria → se pregunta', () => {
+    expect(_saldoDeCobrosGuardado(g, ['CPF-1', 'CPF-2'])).toBe(false);
+    expect(_saldoDeCobrosGuardado({ ...g, consultadoEn: new Date('2026-12-16T15:05:00Z') }, ['CPF-1'])).toBe(false);
+    expect(_saldoDeCobrosGuardado(undefined, ['CPF-1'])).toBe(false);
+  });
+});

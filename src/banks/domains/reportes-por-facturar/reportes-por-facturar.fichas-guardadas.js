@@ -66,11 +66,20 @@ async function cajasYaGuardadas({ rfc, cajas }) {
  * denominación — la ficha lleva TODOS los bancos de Bancos (con su cuenta, sin
  * importe; se llena a mano).
  */
-async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin }, user) {
+async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [] }, user) {
   const { calcularFicha, listarBancos } = require('./reportes-por-facturar.fichas');
   const bancos = (await listarBancos()).map(b => ({ banco: b.banco, numeroCuenta: b.numeroCuenta ?? null, importe: null }));
 
-  const ficha = await calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin });
+  // Botón "Ventas" (2026-12-17): quitar ventas con su motivo y agregar ventas quitadas pendientes.
+  if (!Array.isArray(quitar) || !Array.isArray(agregar) || quitar.length > 5000 || agregar.length > 5000) throw new BadRequestError('Ventas inválidas');
+  const m = String(motivo ?? '').trim();
+  if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que quitas');
+  const conAjustes = quitar.length || agregar.length;
+  const ajustes = conAjustes ? {
+    quitar: quitar.map(q => ({ serie: String(q?.serie ?? ''), dia: String(q?.dia ?? ''), concepto: String(q?.concepto ?? ''), remision: q?.remision ?? null, cobro: q?.cobro ?? null })),
+    motivo: m.slice(0, 500), agregar: agregar.map(String),
+  } : null;
+  const ficha = await calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajustes });
   if (ficha.incompleta) throw new ConflictError('Kore no respondió alguna caja; vuelve a generar la ficha antes de guardarla.');
   if (!ficha.cortes.length) throw new BadRequestError('No hay efectivo en la caja en esas fechas');
   if (ficha.yaEnFicha.length) {
@@ -97,6 +106,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin }, user) {
       if (err?.code !== 11000 || intento >= 3) throw err;
     }
   }
+  if (ficha._ajustes) await _registrarAjustes({ rfc, doc, ficha, user });
   return doc.toObject();
 }
 
@@ -163,7 +173,7 @@ async function actualizar({ rfc, id }, user) {
   if (actual.estado !== 'vigente') throw new ConflictError('La ficha está cancelada; no se puede actualizar');
 
   const { calcularFicha } = require('./reportes-por-facturar.fichas');
-  const ficha = await calcularFicha({ rfc, centroCostoId: actual.centroCostoId, fechaInicio: actual.fechaInicio, fechaFin: actual.fechaFin });
+  const ficha = await calcularFicha({ rfc, centroCostoId: actual.centroCostoId, fechaInicio: actual.fechaInicio, fechaFin: actual.fechaFin, ajustes: { fichaId: actual._id } });
   if (ficha.incompleta) throw new ConflictError('Kore no respondió alguna caja; vuelve a intentarlo. La ficha no se cambió.');
   if (!ficha.cortes.length) throw new ConflictError('Ya no hay efectivo en la caja en esas fechas; la ficha no se cambió.');
   const otras = (ficha.yaEnFicha ?? []).filter(x => String(x.id) !== String(actual._id));
@@ -203,7 +213,48 @@ async function cancelar({ rfc, id, motivo }, user) {
     { new: true },
   ).lean().catch(() => null);
   if (!doc) throw new NotFoundError('Ficha no encontrada o ya cancelada');
+  // Botón "Ventas" (2026-12-17): lo que quitó esta ficha vuelve a sumar (si no se agregó a otra) y lo que
+  // agregó regresa a pendiente.
+  const VentaQuitada = require('./VentaQuitadaFicha.model');
+  await VentaQuitada.deleteMany({ rfc, fichaQuitaId: doc._id, estado: 'quitada' });
+  await VentaQuitada.updateMany({ rfc, fichaAgregaId: doc._id, estado: 'agregada' }, {
+    $set: { estado: 'quitada', agregadaDia: null, agregadaSerie: null, agregadaEn: null, fichaAgregaId: null, fichaAgregaFolio: null },
+    $unset: { agregadaPor: 1 },
+  });
   return { ...doc, id: String(doc._id) };
 }
 
-module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizar, actualizarAnexo };
+/** Registra las ventas quitadas / agregadas de una ficha recién guardada (botón "Ventas", 2026-12-17). */
+async function _registrarAjustes({ rfc, doc, ficha, user }) {
+  const VentaQuitada = require('./VentaQuitadaFicha.model');
+  const { quitados, agregados, serieAgregada } = ficha._ajustes;
+  const por = _usuario(user);
+  if (quitados.length) {
+    await VentaQuitada.insertMany(quitados.map(d => ({
+      rfc, centroCostoId: doc.centroCostoId, sucursal: doc.sucursal, serie: d.serie, dia: d.dia, concepto: d.concepto,
+      remision: d.remision ?? null, factura: d.factura ?? null, cobro: d.cobro ?? null, cliente: d.cliente ?? null,
+      fecha: d.fecha ?? null, importe: d.importe, motivo: d.motivo, quitadaPor: por, quitadaEn: new Date(),
+      fichaQuitaId: doc._id, fichaQuitaFolio: doc.folio,
+    })), { ordered: false });
+  }
+  if (agregados.length) {
+    await VentaQuitada.updateMany({ rfc, _id: { $in: agregados }, estado: 'quitada' }, { $set: {
+      estado: 'agregada', agregadaDia: doc.fechaFin, agregadaSerie: serieAgregada, agregadaPor: por, agregadaEn: new Date(),
+      fichaAgregaId: doc._id, fichaAgregaFolio: doc.folio,
+    } });
+  }
+}
+
+/** Ventas quitadas pendientes de agregar de una sucursal (lado "Agregar" del botón "Ventas"). */
+async function ventasQuitadas({ rfc, centroCostoId }) {
+  if (!rfc) throw new BadRequestError('RFC requerido');
+  const VentaQuitada = require('./VentaQuitadaFicha.model');
+  const docs = await VentaQuitada.find({ rfc, centroCostoId: Number(centroCostoId), estado: 'quitada' }).sort({ dia: 1, fecha: 1 }).lean();
+  return docs.map(d => ({
+    id: String(d._id), serie: d.serie, dia: d.dia, concepto: d.concepto, remision: d.remision, factura: d.factura, cobro: d.cobro,
+    cliente: d.cliente, fecha: d.fecha, importe: d.importe, motivo: d.motivo, quitadaPor: d.quitadaPor?.nombre ?? null,
+    quitadaEn: d.quitadaEn, fichaQuitaFolio: d.fichaQuitaFolio != null ? folioTexto(d.fichaQuitaFolio) : null,
+  }));
+}
+
+module.exports = { folioTexto, cajasYaGuardadas, guardar, listar, obtener, cancelar, actualizar, actualizarAnexo, ventasQuitadas };

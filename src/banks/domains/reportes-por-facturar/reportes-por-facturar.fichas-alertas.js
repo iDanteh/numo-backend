@@ -23,6 +23,8 @@ const schema = new mongoose.Schema({
   notificarQuitar:  { type: Boolean, default: true },
   notificarAgregar: { type: Boolean, default: true },
   notificarCancelar: { type: Boolean, default: true },
+  // Formato del correo editable (2026-12-17, pedido del usuario): encabezado, asuntos, títulos y pie.
+  formato:          { type: Object, default: null },
   actualizadoPor:   { type: Object, default: null },
   actualizadoEn:    { type: Date, default: null },
 }, { collection: 'fichas_alertas_config' });
@@ -30,6 +32,30 @@ const schema = new mongoose.Schema({
 const FichaAlertasConfig = mongoose.models.FichaAlertasConfig || mongoose.model('FichaAlertasConfig', schema);
 
 const CLAVE = 'fichas-efectivo';
+
+// Formato del correo (2026-12-17, pedido del usuario: "dame la opción de modificar el formato del correo").
+// Variables: {folio} {sucursal} {fecha} {usuario} {acciones} {borrador} {guardada}.
+const FORMATO_DEFAULT = Object.freeze({
+  encabezado:       'NUMO · Fichas generadas, canceladas o modificadas',
+  asuntoModificada: 'Ficha modificada {folio} · {sucursal} · {acciones}',
+  tituloModificada: 'Se modificó la ficha {folio}',
+  asuntoCancelada:  'Ficha cancelada {folio} · {sucursal} · {acciones}',
+  tituloCancelada:  'Se canceló la ficha {folio}',
+  asuntoPrueba:     'NUMO · Prueba de fichas generadas, canceladas o modificadas',
+  pie:              'Aviso automático de NUMO. Los destinatarios y los avisos se cambian en Central de configuración › Alertas de efectivo.',
+});
+const VARIABLES = ['folio', 'sucursal', 'fecha', 'usuario', 'acciones', 'borrador', 'guardada'];
+const _formato = f => Object.fromEntries(Object.keys(FORMATO_DEFAULT).map(k => [k, String(f?.[k] ?? '').trim() || FORMATO_DEFAULT[k]]));
+function _limpiarFormato(f) {
+  const out = {};
+  for (const k of Object.keys(FORMATO_DEFAULT)) {
+    const v = String(f?.[k] ?? '').replace(/[\r\n]+/g, k === 'pie' ? '\n' : ' ').trim();
+    if (v.length > (k === 'pie' ? 500 : 200)) throw new BadRequestError(`El texto "${k}" es muy largo`);
+    out[k] = v && v !== FORMATO_DEFAULT[k] ? v : null;
+  }
+  return out;
+}
+const _llenar = (texto, vars) => String(texto).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
 const _defaults = () => ({ diasAgregar: DIAS_AGREGAR_DEFAULT, correos: [], notificarQuitar: true, notificarAgregar: true, notificarCancelar: true, actualizadoPor: null, actualizadoEn: null });
 
 async function obtenerConfig() {
@@ -38,6 +64,7 @@ async function obtenerConfig() {
   return {
     diasAgregar: Number(c.diasAgregar) || 0, correos: c.correos ?? [],
     notificarQuitar: !!c.notificarQuitar, notificarAgregar: !!c.notificarAgregar, notificarCancelar: c.notificarCancelar !== false,
+    formato: _formato(c.formato), formatoDefault: { ...FORMATO_DEFAULT }, variables: VARIABLES,
     actualizadoPor: c.actualizadoPor?.nombre ?? null, actualizadoEn: c.actualizadoEn,
   };
 }
@@ -56,13 +83,14 @@ function _limpiarCorreos(correos) {
   return unicos;
 }
 
-async function guardarConfig({ diasAgregar, correos, notificarQuitar, notificarAgregar, notificarCancelar = true }, user) {
+async function guardarConfig({ diasAgregar, correos, notificarQuitar, notificarAgregar, notificarCancelar = true, formato = null }, user) {
   await _soloAdmin(user);
   const dias = Number(diasAgregar);
   if (!Number.isInteger(dias) || dias < 0 || dias > 3650) throw new BadRequestError('Los días deben ser un número entero entre 0 (sin límite) y 3650');
   const lista = _limpiarCorreos(correos);
+  const fmt = _limpiarFormato(formato);
   await FichaAlertasConfig.updateOne({ clave: CLAVE }, { $set: {
-    diasAgregar: dias, correos: lista, notificarQuitar: !!notificarQuitar, notificarAgregar: !!notificarAgregar, notificarCancelar: !!notificarCancelar,
+    diasAgregar: dias, correos: lista, notificarQuitar: !!notificarQuitar, notificarAgregar: !!notificarAgregar, notificarCancelar: !!notificarCancelar, formato: fmt,
     actualizadoPor: { id: user?.dbId ?? user?._id ?? null, nombre: user?.nombre ?? user?.email ?? null }, actualizadoEn: new Date(),
   } }, { upsert: true });
   return obtenerConfig();
@@ -89,6 +117,11 @@ const _plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
 // Total del borrador = lo que daba la ficha generada, antes de quitar / agregar ventas (2026-12-17).
 const _r2 = n => Math.round((Number(n) || 0) * 100) / 100;
 const _totalBorrador = ficha => _r2((Number(ficha.totales?.totalEntregar) || 0) + (Number(ficha.totales?.ventaQuitada) || 0) - (Number(ficha.totales?.ventaAgregada) || 0));
+const _fechas = ficha => (ficha.fechaInicio === ficha.fechaFin ? _fecha(ficha.fechaInicio) : `${_fecha(ficha.fechaInicio)} al ${_fecha(ficha.fechaFin)}`);
+const _vars = (ficha, usuario, acciones) => ({
+  folio: _folio(ficha.folio), sucursal: ficha.sucursal ?? '', fecha: _fechas(ficha), usuario: usuario || '', acciones,
+  borrador: _dinero(_totalBorrador(ficha)), guardada: _dinero(ficha.totales?.totalEntregar),
+});
 const _totales = ficha => [['Total del borrador', _dinero(_totalBorrador(ficha))], ['Total de la ficha guardada', _dinero(ficha.totales?.totalEntregar)]];
 const FUENTE = "font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const TEMAS = {
@@ -135,13 +168,13 @@ function _tabla(titulo, nota, filas, columnas, color) {
   </table>`;
 }
 
-function _plantilla({ tema, titulo, intro, cuerpo }) {
+function _plantilla({ tema, titulo, intro, cuerpo, formato = FORMATO_DEFAULT }) {
   const t = TEMAS[tema];
   return `<!DOCTYPE html><html lang="es"><body style="margin:0;padding:0;background:#f1f5f9">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f1f5f9;${FUENTE}"><tr><td align="center" style="padding:28px 12px">
   <table role="presentation" width="680" cellspacing="0" cellpadding="0" style="max-width:680px;width:100%;background:#ffffff;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(15,23,42,.08);${FUENTE}">
     <tr><td style="background:${t.color};padding:20px 28px">
-      <div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,255,255,.85)">NUMO · Fichas de efectivo</div>
+      <div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,255,255,.85)">${_esc(formato.encabezado)}</div>
       <div style="font-size:21px;font-weight:700;color:#ffffff;margin-top:4px">${_esc(titulo)}</div>
     </td></tr>
     <tr><td style="padding:22px 28px 8px">
@@ -149,7 +182,7 @@ function _plantilla({ tema, titulo, intro, cuerpo }) {
       ${cuerpo}
     </td></tr>
     <tr><td style="padding:18px 28px 24px;font-size:11px;line-height:1.5;color:#94a3b8;border-top:1px solid #f1f5f9">
-      Aviso automático de NUMO. Los destinatarios y los avisos se cambian en Central de configuración › Alertas de efectivo.
+      ${_esc(formato.pie).replace(/\n/g, '<br>')}
     </td></tr>
   </table>
 </td></tr></table></body></html>`;
@@ -174,7 +207,9 @@ function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], mo
   const tema = q.length && a.length ? 'ajustes' : q.length ? 'quitar' : 'agregar';
   const acciones = [q.length ? `retiró ${_plural(q.length, 'venta', 'ventas')} (${_dinero(_suma(q))})` : null,
     a.length ? `agregó ${_plural(a.length, 'venta', 'ventas')} (${_dinero(_suma(a))})` : null].filter(Boolean);
-  const titulo = tema === 'ajustes' ? `Se ajustaron ventas en la ficha ${folio}` : tema === 'quitar' ? `Se retiraron ventas de la ficha ${folio}` : `Se agregaron ventas a la ficha ${folio}`;
+  const formato = _formato(config.formato);
+  const vars = _vars(ficha, usuario, acciones.join(' y '));
+  const titulo = _llenar(formato.tituloModificada, vars);
   const intro = `<b>${_esc(usuario || 'Un usuario')}</b> ${_esc(acciones.join(' y '))} al guardar la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
     ${q.length ? 'Las ventas retiradas no suman en esta ficha y quedan disponibles para agregarse en otra.' : ''}`;
   const cuerpo = _resumen(ficha, usuario, _totales(ficha))
@@ -182,8 +217,8 @@ function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], mo
       + _motivo('Por qué se retiraron', q[0]?.motivo, TEMAS.quitar.color) : '')
     + (a.length ? _tabla('Ventas agregadas', 'Ventas retiradas de otras fichas que ahora suman en esta.', a, COL_AGREGADA, TEMAS.agregar.color)
       + _motivo('Por qué se agregaron', motivoAgregar || a[0]?.agregadaMotivo, TEMAS.agregar.color) : '');
-  const subject = `Ficha de efectivo ${folio} · ${ficha.sucursal ?? ''} · ${acciones.join(' y ')}`;
-  return { to: config.correos, subject, html: _plantilla({ tema, titulo, intro, cuerpo }) };
+  const subject = _llenar(formato.asuntoModificada, vars);
+  return { to: config.correos, subject, html: _plantilla({ tema, titulo, intro, cuerpo, formato }) };
 }
 
 /** Avisa por correo lo quitado / agregado en una ficha. Nunca truena el guardado. */
@@ -218,8 +253,10 @@ function armarCorreoCancelacion({ config, ficha, usuario, motivo, vuelvenASumar 
     + _tabla('Regresan a "Agregar"', 'Se habían agregado en esta ficha; vuelven a quedar pendientes para agregarse en otra.', regresanAPendientes, COL_AGREGADA, TEMAS.agregar.color)
     + _tabla('Siguen en otra ficha', 'Se retiraron en esta ficha pero ya se habían agregado en otra; ahí se quedan.',
       yaEnOtra.map(v => ({ ...v, fichaQuitaFolio: v.fichaAgregaFolio })), COL_AGREGADA.map(c => (c.t === 'Se retiró en' ? { ...c, t: 'Agregada en' } : c)), '#475569');
-  const subject = `Ficha de efectivo ${folio} · ${ficha.sucursal ?? ''} · cancelada${regresan ? ` · se ${regresan === 1 ? 'regresa 1 venta' : `regresan ${regresan} ventas`}` : ''}`;
-  return { to: config.correos, subject, html: _plantilla({ tema: 'cancelar', titulo: `Se canceló la ficha ${folio}`, intro, cuerpo }) };
+  const formato = _formato(config.formato);
+  const vars = _vars(ficha, usuario, regresan ? `se ${regresan === 1 ? 'regresa 1 venta' : `regresan ${regresan} ventas`}` : 'sin ventas por regresar');
+  const subject = _llenar(formato.asuntoCancelada, vars);
+  return { to: config.correos, subject, html: _plantilla({ tema: 'cancelar', titulo: _llenar(formato.tituloCancelada, vars), intro, cuerpo, formato }) };
 }
 
 /** Avisa por correo la cancelación de una ficha. Nunca truena la cancelación. */
@@ -235,17 +272,40 @@ async function notificarCancelacion(datos) {
 }
 
 /** Correo de prueba a los correos guardados (o a los que se manden). */
-async function enviarPrueba({ correos } = {}, user) {
+async function enviarPrueba({ correos, formato: formatoPrueba = null } = {}, user) {
   await _soloAdmin(user);
-  const lista = correos != null ? _limpiarCorreos(correos) : (await obtenerConfig()).correos;
+  const config = await obtenerConfig();
+  const lista = correos != null ? _limpiarCorreos(correos) : config.correos;
   if (!lista.length) throw new BadRequestError('No hay correos a los cuales enviar');
+  const formato = _formato(formatoPrueba ?? config.formato);
   const ok = await require('../../../shared/services/email.service').enviarCorreo({
-    to: lista, subject: 'NUMO · Prueba de Alertas de efectivo',
-    html: _plantilla({ tema: 'ajustes', titulo: 'Correo de prueba', intro: `Este correo confirma que <b>Alertas de efectivo</b> puede escribirte. Lo envió <b>${_esc(user?.nombre ?? user?.email ?? 'un administrador')}</b> desde la Central de configuración.`,
+    to: lista, subject: formato.asuntoPrueba,
+    html: _plantilla({ tema: 'ajustes', titulo: 'Correo de prueba', formato, intro: `Este correo confirma que <b>Alertas de efectivo</b> puede escribirte. Lo envió <b>${_esc(user?.nombre ?? user?.email ?? 'un administrador')}</b> desde la Central de configuración.`,
       cuerpo: '<p style="font-size:14px;line-height:1.6;color:#334155;margin:16px 0">A partir de ahora recibirás aquí los avisos que estén activos: ventas retiradas de una ficha, ventas agregadas y fichas canceladas. Cada aviso indica la ficha, la sucursal, el usuario, el motivo y el detalle de cada venta.</p>' }),
   });
   if (!ok) throw new BadRequestError('No se pudo enviar el correo (revisa la configuración de correo del servidor)');
   return { enviado: true, correos: lista };
 }
 
-module.exports = { obtenerConfig, guardarConfig, diaMinimoAgregar, armarCorreo, armarCorreoCancelacion, notificarAjustes, notificarCancelacion, enviarPrueba, FichaAlertasConfig, DIAS_AGREGAR_DEFAULT };
+/**
+ * Vista previa (2026-12-17): cómo se verá el correo con el formato que se está editando, con datos de
+ * ejemplo. tipo: 'modificada' | 'cancelada'. No envía nada.
+ */
+async function vistaPrevia({ tipo = 'modificada', formato = null } = {}, user) {
+  await _soloAdmin(user);
+  _limpiarFormato(formato);
+  const config = { correos: ['ejemplo@tubosyconexiones.mx'], notificarQuitar: true, notificarAgregar: true, notificarCancelar: true, formato };
+  const ficha = { folio: 12006, sucursal: 'CEDIS', fechaInicio: '2026-12-16', fechaFin: '2026-12-16', totales: { totalEntregar: 431901.02, ventaQuitada: 1626.97, ventaAgregada: 4096.33 } };
+  const retiradas = [
+    { dia: '2026-12-16', remision: 'A0-261202993', factura: 'A0-261210398', cobro: 'CPF-261203311', cliente: 'CLIENTE DE EJEMPLO SA DE CV', importe: 687.38, motivo: 'VENTAS SIN RECEPCIÓN DE EFECTIVO EN CAJA' },
+    { dia: '2026-12-16', remision: 'A0-261202992', factura: 'A0-261210398', cobro: 'CPF-261203308', cliente: 'PUBLICO EN GENERAL', importe: 939.59, motivo: 'VENTAS SIN RECEPCIÓN DE EFECTIVO EN CAJA' },
+  ];
+  const agregadas = [{ dia: '2026-12-15', remision: 'A0-261202488', cliente: 'CONSTRUCTORA DE EJEMPLO', fichaQuitaFolio: 11998, motivo: 'EL CAJERO NO ENTREGÓ', importe: 4096.33 }];
+  const usuario = user?.nombre ?? 'Usuario de ejemplo';
+  const c = tipo === 'cancelada'
+    ? armarCorreoCancelacion({ config, ficha, usuario, motivo: 'SE CAPTURÓ CON LA SUCURSAL EQUIVOCADA', vuelvenASumar: retiradas, regresanAPendientes: agregadas })
+    : armarCorreo({ config, ficha, usuario, quitados: retiradas, agregados: agregadas, motivoAgregar: 'EL CAJERO ENTREGÓ EL EFECTIVO' });
+  return { subject: c.subject, html: c.html };
+}
+
+module.exports = { vistaPrevia, FORMATO_DEFAULT, obtenerConfig, guardarConfig, diaMinimoAgregar, armarCorreo, armarCorreoCancelacion, notificarAjustes, notificarCancelacion, enviarPrueba, FichaAlertasConfig, DIAS_AGREGAR_DEFAULT };

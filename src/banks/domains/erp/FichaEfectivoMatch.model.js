@@ -60,7 +60,11 @@ const fichaEfectivoMatchSchema = new mongoose.Schema({
     default: null,
   },
   confirmadoEn: { type: Date, default: null },
-  movementIdConfirmado: { type: mongoose.Schema.Types.ObjectId, ref: 'BankMovement', default: null },
+  // Array (no un solo ObjectId) — AJUSTE 2026-12-17 (pedido explícito del usuario, caso real:
+  // una ficha depositada en 2+ exhibiciones porque no entraba en una sola boleta) — ver
+  // MAX_COMBINACION en ficha-efectivo-transferencia-match.service.js. Mismo patrón que
+  // CajaTransferencia.movementIdsConfirmados.
+  movementIdsConfirmados: [{ type: mongoose.Schema.Types.ObjectId, ref: 'BankMovement' }],
 
   // Trazabilidad del descarte manual.
   descartadoManualmentePor: {

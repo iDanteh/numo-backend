@@ -2,25 +2,36 @@
 
 // ficha-efectivo-transferencia-match.service.js — reemplazo de caja-transferencia-match.service.js
 // (2026-12-17, roadmap avisado por el usuario: deprecar "Transferencias entre cajas" en favor
-// de sugerencias basadas en Fichas de efectivo). Mismo algoritmo EXACTO que el original: candidato
-// = BankMovement "Depósito en efectivo" (categoria normalizada), sin erpLinks, status !==
-// 'identificado', monto exacto (tolerancia ERP_TOLERANCE) dentro de una ventana de días alrededor
-// de una fecha ancla. Ahí donde el original anclaba en CajaTransferencia.fechaRecepcion y
-// matcheaba contra CajaTransferencia.monto, acá se ancla en FichaEfectivoMatch.fechaFin y
-// se matchea contra FichaEfectivoMatch.importe (totales.totalEntregar de la ficha). Deliberadamente 1:1 exacto, SIN
-// combinaciones de 2+ movimientos (mismo criterio que el original, ver su comentario del
-// 2026-09-08: con suficientes movimientos elegibles, las coincidencias de suma son inevitables
-// y no tienen ninguna señal real de correlación).
+// de sugerencias basadas en Fichas de efectivo). Candidato = BankMovement "Depósito en efectivo"
+// (categoria normalizada), sin erpLinks, status !== 'identificado', dentro de una ventana de
+// días desde fechaFin de la ficha. Ahí donde el original anclaba en CajaTransferencia.fechaRecepcion
+// y matcheaba contra CajaTransferencia.monto, acá se ancla en FichaEfectivoMatch.fechaFin y
+// se matchea contra FichaEfectivoMatch.importe (totales.totalEntregar de la ficha).
 //
 // Ventana de días: clave de Configuraciones Globales PROPIA (sección 'bancos'), deliberadamente
 // NO la misma que TRANSFERENCIAS_DATE_WINDOW_DAYS (transferencias de caja) ni la del motor de
 // coincidencia ERP↔CxC — son procesos conceptualmente distintos, acoplarlas haría que ajustar
 // uno afecte a los otros sin querer (mismo criterio que el original).
 //
-// CORRECCIÓN 2026-12-17 (bug real reportado por el usuario): este archivo NO necesitó cambios
-// de lógica — ya era genérico contra `match.importe`/`match.fechaFin`/`match.fichaEfectivoId`.
-// El fix real fue en FichaEfectivoMatch.model.js y su sync (1 match por ficha, no por banco;
-// importe = totales.totalEntregar, nunca bancos[].importe que nunca se llena).
+// AJUSTE 2026-12-17 #1 (pedido explícito del usuario): fechaFin de una Ficha de efectivo es
+// SIEMPRE anterior al depósito real (se cierra el periodo primero, el efectivo se deposita
+// después) — a diferencia de caja-transferencia-match.service.js (que SÍ necesitaba ±ventana,
+// porque fechaRecepcion de Kore podía caer antes o después del depósito real), acá la ventana
+// es SOLO hacia adelante: [fechaFin, fechaFin + ventanaDias].
+//
+// AJUSTE 2026-12-17 #2 (pedido explícito del usuario, caso real: una ficha de $395,475.00 se
+// depositó en 2 exhibiciones, $350,475.00 + $45,000.00, porque no entraba en una sola boleta de
+// depósito): a diferencia de caja-transferencia-match.service.js y de la política 1:1 original
+// de este mismo archivo (2026-09-08: "con suficientes movimientos elegibles, las coincidencias
+// de suma son inevitables y no tienen ninguna señal real de correlación"), ACÁ síse buscan
+// combinaciones de 2 o 3 depósitos elegibles cuya suma calce con el importe de la ficha. El
+// riesgo de falsos positivos que motivó la política 1:1 original era sobre TODOS los
+// movimientos "Depósito en efectivo" del banco sin acotar; acá el pool ya viene muy acotado
+// (ventana corta, solo hacia adelante, por banco de la MISMA ficha) — el riesgo real de una
+// coincidencia de suma espuria es bajo, y el beneficio (cubrir el caso real de depósito
+// partido en 2+ exhibiciones) lo justifica. Tope MAX_COMBINACION=3: una ficha partida en más
+// de 3 depósitos es un caso no visto en la práctica: pedirlo requeriría ampliar este tope.
+const MAX_COMBINACION = 3;
 
 const BankMovement = require('../banks/BankMovement.model');
 const { ERP_TOLERANCE } = require('../banks/bank.service');
@@ -68,12 +79,43 @@ function esCategoriaDepositoEfectivo(categoria) {
   return _normalizarCategoria(categoria) === CATEGORIA_DEPOSITO_EFECTIVO;
 }
 
+// Busca combinaciones de 2 y 3 elegibles (ver AJUSTE #2 arriba) cuya suma calce con `importe`.
+// Fuerza bruta O(n²)/O(n³) deliberada — simple de auditar, y el pool que recibe ya está acotado
+// (ventana corta + 1 ficha a la vez), nunca el universo completo de depósitos del banco.
+function _combinacionesSumando(elegibles, importe) {
+  const resultados = [];
+  const n = elegibles.length;
+
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const suma2 = (elegibles[i].deposito ?? 0) + (elegibles[j].deposito ?? 0);
+      if (_montosIguales(suma2, importe)) resultados.push([elegibles[i], elegibles[j]]);
+
+      if (MAX_COMBINACION < 3) continue;
+      for (let k = j + 1; k < n; k++) {
+        const suma3 = suma2 + (elegibles[k].deposito ?? 0);
+        if (_montosIguales(suma3, importe)) resultados.push([elegibles[i], elegibles[j], elegibles[k]]);
+      }
+    }
+  }
+  return resultados;
+}
+
+// A partir del pool ya filtrado por categoría+ventana de UNA ficha, arma la lista completa de
+// grupos candidatos: primero los matches 1:1 exactos (cada uno su propio grupo, igual que
+// siempre), después las combinaciones de 2-3 que suman el importe (ver AJUSTE #2).
+function _armarGrupos(elegibles, importe) {
+  const individuales = elegibles.filter(m => _montosIguales(m.deposito, importe)).map(m => [m]);
+  const combinados = _combinacionesSumando(elegibles, importe);
+  return [...individuales, ...combinados];
+}
+
 async function buscarCandidatos(match) {
   if (!match.fechaFin) return [];
 
   const ventanaDias = await _ventanaDias();
+  // AJUSTE #1: solo hacia adelante — fechaFin siempre es anterior al depósito real.
   const desde = new Date(match.fechaFin);
-  desde.setDate(desde.getDate() - ventanaDias);
   const hasta = new Date(match.fechaFin);
   hasta.setDate(hasta.getDate() + ventanaDias);
 
@@ -84,8 +126,7 @@ async function buscarCandidatos(match) {
   }).lean();
   const candidatos = elegibles.filter(m => _normalizarCategoria(m.categoria) === CATEGORIA_DEPOSITO_EFECTIVO);
 
-  const coincidencias = candidatos.filter(m => _montosIguales(m.deposito, match.importe));
-  return coincidencias.map(m => [m]);
+  return _armarGrupos(candidatos, match.importe);
 }
 
 // Versión batch (mismo motivo que el original: 1 sola query cubriendo la unión de todas las
@@ -107,8 +148,9 @@ async function buscarCandidatosBatch(matches) {
   const ventanaDias = await _ventanaDias();
   const msVentana = ventanaDias * 24 * 60 * 60 * 1000;
 
+  // AJUSTE #1: unión de ventanas SOLO hacia adelante — [min(fechaFin), max(fechaFin)+ventana].
   const fechasMs = accionables.map(m => new Date(m.fechaFin).getTime());
-  const desdeGlobal = new Date(Math.min(...fechasMs) - msVentana);
+  const desdeGlobal = new Date(Math.min(...fechasMs));
   const hastaGlobal = new Date(Math.max(...fechasMs) + msVentana);
 
   const elegibles = await BankMovement.find({
@@ -119,13 +161,13 @@ async function buscarCandidatosBatch(matches) {
   const pool = elegibles.filter(m => _normalizarCategoria(m.categoria) === CATEGORIA_DEPOSITO_EFECTIVO);
 
   for (const m of accionables) {
-    const desde = new Date(new Date(m.fechaFin).getTime() - msVentana);
-    const hasta = new Date(new Date(m.fechaFin).getTime() + msVentana);
-    const coincidencias = pool.filter(mov => {
-      const fechaMov = new Date(mov.fecha);
-      return fechaMov >= desde && fechaMov <= hasta && _montosIguales(mov.deposito, m.importe);
+    const desde = new Date(m.fechaFin).getTime();
+    const hasta = desde + msVentana;
+    const enVentana = pool.filter(mov => {
+      const fechaMs = new Date(mov.fecha).getTime();
+      return fechaMs >= desde && fechaMs <= hasta;
     });
-    resultado.set(String(m._id), coincidencias.map(mov => [mov]));
+    resultado.set(String(m._id), _armarGrupos(enVentana, m.importe));
   }
   return resultado;
 }
@@ -137,4 +179,5 @@ module.exports = {
   _ventanaDias,
   _normalizarCategoria,
   VENTANA_DEFAULT_DIAS,
+  MAX_COMBINACION,
 };

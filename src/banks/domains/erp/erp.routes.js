@@ -559,8 +559,8 @@ router.get('/fichas-efectivo-transferencias/bandeja', authenticate, permit(PERMI
 // POST /api/erp/fichas-efectivo-transferencias/:id/confirmar — confirma un match sugerido
 // contra el BankMovement elegido por el usuario. Re-valida elegibilidad y monto server-side.
 router.post('/fichas-efectivo-transferencias/:id/confirmar', authenticate, permit(PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA), asyncHandler(async (req, res) => {
-  const { movementId } = req.body;
-  const resultado = await confirmarMatchFichaEfectivoTransferencia(req.params.id, movementId, req.user);
+  const { movementIds } = req.body;
+  const resultado = await confirmarMatchFichaEfectivoTransferencia(req.params.id, movementIds, req.user);
   res.json(resultado);
 }));
 

@@ -4,6 +4,12 @@
 // caja-transferencia-confirm.service.test.js: confirmarMatch() re-valida elegibilidad
 // server-side, reusa setErpIds() con un erpId sintético FICHA-<fichaEfectivoId>
 // y origen:'ficha-efectivo-transferencia', y deja rastro en el match.
+//
+// AJUSTE 2026-12-17 (pedido explícito del usuario, caso real: una ficha depositada en 2
+// exhibiciones): acepta 1 a MAX_COMBINACION movementIds, mismo patrón que
+// caja-transferencia-confirm.service.test.js (1 o 2). ficha-efectivo-transferencia-match.service
+// NO se mockea — esCategoriaDepositoEfectivo/MAX_COMBINACION son puros/sin I/O, mismo criterio
+// que el test original con caja-transferencia-match.service.
 jest.mock('../banks/BankMovement.model');
 jest.mock('./FichaEfectivoMatch.model');
 jest.mock('../../shared/socket', () => ({ emitToBanco: jest.fn(), emitToAll: jest.fn() }));
@@ -29,6 +35,7 @@ const BankMovement = require('../banks/BankMovement.model');
 const FichaEfectivoMatch = require('./FichaEfectivoMatch.model');
 const { emitToBanco, emitToAll } = require('../../shared/socket');
 const { setErpIds } = require('../banks/bank.service');
+const { MAX_COMBINACION } = require('./ficha-efectivo-transferencia-match.service');
 const { confirmarMatch } = require('./ficha-efectivo-transferencia-confirm.service');
 
 const USER = { _id: 'user-1', nombre: 'Ana', role: 'contabilidad' };
@@ -41,10 +48,6 @@ function fakeMatch(overrides = {}) {
   };
 }
 
-function fakeMovimiento(overrides = {}) {
-  return { _id: 'mov-1', categoria: 'Depósito en efectivo', deposito: 1500, erpLinks: [], banco: 'bbva', ...overrides };
-}
-
 beforeEach(() => {
   jest.clearAllMocks();
   mongoose.connection.startSession.mockResolvedValue(mockSession);
@@ -53,86 +56,131 @@ beforeEach(() => {
 
 test('match inexistente: NotFoundError', async () => {
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(null);
-  await expect(confirmarMatch('m-1', 'mov-1', USER)).rejects.toThrow('Match de Ficha de efectivo');
+  await expect(confirmarMatch('m-1', ['mov-1'], USER)).rejects.toThrow('Match de Ficha de efectivo');
 });
 
 test('match ya no está pendiente: ConflictError', async () => {
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch({ estatusMatch: 'matcheada' }));
-  await expect(confirmarMatch('m-1', 'mov-1', USER)).rejects.toThrow(/ya no está pendiente/);
+  await expect(confirmarMatch('m-1', ['mov-1'], USER)).rejects.toThrow(/ya no está pendiente/);
 });
 
-test('sin movementId: BadRequestError', async () => {
-  await expect(confirmarMatch('m-1', null, USER)).rejects.toThrow('Se requiere movementId');
-});
-
-test('movimiento no existe: NotFoundError', async () => {
+test(`movementIds vacío o con más de ${MAX_COMBINACION}: BadRequestError`, async () => {
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch());
-  BankMovement.findById = jest.fn().mockResolvedValue(null);
-  await expect(confirmarMatch('m-1', 'mov-1', USER)).rejects.toThrow('Movimiento bancario');
+  await expect(confirmarMatch('m-1', [], USER)).rejects.toThrow(`Se requiere de 1 a ${MAX_COMBINACION} movementIds`);
+  await expect(confirmarMatch('m-1', ['a', 'b', 'c', 'd'], USER)).rejects.toThrow(`Se requiere de 1 a ${MAX_COMBINACION} movementIds`);
 });
 
-test('movimiento no es Depósito en efectivo: ConflictError', async () => {
+test('algún movementId no existe: NotFoundError', async () => {
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch());
-  BankMovement.findById = jest.fn().mockResolvedValue(fakeMovimiento({ categoria: 'Otra categoria' }));
-  await expect(confirmarMatch('m-1', 'mov-1', USER)).rejects.toThrow(/no es Depósito en efectivo/);
+  BankMovement.find = jest.fn().mockResolvedValue([{ _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 1500 }]);
+  await expect(confirmarMatch('m-1', ['mov-1', 'mov-2'], USER)).rejects.toThrow('Uno o más movimientos bancarios');
 });
 
-test('movimiento ya tiene erpLinks: ConflictError', async () => {
+test('acepta la categoría sin importar mayúsculas/acentos (mismo criterio que buscarCandidatos)', async () => {
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch());
-  BankMovement.findById = jest.fn().mockResolvedValue(fakeMovimiento({ erpLinks: [{ erpId: 'x' }] }));
-  await expect(confirmarMatch('m-1', 'mov-1', USER)).rejects.toThrow(/ya tiene un ID ERP vinculado/);
+  FichaEfectivoMatch.updateOne = jest.fn().mockResolvedValue({});
+  BankMovement.find = jest.fn().mockResolvedValue([
+    { _id: 'mov-1', categoria: 'DEPOSITO EN EFECTIVO', erpLinks: [], deposito: 1500 },
+  ]);
+  setErpIds.mockResolvedValue({ _id: 'mov-1', banco: 'BBVA' });
+
+  await expect(confirmarMatch('m-1', ['mov-1'], USER)).resolves.toBeDefined();
+  expect(setErpIds).toHaveBeenCalledTimes(1);
 });
 
-test('el monto no coincide con el importe del banco en la ficha: ConflictError', async () => {
+test('movimiento con categoria distinta a Depósito en efectivo: ConflictError', async () => {
+  FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch());
+  BankMovement.find = jest.fn().mockResolvedValue([{ _id: 'mov-1', categoria: 'Otro', erpLinks: [], deposito: 1500 }]);
+  await expect(confirmarMatch('m-1', ['mov-1'], USER)).rejects.toThrow(/no es Depósito en efectivo/);
+});
+
+test('movimiento que YA tiene erpLinks (otro usuario lo tomó primero): ConflictError', async () => {
+  FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch());
+  BankMovement.find = jest.fn().mockResolvedValue([
+    { _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [{ erpId: 'CXC-1' }], deposito: 1500 },
+  ]);
+  await expect(confirmarMatch('m-1', ['mov-1'], USER)).rejects.toThrow(/ya tiene un ID ERP vinculado/);
+});
+
+test('suma de montos no coincide con el importe de la ficha: ConflictError', async () => {
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch({ importe: 1500 }));
-  BankMovement.findById = jest.fn().mockResolvedValue(fakeMovimiento({ deposito: 900 }));
-  await expect(confirmarMatch('m-1', 'mov-1', USER)).rejects.toThrow(/no coincide con el importe/);
+  BankMovement.find = jest.fn().mockResolvedValue([
+    { _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 999 },
+  ]);
+  await expect(confirmarMatch('m-1', ['mov-1'], USER)).rejects.toThrow(/no coincide con el importe/);
 });
 
-test('confirmación exitosa: setErpIds con erpId sintético FICHA-<fichaEfectivoId> y origen correcto', async () => {
+test('match 1:1 válido: llama setErpIds con erpId sintético FICHA-<fichaEfectivoId> y origen correcto', async () => {
   const match = fakeMatch();
-  const movimiento = fakeMovimiento();
   FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(match);
   FichaEfectivoMatch.updateOne = jest.fn().mockResolvedValue({});
-  BankMovement.findById = jest.fn().mockResolvedValue(movimiento);
-  setErpIds.mockResolvedValue({ ...movimiento, status: 'identificado' });
+  BankMovement.find = jest.fn().mockResolvedValue([
+    { _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 1500, banco: 'bbva' },
+  ]);
+  const updatedMov = { _id: 'mov-1', banco: 'bbva', erpLinks: [{ erpId: 'FICHA-f-1' }] };
+  setErpIds.mockResolvedValue(updatedMov);
 
-  const res = await confirmarMatch('m-1', 'mov-1', USER);
+  const res = await confirmarMatch('m-1', ['mov-1'], USER);
 
-  expect(setErpIds).toHaveBeenCalledWith('mov-1', [expect.objectContaining({
-    erpId: 'FICHA-f-1',
-    origen: 'ficha-efectivo-transferencia',
-    saldoPagadoTotal: 1500,
-    saldoPagado: 1500,
-    total: 1500,
-  })], USER, expect.objectContaining({ session: mockSession }));
+  expect(setErpIds).toHaveBeenCalledTimes(1);
+  const [movId, links, user, opts] = setErpIds.mock.calls[0];
+  expect(movId).toBe('mov-1');
+  expect(links).toEqual([{
+    erpId: 'FICHA-f-1', origen: 'ficha-efectivo-transferencia',
+    saldoPagadoTotal: 1500, saldoPagado: 1500, total: 1500,
+  }]);
+  expect(user).toBe(USER);
+  expect(opts.session).toBe(mockSession);
 
   expect(FichaEfectivoMatch.updateOne).toHaveBeenCalledWith(
     { _id: 'm-1' },
     { $set: expect.objectContaining({
       estatusMatch: 'matcheada',
       confirmadoPor: { userId: 'user-1', nombre: 'Ana' },
-      confirmadoEn: expect.any(Date),
-      movementIdConfirmado: 'mov-1',
+      movementIdsConfirmados: ['mov-1'],
     }) },
     { session: mockSession },
   );
-
-  expect(res.match.estatusMatch).toBe('matcheada');
-  expect(emitToBanco).toHaveBeenCalledWith('bbva', 'bank:movement:updated', expect.any(Object));
+  expect(mockSession.commitTransaction).toHaveBeenCalled();
+  expect(emitToBanco).toHaveBeenCalledWith('bbva', 'bank:movement:updated', updatedMov);
   expect(emitToAll).toHaveBeenCalledWith('bank:ficha-pendiente:changed', { movementId: 'mov-1' });
+  expect(res.match.estatusMatch).toBe('matcheada');
+  expect(res.movimientos).toEqual([updatedMov]);
+});
+
+test('match con split real (2 depósitos): llama setErpIds una vez por movimiento, cada uno con SU propio deposito', async () => {
+  FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch({ importe: 395475 }));
+  FichaEfectivoMatch.updateOne = jest.fn().mockResolvedValue({});
+  BankMovement.find = jest.fn().mockResolvedValue([
+    { _id: 'mov-a', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 350475 },
+    { _id: 'mov-b', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 45000 },
+  ]);
+  setErpIds
+    .mockResolvedValueOnce({ _id: 'mov-a', banco: 'BBVA' })
+    .mockResolvedValueOnce({ _id: 'mov-b', banco: 'Banamex' });
+
+  const res = await confirmarMatch('m-1', ['mov-a', 'mov-b'], USER);
+
+  expect(setErpIds).toHaveBeenCalledTimes(2);
+  expect(setErpIds.mock.calls[0][1][0]).toMatchObject({ saldoPagadoTotal: 350475, total: 350475 });
+  expect(setErpIds.mock.calls[1][1][0]).toMatchObject({ saldoPagadoTotal: 45000, total: 45000 });
+  // Split: un evento cross-banco POR CADA movimiento actualizado, no uno solo.
+  expect(emitToAll).toHaveBeenCalledTimes(2);
+  expect(emitToAll).toHaveBeenCalledWith('bank:ficha-pendiente:changed', { movementId: 'mov-a' });
+  expect(emitToAll).toHaveBeenCalledWith('bank:ficha-pendiente:changed', { movementId: 'mov-b' });
+  expect(res.movimientos).toEqual([{ _id: 'mov-a', banco: 'BBVA' }, { _id: 'mov-b', banco: 'Banamex' }]);
 });
 
 test('Mongo standalone (sin transacciones): cae al fallback sin session', async () => {
-  const match = fakeMatch();
-  const movimiento = fakeMovimiento();
-  FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(match);
+  FichaEfectivoMatch.findById = jest.fn().mockResolvedValue(fakeMatch());
   FichaEfectivoMatch.updateOne = jest.fn().mockResolvedValue({});
-  BankMovement.findById = jest.fn().mockResolvedValue(movimiento);
+  BankMovement.find = jest.fn().mockResolvedValue([
+    { _id: 'mov-1', categoria: 'Depósito en efectivo', erpLinks: [], deposito: 1500 },
+  ]);
   mongoose.connection.startSession.mockRejectedValue(Object.assign(new Error('Transaction numbers are only allowed on a replica set'), { code: 20 }));
-  setErpIds.mockResolvedValue({ ...movimiento, status: 'identificado' });
+  setErpIds.mockResolvedValue({ _id: 'mov-1', banco: 'BBVA', status: 'identificado' });
 
-  const res = await confirmarMatch('m-1', 'mov-1', USER);
+  const res = await confirmarMatch('m-1', ['mov-1'], USER);
 
   expect(setErpIds).toHaveBeenCalledWith('mov-1', expect.any(Array), USER, expect.objectContaining({ session: null }));
   expect(res.match.estatusMatch).toBe('matcheada');

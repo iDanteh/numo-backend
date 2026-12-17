@@ -366,8 +366,17 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
       return !(p.facturada && _esPpd(i));
     }).map(p => _claveRem(p.remision)));
     if (conSaldo.size) {
+      // 2026-12-17: no se vuelve a pedir si la memoria ya trae el movimiento de cada cobro,
+      // consultado después de él (el saldo que dejó ese cobro ya no cambia).
+      const cobrosDe = new Map();
+      for (const p of pendientes) if (p.remision && p.cobro) {
+        const k = _claveRem(p.remision);
+        if (!cobrosDe.has(k)) cobrosDe.set(k, []);
+        cobrosDe.get(k).push(p.cobro);
+      }
       const { info: frescas } = await infoRemisiones({
-        rfc, remisiones: remisiones.filter(r => conSaldo.has(`${r.serie}|${r.folio}`)), necesitaSaldo: () => true,
+        rfc, remisiones: remisiones.filter(r => conSaldo.has(`${r.serie}|${r.folio}`)),
+        necesitaSaldo: (k, g) => !_saldoDeCobrosGuardado(g, cobrosDe.get(k)),
       });
       for (const [k, v] of frescas) info.set(k, v);
     }
@@ -599,6 +608,14 @@ function _devolucionDelCobro(abonos, cobro, hasta = null) {
 }
 
 /** Instante real del timbrado de cada factura vigente: Map 'SERIE-FOLIO' → Date. */
+/** La memoria de la remisión ya sirve: trae la BN, o se consultó 1 h o más después del timbrado. */
+function _movimientosAlDia(guardada, timbradoEl) {
+  if (!guardada || !Array.isArray(guardada.abonos)) return false;
+  if (guardada.abonos.some(_esBn)) return true;
+  if (!timbradoEl || !guardada.consultadoEn) return false;
+  return new Date(guardada.consultadoEn).getTime() >= new Date(timbradoEl).getTime() + 3600000;
+}
+
 async function _timbradoDeFacturas(rfc, facturas) {
   const pares = [...new Set(facturas)].map(f => { const i = f.indexOf('-'); return { serie: f.slice(0, i), folio: f.slice(i + 1) }; });
   const mapa = new Map();
@@ -690,9 +707,13 @@ async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, caja,
   const conGlobal = filas.filter(d => d.remision && d.factura && globales.has(d.factura));
   if (!conGlobal.length) return;
   const remisiones = conGlobal.map(d => { const i = d.remision.indexOf('-'); return { serie: d.remision.slice(0, i), folio: d.remision.slice(i + 1), fechaCreacion: d._fechaCreacion }; });
-  // Movimientos frescos salvo que la memoria ya traiga la BN (se aplica una vez, al timbrar).
-  const { info } = await infoRemisiones({ rfc, remisiones, necesitaSaldo: (k, g) => !(g?.abonos ?? []).some(_esBn) });
   const timbrado = await _timbradoDeFacturas(rfc, conGlobal.map(d => d.factura));
+  // Movimientos frescos salvo que la memoria ya traiga la BN (se aplica una vez, al timbrar) o
+  // que ya se hayan consultado a Kore DESPUÉS del timbrado de su global (+1 h): lo que se usa
+  // (BN y devoluciones hasta el timbrado) ya no cambia. 2026-12-17 (pedido del usuario): generar
+  // la ficha tardaba ~110 s en CEDIS por volver a preguntar ~100 remisiones cada vez (429 de Kore).
+  const globalDe = new Map(conGlobal.map(d => [_claveRem(d.remision), d.factura]));
+  const { info } = await infoRemisiones({ rfc, remisiones, necesitaSaldo: (k, g) => !_movimientosAlDia(g, timbrado.get(globalDe.get(k))) });
   let sinMovimientos = 0;
   const sinUbicar = [];
   for (const d of conGlobal) {
@@ -854,6 +875,16 @@ function _sumar(montos, detalle, mov) {
  * cobro y, si Kore aplicó justo después un ajuste sin dinero (bonificación
  * BON/BN), el que dejó ese ajuste. Sin el movimiento, el saldo actual.
  */
+/** La memoria ya trae el movimiento de cada cobro y se consultó después de ellos (+ ventana de ajuste). */
+function _saldoDeCobrosGuardado(guardada, cobros) {
+  if (!guardada || !Array.isArray(guardada.abonos) || !guardada.consultadoEn || !cobros?.length) return false;
+  const consultado = new Date(guardada.consultadoEn).getTime();
+  return cobros.every(cobro => {
+    const m = guardada.abonos.find(x => _serie(x.movimiento) === _serie(cobro));
+    return !!m && !isNaN(new Date(m.fecha).getTime()) && consultado >= new Date(m.fecha).getTime() + 10 * 60000;
+  });
+}
+
 function _saldoDespuesDe(info, cobro) {
   const movs = Array.isArray(info?.abonos) ? info.abonos : [];
   const i = movs.findIndex(m => _serie(m.movimiento) === _serie(cobro));
@@ -1389,4 +1420,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

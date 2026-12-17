@@ -51,7 +51,7 @@ test('correo con quitadas (motivo y usuario) y agregadas; respeta los avisos apa
   expect(c2.html).toContain('$1,000.00');
   expect(c2.html).toContain('Total de la ficha guardada');
   expect(c2.html).toContain('$950.00');
-  expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · quitó 1 venta ($100.00) y agregó 1 venta ($50.00)');
+  expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · retiró 1 venta ($100.00) y agregó 1 venta ($50.00)');
   expect(c.html).toContain('Ana');
   expect(c.html).toContain('SIN EFECTIVO');
   expect(c.html).toContain('JUAN &lt;X&gt;');

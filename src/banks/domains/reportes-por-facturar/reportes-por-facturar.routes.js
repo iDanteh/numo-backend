@@ -200,10 +200,10 @@ router.post('/fichas/alertas-config/vista-previa', authenticate, asyncHandler(as
 
 // GET /api/reportes-por-facturar/fichas/guardadas?rfc=&centroCostoId=&q= (q = folio de ficha, remisión o factura / global)
 router.get('/fichas/guardadas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
-  const { rfc, centroCostoId, q } = req.query;
+  const { rfc, centroCostoId, q, estado } = req.query;
   const permitidas = centroCostoId ? await _exigirSucursal(req, centroCostoId) : await _sucursalesPermitidas(req);
   const centroCostoIds = permitidas ? [...permitidas] : null;
-  res.json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.listar({ rfc, centroCostoId, centroCostoIds, q })));
+  res.json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.listar({ rfc, centroCostoId, centroCostoIds, q, estado })));
 }));
 
 // GET /api/reportes-por-facturar/fichas/guardadas/:id?rfc=

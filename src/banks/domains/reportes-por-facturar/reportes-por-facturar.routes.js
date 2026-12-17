@@ -229,6 +229,15 @@ router.get('/fichas/guardadas/:id', authenticate, permit(PERM_FICHAS), asyncHand
   res.json(await _sinAnexoSiNoPuede(req, ficha));
 }));
 
+// GET /fichas/guardadas/:id/ventas-deposito?rfc= (2026-12-17): solo las ventas que suman a lo que se
+// deposita (para que Bancos asocie la ficha con el depósito).
+router.get('/fichas/guardadas/:id/ventas-deposito', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  const r = await fichasGuardadas.obtenerVentasDeposito({ rfc: req.query.rfc, id: req.params.id });
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.has(Number(r.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
+  res.json(r);
+}));
+
 // Anexo › Actualizar (2026-11-06): ¿las ventas sin factura ya se facturaron? Solo quien ve el anexo.
 // POST /api/reportes-por-facturar/fichas/anexo/actualizar { rfc, centroCostoId, detalle } — ficha generada sin guardar
 router.post('/fichas/anexo/actualizar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {

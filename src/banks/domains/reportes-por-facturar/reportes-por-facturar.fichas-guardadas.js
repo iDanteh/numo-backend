@@ -90,7 +90,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin }, user) {
     bancos, sucursalBanco: null,
     denominaciones: [], totalContado: null, diferencia: null,
     totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
-    retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo,
+    retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo, salidasInformativas: !!ficha.salidasInformativas,
     creadoPor: _usuario(user),
       });
     } catch (err) {
@@ -181,7 +181,7 @@ async function actualizar({ rfc, id }, user) {
         sucursal: ficha.sucursal ?? actual.sucursal, series: ficha.series,
         cajas: ficha.cortes.map(c => `${c.serie}|${c.dia}`),
         totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
-        retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo,
+        retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo, salidasInformativas: !!ficha.salidasInformativas,
         actualizadaEn: ahora, actualizadaPor: por,
       },
       $push: { actualizaciones: { en: ahora, por, totalAntes: actual.totales?.totalEntregar ?? null, totalDespues: ficha.totales?.totalEntregar ?? null } },

@@ -106,3 +106,17 @@ test('vista previa solo para el administrador y sin enviar', async () => {
   expect(v.html).toContain('Adiós 12006');
   expect(email.enviarCorreo).not.toHaveBeenCalled();
 });
+
+test('correos de bloqueo y desbloqueo (fuera de plazo)', () => {
+  const config = { correos: ['a@x.mx'], notificarBloqueo: true, notificarDesbloqueo: true };
+  const ventas = [{ dia: '2026-11-10', remision: 'A0-1', importe: 100, fichaQuitaFolio: 11890, diasVencida: 7, motivo: 'no llegó' }];
+  const b = alertas.armarCorreoBloqueo({ config, sucursal: 'CEDIS', ventas, desde: '2026-11-17' });
+  expect(b.subject).toBe('Fichas bloqueadas · CEDIS · 1 venta fuera de plazo ($100.00)');
+  expect(b.html).toContain('Se bloquearon las fichas de CEDIS');
+  expect(b.html).toContain('17/11/26');
+  const d = alertas.armarCorreoDesbloqueo({ config, sucursal: 'CEDIS', ventas, motivo: 'INCAPACIDAD', usuario: 'Ana', siguenBloqueadas: 2 });
+  expect(d.subject).toBe('Fichas desbloqueadas · CEDIS · autorizó 1 venta fuera de plazo ($100.00)');
+  expect(d.html).toContain('INCAPACIDAD');
+  expect(d.html).toContain('sigue bloqueada');
+  expect(alertas.armarCorreoBloqueo({ config: { ...config, notificarBloqueo: false }, sucursal: 'CEDIS', ventas })).toBeNull();
+});

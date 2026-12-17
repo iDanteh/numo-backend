@@ -35,6 +35,13 @@ async function precalcularFichasDeAyer({ dia = _ayerMx() } = {}) {
 }
 
 cron.schedule('30 4 * * *', async () => {
+  // Fuera de plazo (2026-12-17): de madrugada se avisan por correo las sucursales que se bloquearon.
+  try {
+    const n = await require('../domains/reportes-por-facturar/reportes-por-facturar.fichas-fuera-plazo').avisarBloqueosNuevos();
+    if (n) console.log(`[CronFichasPrecalculo] Avisos de bloqueo (fuera de plazo): ${n}`);
+  } catch (err) {
+    console.error(`[CronFichasPrecalculo] Aviso de bloqueo: ${err.message}`);
+  }
   try {
     const r = await precalcularFichasDeAyer();
     console.log(`[CronFichasPrecalculo] ${r.dia}: ${r.sucursales.map(s => `${s.sucursal} ${s.error ? `error (${s.error})` : `${s.segundos}s`}`).join(', ')}`);

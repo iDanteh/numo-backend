@@ -591,6 +591,7 @@ test('calcularFicha: dotaciones de caja del día son informativas (no cambian el
   erp.obtenerDesglosesSalidasCajaPorAlmacen.mockResolvedValue([]);
   CFDI.find.mockReturnValue(lean([]));
   const r = await fichas.calcularFicha({ rfc: 'X', centroCostoId: 3, fechaInicio: '2026-11-01', fechaFin: '2026-11-01' });
-  expect(r.totales).toMatchObject({ miscelaneaEfectivo: 50, totalEntregar: 50, dotacionFondo: 2000, dotacionGastos: 1160, dotacionViaticos: 0, regresoFondo: 0 });
-  expect(r.detalle.find(d => d.concepto === 'dotacionGastos')).toMatchObject({ importe: 1160, cliente: 'PAGO DE GASTOS, aut' });
+  // La de A0 → C0 (otra sucursal) no cuenta: solo entre cajas de la propia sucursal (2026-12-17).
+  expect(r.totales).toMatchObject({ miscelaneaEfectivo: 50, totalEntregar: 50, dotacionFondo: 2000, dotacionGastos: 0, dotacionViaticos: 0, regresoFondo: 0 });
+  expect(r.detalle.find(d => d.concepto === 'dotacionFondo')).toMatchObject({ importe: 2000, cliente: 'FONDO, dotación por traslado' });
 });

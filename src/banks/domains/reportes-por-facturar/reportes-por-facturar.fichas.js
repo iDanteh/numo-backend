@@ -79,7 +79,16 @@ const ENTRADAS = ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectiv
 // los grandes salen del efectivo acumulado de días anteriores (CEDIS 20-nov RET-261113428 $278,200
 // a las 09:59). Va como informativo y en el anexo.
 // pagoGastos (PG) y pagoViaticos (PV): efectivo que sale de la caja — restan (2026-11-26, decisión del usuario).
+// 2026-12-17 (pedido del usuario: "no restes nada y solo pon una leyenda"): las salidas YA NO RESTAN del
+// total a entregar; salen como leyenda informativa ("los gastos del día fueron…"). Fichas guardadas antes
+// (sin `salidasInformativas`) conservan su total, que sí las restaba.
 const SALIDAS = ['devoluciones', 'pagoGastos', 'pagoViaticos', 'faltante'];
+// Dotaciones de caja (2026-12-17, pedido del usuario, "solo es informativo"): transferencias entre cajas de
+// Kore (/transferencias/reportes/buscar) que tocan una caja de la serie ese día. dotacionFondo = fondo al
+// abrir caja ("dotación por traslado"); regresoFondo = el fondo que regresa a gerencia ("RETIRO POR
+// DOTACION"); dotacionGastos = reposición / pago de gastos (CAJA GENERAL CP → sucursal); dotacionViaticos =
+// transferencias por viáticos. Nunca suman ni restan.
+const DOTACIONES = ['dotacionFondo', 'regresoFondo', 'dotacionGastos', 'dotacionViaticos'];
 // bonificacionGlobal (2026-11-26): BN de las globales — lo cobrado que no se factura ni se deposita.
 // saldoFavorDevolucion (2026-11-27): devolución sobre un pago en efectivo antes de timbrar la global
 // que quedó como saldo a favor del cliente — el dinero sigue en la caja pero no está facturado.
@@ -103,7 +112,7 @@ const INFORMATIVOS = ['retiroEfectivo', 'depositoEfectivo', 'saldoFavor', 'bonif
   // contadoFacturadoEfectivo (2026-11-30, pedido del usuario: hoja CONTADO FACTURADO de su Excel, CEDIS
   // 21-nov 14,276.76 = CID PACHECO A0-261103464 + MATEOS SANCHEZ A0-261100733): efectivo cobrado ese día
   // en la caja con FACTURA INDIVIDUAL (no global); "Mostrador Kore - Efectivo" solo cuenta globales.
-  'contadoFacturadoEfectivo'];
+  'contadoFacturadoEfectivo', ...DOTACIONES];
 // Efectivo de consignación SIN factura (2026-11-25): no suma al total; va al final del anexo.
 // cobroOtraSucursalSinFactura (2026-11-26, pedido del usuario; Atzompa E0-261102072 cobrada en
 // CEDIS 24-nov sin factura): no suma hasta que se facture; ese día suma en ESTA caja.
@@ -216,9 +225,14 @@ async function listarGlobales({ rfc, centroCostoId, fechaInicio, fechaFin }) {
  * cada cobro / salida que lo forma (2026-11-05: el usuario quiere el rastro
  * venta → factura / global → ficha).
  */
-async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJuntas = [], asegurarRecientes = async () => {} }) {
+async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJuntas = [], asegurarRecientes = async () => {}, transferencias = [] }) {
   const juntas = new Set(seriesJuntas.map(_serie));
-  const propias = new Set(seriesSucursal.map(_serie));
+  // 2026-12-17 (pedido del usuario: "las I0 cuando se haga la ficha de CEDIS no entren como cobro de otra
+  // sucursal"): la sucursal JUNTA (PROMOTORIA I0 en CEDIS) es propia — su efectivo va en efectivo facturado,
+  // consignación, cobranza… como el de la serie. `deSucursal` (solo las series de la sucursal) se queda para
+  // buscar los cobros de días anteriores amparados por una global de hoy (las globales de I0 no son de la caja).
+  const deSucursal = new Set(seriesSucursal.map(_serie));
+  const propias = new Set([...deSucursal, ...juntas]);
   const montos = Object.fromEntries(CONCEPTOS.map(k => [k, 0]));
   const detalle = [];
   const fechaDesde = new Date(`${dia}T00:00:00.000-06:00`).toISOString();
@@ -265,7 +279,7 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   try {
     if (previasKore.error) throw previasKore.error;
     const previas = (previasKore.lista ?? [])
-      .filter(c => c.serieVenta && !propias.has(_serie(c.serieVenta)) && c.serieFactura);
+      .filter(c => c.serieVenta && !deSucursal.has(_serie(c.serieVenta)) && c.serieFactura);
     const facturas = previas.map(c => `${_serie(c.serieFactura)}-${String(c.folioFactura ?? '').trim()}`);
     let { dias, faltan } = await _diaDeGlobales(rfc, facturas);
     if (faltan && dia >= ayer && await asegurarRecientes()) ({ dias } = await _diaDeGlobales(rfc, facturas));
@@ -379,7 +393,9 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   // 4) Cobros de otras sucursales hechos en esta caja SIN factura en días anteriores (fichas
   // guardadas) que se facturaron HOY: suman hoy, por lo facturado (2026-11-26). Los que ya
   // trajo Kore arriba (últimos DIAS_OTRAS_PREVIAS días) no se repiten.
-  const yaSumados = new Set(detalle.filter(d => d.concepto === 'cobroOtraSucursal').map(d => `${d.remision}|${d.cobro}`));
+  // Cualquier renglón que ya suma (2026-12-17: un cobro I0 de fichas guardadas como "otra sucursal" ahora
+  // suma como propio — no se repite).
+  const yaSumados = new Set(detalle.filter(d => ENTRADAS.includes(d.concepto)).map(d => `${d.remision}|${d.cobro}`));
   for (const { d, abonos, hasta } of await _otrasSucursalesFacturadasHoy({ rfc, serie, dia, asegurarRecientes })) {
     if (yaSumados.has(`${d.remision}|${d.cobro}`)) continue;
     montos.cobroOtraSucursal += d.importe;
@@ -411,8 +427,40 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
       fecha: s.fecha, importe: _r2(-monto), usuario: s.nombreUsuario ?? null,
     });
   }
+  for (const t of transferencias) {
+    const concepto = _conceptoDotacion(t);
+    if (!concepto) continue;
+    const origen = _serie(t.almacenCajaOrigen); const destino = _serie(t.almacenCajaDestino);
+    if (origen !== serie && destino !== serie) continue;
+    const fecha = t.fechaRecepcion || t.fechaSolicitud;
+    if (!fecha || _diaMx(fecha) !== dia) continue;
+    const monto = Math.abs(Number(t.monto) || 0);
+    montos[concepto] += monto;
+    detalle.push({
+      dia, serie, concepto, remision: null, factura: null,
+      cobro: String(t.nombreTipoTransferencia || 'TRANSFERENCIA').trim().toUpperCase(),
+      origen: `${String(t.nombreCajaOrigen ?? '').trim()} → ${String(t.nombreCajaDestino ?? '').trim()}`,
+      cliente: String(t.observacion ?? '').trim() || null,
+      usuario: t.nombreRecibio ?? null, fecha, importe: _r2(monto),
+    });
+  }
   for (const k of CONCEPTOS) montos[k] = _r2(montos[k]);
   return { montos, detalle, avisos };
+}
+
+const _sinAcentos = v => String(v ?? '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+/**
+ * Dotación de caja (ver DOTACIONES) de una transferencia de Kore, o null. Kore solo trae el tipo
+ * (INICIO DE SESIÓN / NORMAL / CIERRE DE SESIÓN) y una observación libre, así que se lee el texto.
+ */
+function _conceptoDotacion(t) {
+  const tipo = _sinAcentos(t?.nombreTipoTransferencia).trim();
+  if (tipo === 'CIERRE DE SESION') return null;
+  const texto = _sinAcentos(t?.observacion);
+  if (/VIATIC/.test(texto)) return 'dotacionViaticos';
+  if (/GASTO|REPOSICION/.test(texto)) return 'dotacionGastos';
+  if (/DOTACI|DOTAR/.test(texto)) return tipo === 'INICIO DE SESION' ? 'dotacionFondo' : 'regresoFondo';
+  return null;
 }
 
 /**
@@ -1032,7 +1080,8 @@ function _contadoFacturado({ filas, detalle }) {
   }
 }
 
-const _total = m => _r2(ENTRADAS.reduce((s, k) => s + m[k], 0) - SALIDAS.reduce((s, k) => s + m[k], 0));
+// 2026-12-17: ya no se resta nada (las salidas son leyenda informativa, ver SALIDAS).
+const _total = m => _r2(ENTRADAS.reduce((s, k) => s + m[k], 0));
 
 /**
  * Cliente y si la factura es GLOBAL para cada renglón del detalle: de la
@@ -1071,6 +1120,8 @@ async function _completarDetalle({ rfc, detalle }) {
     d.esGlobal = f ? f.esGlobal : null;
     // Solo para clasificar en esta corrida (no se guarda en la ficha).
     Object.defineProperty(d, '_facturaPpd', { value: !!f?.ppd, enumerable: false, configurable: true, writable: true });
+    // Dotaciones (sin remisión ni factura): el cliente es la observación de la transferencia.
+    if (!d.remision && !d.factura && DOTACIONES.includes(d.concepto)) continue;
     d.cliente = (f && !f.esGlobal ? f.cliente : null) ?? clienteDe.get(d.remision) ?? (f?.esGlobal ? 'PÚBLICO EN GENERAL' : null);
   }
   return detalle;
@@ -1119,10 +1170,23 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
   const fallidas = [];
   const filas = [];
   let detalle = [];
+  // Dotaciones de caja (informativas, 2026-12-17): una consulta a Kore por ficha; si falla, solo aviso.
+  let transferencias = [];
+  try {
+    const { buscarTransferenciasCajas } = require('../erp/kore-caja.service');
+    ({ raw: transferencias = [] } = await buscarTransferenciasCajas({
+      // Kore filtra por fecha de SOLICITUD: el fondo de la mañana se pide la noche anterior (HIDALGO
+      // 15-dic 20:25 → recibido 16-dic 08:13). Se pide un día antes y cuenta el día en que se recibe.
+      fechaDesde: new Date(`${_masDias(fechaInicio, -1)}T00:00:00.000-06:00`).toISOString(),
+      fechaHasta: new Date(`${fechaFin}T23:59:59.999-06:00`).toISOString(),
+    }));
+  } catch (e) {
+    advertencias.push(`Kore no dio las transferencias entre cajas (${e.message}); la leyenda no trae dotaciones de fondo, gastos ni viáticos.`);
+  }
   for (const dia of dias) {
     for (const serie of series) {
       try {
-        const { montos, detalle: det, avisos = [] } = await _corteDeCaja({ rfc, serie, dia, seriesSucursal: series, seriesJuntas: SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [], asegurarRecientes });
+        const { montos, detalle: det, avisos = [] } = await _corteDeCaja({ rfc, serie, dia, seriesSucursal: series, seriesJuntas: SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [], asegurarRecientes, transferencias });
         if (avisos.length) { fallidas.push(`${serie}|${dia}`); advertencias.push(...avisos); }
         if (!CONCEPTOS.some(k => montos[k])) continue; // día sin movimiento de efectivo
         filas.push({ serie, dia, sucursal, ...montos, totalEntregar: _total(montos) });
@@ -1162,6 +1226,8 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin }) {
     advertencias: advertencias.length ? advertencias : null,
     // Fichas desde 2026-11-26: el retiro de efectivo es informativo (no resta).
     retiroEfectivoInformativo: true,
+    // Fichas desde 2026-12-17: devoluciones, gastos, viáticos y faltante son leyenda (no restan).
+    salidasInformativas: true,
   };
 }
 
@@ -1227,4 +1293,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, ENTRADAS, SALIDAS, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

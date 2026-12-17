@@ -38,6 +38,16 @@ const ventaQuitadaFichaSchema = new mongoose.Schema({
   agregadaMotivo:  { type: String, default: null },
   fichaAgregaId:    { type: mongoose.Schema.Types.ObjectId, default: null },
   fichaAgregaFolio: { type: Number, default: null },
+  // Fuera de plazo (2026-12-17, pedido del usuario): retirada que pasó el periodo de Alertas de efectivo
+  // sin agregarse → la sucursal no puede generar fichas hasta que alguien con el permiso
+  // reportes:fichas-efectivo:fuera-plazo la autorice con el motivo del vencimiento; autorizada, debe
+  // agregarse a la siguiente ficha de la sucursal.
+  bloqueoAvisadoEn:  { type: Date, default: null },
+  fueraPlazo: {
+    autorizadaPor: { id: String, nombre: String },
+    autorizadaEn:  { type: Date, default: null },
+    motivo:        { type: String, default: null },
+  },
 }, { timestamps: true, collection: 'fichas_ventas_quitadas' });
 
 // Un renglón solo se quita una vez.

@@ -75,16 +75,30 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   if (!Array.isArray(quitar) || !Array.isArray(agregar) || quitar.length > 5000 || agregar.length > 5000) throw new BadRequestError('Ventas inválidas');
   const m = String(motivo ?? '').trim();
   if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que retiras');
-  const mA = String(motivoAgregar ?? '').trim();
-  if (agregar.length && mA.length < 5) throw new BadRequestError('Escribe por qué se agregan las ventas');
+  let mA = String(motivoAgregar ?? '').trim();
+  // Fuera de plazo (2026-12-17): sucursal bloqueada → no se guarda; las autorizadas van obligatorias.
+  const fueraPlazo = require('./reportes-por-facturar.fichas-fuera-plazo');
+  await fueraPlazo.exigirSinBloqueo({ rfc, centroCostoId });
+  const obligatorias = await fueraPlazo.autorizadasPendientes({ rfc, centroCostoId });
+  const idsObligatorias = new Set(obligatorias.map(v => v.id));
+  const faltan = obligatorias.filter(v => !agregar.map(String).includes(v.id));
+  if (faltan.length) {
+    throw new BadRequestError(`Esta ficha debe llevar las ventas fuera de plazo autorizadas (${faltan.map(v => v.remision ?? v.id).join(', ')}). Vuelve a generarla.`);
+  }
+  if (agregar.length && mA.length < 5 && !agregar.every(id => idsObligatorias.has(String(id)))) throw new BadRequestError('Escribe por qué se agregan las ventas');
+  if (agregar.length && mA.length < 5) {
+    mA = `Fuera de plazo autorizado por ${obligatorias[0].autorizada?.por ?? '—'}: ${obligatorias[0].autorizada?.motivo ?? ''}`;
+  }
   const conAjustes = quitar.length || agregar.length;
-  // Alertas de efectivo (2026-12-17): solo se agregan ventas dentro del periodo que configuró el administrador.
+  // Alertas de efectivo (2026-12-17): solo se agregan ventas dentro del periodo que configuró el administrador
+  // (salvo las fuera de plazo autorizadas).
   if (agregar.length) {
     const alertas = require('./reportes-por-facturar.fichas-alertas');
     const desde = alertas.diaMinimoAgregar((await alertas.obtenerConfig()).diasAgregar);
-    if (desde) {
+    const normales = agregar.map(String).filter(id => /^[0-9a-f]{24}$/i.test(id) && !idsObligatorias.has(id));
+    if (desde && normales.length) {
       const VentaQuitada = require('./VentaQuitadaFicha.model');
-      const viejas = await VentaQuitada.countDocuments({ rfc, _id: { $in: agregar.map(String).filter(id => /^[0-9a-f]{24}$/i.test(id)) }, dia: { $lt: desde } });
+      const viejas = await VentaQuitada.countDocuments({ rfc, _id: { $in: normales }, dia: { $lt: desde } });
       if (viejas) throw new BadRequestError(`Solo se pueden agregar ventas del ${desde} en adelante (periodo de Alertas de efectivo)`);
     }
   }
@@ -290,11 +304,15 @@ async function ventasQuitadas({ rfc, centroCostoId }) {
   const alertas = require('./reportes-por-facturar.fichas-alertas');
   const { diasAgregar } = await alertas.obtenerConfig();
   const desde = alertas.diaMinimoAgregar(diasAgregar);
-  const docs = await VentaQuitada.find({ rfc, centroCostoId: Number(centroCostoId), estado: 'quitada', ...(desde ? { dia: { $gte: desde } } : {}) }).sort({ dia: 1, fecha: 1 }).lean();
+  // Fuera de plazo autorizadas (2026-12-17): salen aunque sean viejas y van obligatorias.
+  const docs = await VentaQuitada.find({ rfc, centroCostoId: Number(centroCostoId), estado: 'quitada',
+    ...(desde ? { $or: [{ dia: { $gte: desde } }, { 'fueraPlazo.autorizadaEn': { $ne: null } }] } : {}) }).sort({ dia: 1, fecha: 1 }).lean();
   return { diasAgregar, desde, ventas: docs.map(d => ({
     id: String(d._id), serie: d.serie, dia: d.dia, concepto: d.concepto, remision: d.remision, factura: d.factura, cobro: d.cobro,
     cliente: d.cliente, fecha: d.fecha, importe: d.importe, motivo: d.motivo, quitadaPor: d.quitadaPor?.nombre ?? null,
     quitadaEn: d.quitadaEn, fichaQuitaFolio: d.fichaQuitaFolio != null ? folioTexto(d.fichaQuitaFolio) : null,
+    obligatoria: !!d.fueraPlazo?.autorizadaEn,
+    fueraPlazo: d.fueraPlazo?.autorizadaEn ? { por: d.fueraPlazo.autorizadaPor?.nombre ?? null, en: d.fueraPlazo.autorizadaEn, motivo: d.fueraPlazo.motivo } : null,
   })) };
 }
 

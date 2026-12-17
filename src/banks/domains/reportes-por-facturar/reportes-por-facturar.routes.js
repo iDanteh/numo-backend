@@ -81,6 +81,10 @@ const _puedeAnexo = req => rbacStore.hasPermission(req.user?.role, PERM_ANEXO, r
 // Botón "Ventas" (2026-12-17, pedido del usuario): permiso propio para quitar / agregar ventas.
 const PERM_VENTAS = 'reportes:fichas-efectivo:ventas';
 const _puedeVentas = req => rbacStore.hasPermission(req.user?.role, PERM_VENTAS, req.user?.extraPermissions);
+// Fuera de plazo (2026-12-17, pedido del usuario): ver y autorizar ventas retiradas que vencieron el plazo.
+const PERM_FUERA_PLAZO = 'reportes:fichas-efectivo:fuera-plazo';
+const _puedeFueraPlazo = req => rbacStore.hasPermission(req.user?.role, PERM_FUERA_PLAZO, req.user?.extraPermissions);
+const fueraPlazo = require('./reportes-por-facturar.fichas-fuera-plazo');
 /**
  * Sucursales que puede consultar el usuario en Fichas de efectivo (2026-11-05):
  * null = todas (casilla "Todas"); si no, Set de ids — vacío = NINGUNA (2026-11-06,
@@ -124,7 +128,11 @@ router.get('/fichas/bancos', authenticate, permit(PERM_FICHAS), asyncHandler(asy
 router.post('/fichas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   const { rfc, centroCostoId, fechaInicio, fechaFin } = req.body ?? {};
   await _exigirSucursal(req, centroCostoId);
+  // Fuera de plazo (2026-12-17): con ventas retiradas vencidas sin autorizar no se genera la ficha.
+  await fueraPlazo.exigirSinBloqueo({ rfc, centroCostoId });
   const ficha = await fichas.calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin });
+  // Autorizadas fuera de plazo: van obligatorias en esta ficha (la pantalla las agrega al guardar).
+  ficha.fueraPlazoAutorizadas = await fueraPlazo.autorizadasPendientes({ rfc, centroCostoId });
   // 2026-12-17: el cálculo se guarda 10 min para que "Guardar e imprimir" no vuelva a pedir todo a Kore.
   const calculoId = await require('./reportes-por-facturar.fichas-calculo').guardarCalculo({ rfc, ficha, user: req.user });
   res.json(await _sinAnexoSiNoPuede(req, { ...ficha, calculoId }));
@@ -135,7 +143,10 @@ router.post('/fichas', authenticate, permit(PERM_FICHAS), asyncHandler(async (re
 router.post('/fichas/guardar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   await _exigirSucursal(req, req.body?.centroCostoId);
   // Quitar / agregar ventas (botón "Ventas", 2026-12-17): solo con el permiso reportes:fichas-efectivo:ventas.
-  if (((req.body?.quitar ?? []).length || (req.body?.agregar ?? []).length) && !(await _puedeVentas(req))) {
+  // Las fuera de plazo autorizadas se agregan solas: no piden el permiso de Ventas (2026-12-17).
+  const obligatorias = new Set((await fueraPlazo.autorizadasPendientes({ rfc: req.body?.rfc, centroCostoId: req.body?.centroCostoId })).map(v => v.id));
+  const agregarNormales = (Array.isArray(req.body?.agregar) ? req.body.agregar : []).filter(id => !obligatorias.has(String(id)));
+  if (((req.body?.quitar ?? []).length || agregarNormales.length) && !(await _puedeVentas(req))) {
     throw new ForbiddenError('No tienes acceso para retirar o agregar ventas de la ficha');
   }
   res.status(201).json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.guardar(req.body ?? {}, req.user)));
@@ -148,6 +159,22 @@ router.get('/fichas/ventas-quitadas', authenticate, permit(PERM_FICHAS), asyncHa
   const { rfc, centroCostoId } = req.query;
   await _exigirSucursal(req, centroCostoId);
   res.json(await fichasGuardadas.ventasQuitadas({ rfc, centroCostoId }));
+}));
+
+// GET /fichas/fuera-plazo?rfc= — ventas retiradas fuera de plazo de las sucursales del usuario (2026-12-17).
+router.get('/fichas/fuera-plazo', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req))) throw new ForbiddenError('No tienes permiso para ver las ventas fuera de plazo');
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  res.json(await fueraPlazo.listar({ rfc: req.query.rfc, centroCostoIds: permitidas }));
+}));
+// POST /fichas/fuera-plazo/autorizar { rfc, ids, motivo } — desbloquea: van obligatorias en la siguiente ficha.
+router.post('/fichas/fuera-plazo/autorizar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req))) throw new ForbiddenError('No tienes permiso para autorizar ventas fuera de plazo');
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  const { rfc, ids, motivo } = req.body ?? {};
+  res.json(await fueraPlazo.autorizar({ rfc, ids, motivo, centroCostoIds: permitidas }, req.user));
 }));
 
 // Alertas de efectivo (2026-12-17): configuración que solo el administrador ve y cambia (Central de

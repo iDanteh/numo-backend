@@ -139,6 +139,19 @@ const fichaEfectivoSchema = new mongoose.Schema({
   salidasInformativas: { type: Boolean, default: false },
   cortes:         [corteSchema],
   detalle:        [detalleSchema],
+  // Ventas que SUMAN a lo que se deposita (2026-12-17, pedido del usuario: "para que bancos pueda matchear
+  // de manera correcta se asocie a solo las ventas que suman a lo que se depositará"). El detalle conserva
+  // toda la información (informativos, sin factura, retiradas…); aquí van solo los renglones que suman al
+  // total a depositar. cuadra = su suma es igual a totales.totalEntregar (fichas guardadas antes del
+  // 2026-12-17 restaban gastos / viáticos / faltante y pueden no cuadrar).
+  deposito: {
+    ventas: [new mongoose.Schema({
+      dia: String, serie: String, concepto: String, remision: String, factura: String, facturaUuid: String,
+      esGlobal: Boolean, cliente: String, cobro: String, cobradoEl: String, importe: Number,
+    }, { _id: false })],
+    total:  { type: Number, default: null },
+    cuadra: { type: Boolean, default: null },
+  },
   anexoActualizadoEn: { type: Date, default: null },
   estado:         { type: String, enum: ['vigente', 'cancelada'], default: 'vigente' },
   creadoPor:      { id: String, nombre: String },

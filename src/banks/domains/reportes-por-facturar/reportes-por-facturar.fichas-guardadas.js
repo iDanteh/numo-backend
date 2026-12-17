@@ -167,7 +167,7 @@ async function listar({ rfc, centroCostoId, centroCostoIds = null, q, limite = 1
     filtro.$or = or;
   }
   const docs = await FichaEfectivo.find(filtro).sort({ createdAt: -1 }).limit(Math.min(Number(limite) || 100, 500))
-    .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totalContado estado creadoPor createdAt canceladaEn motivoCancelacion actualizadaEn actualizadaPor' + (texto ? ' detalle' : ''))
+    .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totales.ventaQuitada totales.ventaAgregada totalContado estado creadoPor createdAt canceladaEn motivoCancelacion actualizadaEn actualizadaPor' + (texto ? ' detalle' : ''))
     .lean();
   return docs.map(d => {
     const { detalle, ...resto } = d;

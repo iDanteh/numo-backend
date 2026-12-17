@@ -2,19 +2,22 @@
 
 // ficha-efectivo-transferencia-confirm.service.js — reemplazo de caja-transferencia-confirm.service.js
 // (2026-12-17, roadmap avisado por el usuario). Mismo mecanismo EXACTO: reusa setErpIds()
-// (bank.service.js) con un erpId sintético (FICHA-<fichaEfectivoId>-<bancoIndex> en vez de
-// CAJA-<koreId>) y origen:'ficha-efectivo-transferencia' — string NUEVO y DISTINTO de
-// 'ficha-efectivo-manual' (ese es el link manual que YA convive con CxC en erp-modal, ver
+// (bank.service.js) con un erpId sintético (FICHA-<fichaEfectivoId> en vez de CAJA-<koreId>) y
+// origen:'ficha-efectivo-transferencia' — string NUEVO y DISTINTO de 'ficha-efectivo-manual'
+// (ese es el link manual que YA convive con CxC en erp-modal, ver
 // arquitectura-erp-modal-fichas-efectivo); este es exclusivo y dispara modoSoloFicha (oculta
 // CxC), misma razón de fondo que 'transferencia-caja': si el depósito ya lo explica una Ficha
 // de efectivo, no hay CxC real que vincular ahí.
 //
 // Solo 1 BankMovement por match (a diferencia del original, que admitía 1 o 2 — acá no aplica
-// el caso de split: cada entrada de bancos[] ya es un monto fijo por banco, no hay "transferencia
-// grande" que requiera partirse en 2 depósitos).
+// el caso de split: el importe de la ficha es un monto fijo, no hay "transferencia grande" que
+// requiera partirse en 2 depósitos).
+//
+// CORRECCIÓN 2026-12-17 (bug real reportado por el usuario): el erpId sintético ya NO lleva
+// bancoIndex — 1 match es por FICHA completa, no por banco (ver FichaEfectivoMatch.model.js).
 
 const BankMovement = require('../banks/BankMovement.model');
-const FichaEfectivoBancoMatch = require('./FichaEfectivoBancoMatch.model');
+const FichaEfectivoMatch = require('./FichaEfectivoMatch.model');
 const { setErpIds, ERP_TOLERANCE } = require('../banks/bank.service');
 const { esCategoriaDepositoEfectivo } = require('./ficha-efectivo-transferencia-match.service');
 const { NotFoundError, BadRequestError, ConflictError } = require('../../shared/errors/AppError');
@@ -22,7 +25,7 @@ const { emitToBanco, emitToAll } = require('../../shared/socket');
 const mongoose = require('mongoose');
 
 function _erpIdSintetico(match) {
-  return `FICHA-${match.fichaEfectivoId}-${match.bancoIndex}`;
+  return `FICHA-${match.fichaEfectivoId}`;
 }
 
 async function _confirmarConSesion(match, movimiento, user, session) {
@@ -36,7 +39,7 @@ async function _confirmarConSesion(match, movimiento, user, session) {
     total:            movimiento.deposito,
   }], user, { session });
 
-  await FichaEfectivoBancoMatch.updateOne(
+  await FichaEfectivoMatch.updateOne(
     { _id: match._id },
     {
       $set: {
@@ -58,7 +61,7 @@ async function _confirmarConSesion(match, movimiento, user, session) {
 async function confirmarMatch(matchId, movementId, user) {
   if (!movementId) throw new BadRequestError('Se requiere movementId.');
 
-  const match = await FichaEfectivoBancoMatch.findById(matchId);
+  const match = await FichaEfectivoMatch.findById(matchId);
   if (!match) throw new NotFoundError('Match de Ficha de efectivo');
   if (match.estatusMatch !== 'pendiente') {
     throw new ConflictError(`Este match ya no está pendiente (estatusMatch=${match.estatusMatch}).`);

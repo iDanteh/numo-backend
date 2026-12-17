@@ -55,7 +55,7 @@ const { confirmarMatch: confirmarMatchFichaEfectivoTransferencia }
                                           = require('./ficha-efectivo-transferencia-confirm.service');
 const { descartarManual: descartarManualFichaEfectivoTransferencia }
                                           = require('./ficha-efectivo-transferencia-descartar-manual.service');
-const FichaEfectivoBancoMatch             = require('./FichaEfectivoBancoMatch.model');
+const FichaEfectivoMatch                  = require('./FichaEfectivoMatch.model');
 const { consultarTransaccionesNetpay }    = require('./netpay-transacciones.service');
 // netpay-matching-v2 (Fase 3, route wiring): obtenerBandejaNetpay (candidate picker en vivo,
 // netpay-match.service.js) y confirmarMatchNetpay/descartarMatchNetpay (ya eliminados del
@@ -542,7 +542,7 @@ router.post('/fichas-efectivo-transferencias/sincronizar-manual', authenticate, 
 router.get('/fichas-efectivo-transferencias/bandeja', authenticate, permit(PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA), asyncHandler(async (req, res) => {
   await sincronizarFichaEfectivoTransferencias();
 
-  const pendientes = await FichaEfectivoBancoMatch.find({ estatusMatch: 'pendiente' })
+  const pendientes = await FichaEfectivoMatch.find({ estatusMatch: 'pendiente' })
     .sort({ fechaFin: 1 }).lean();
 
   const candidatosPorId = await buscarCandidatosFichaEfectivoTransferencias(pendientes);

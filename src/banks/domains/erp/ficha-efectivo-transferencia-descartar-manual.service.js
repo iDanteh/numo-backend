@@ -11,12 +11,12 @@
 // alguno desde que se cargó la bandeja, hay algo real que revisar, no se permite descartar a
 // ciegas.
 
-const FichaEfectivoBancoMatch = require('./FichaEfectivoBancoMatch.model');
+const FichaEfectivoMatch = require('./FichaEfectivoMatch.model');
 const { buscarCandidatos } = require('./ficha-efectivo-transferencia-match.service');
 const { NotFoundError, ConflictError } = require('../../shared/errors/AppError');
 
 async function descartarManual(matchId, user) {
-  const match = await FichaEfectivoBancoMatch.findById(matchId);
+  const match = await FichaEfectivoMatch.findById(matchId);
   if (!match) throw new NotFoundError('Match de Ficha de efectivo');
   if (match.estatusMatch !== 'pendiente') {
     throw new ConflictError(`Este match ya no está pendiente (estatusMatch=${match.estatusMatch}).`);
@@ -27,7 +27,7 @@ async function descartarManual(matchId, user) {
     throw new ConflictError('Este match ya tiene candidato(s) para revisar, no se puede descartar manualmente sin revisarlos primero.');
   }
 
-  await FichaEfectivoBancoMatch.updateOne(
+  await FichaEfectivoMatch.updateOne(
     { _id: match._id },
     {
       $set: {

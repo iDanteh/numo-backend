@@ -169,6 +169,8 @@ const PERMISSIONS = Object.freeze({
   // Anexo de la ficha (detalle de cada venta, cliente, factura / global) — 2026-11-05:
   // solo administrador o quien tenga este permiso; también solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_ANEXO: 'reportes:fichas-efectivo:anexo',
+  // Botón "Ventas" de la ficha (2026-12-17): quitar y agregar ventas; solo lo asigna el administrador.
+  REPORTES_FICHAS_EFECTIVO_VENTAS: 'reportes:fichas-efectivo:ventas',
   REPORTES_CUENTAS_CLIENTES: 'reportes:cuentas-clientes', // Cuentas y clientes (2026-12-10)
 });
 

@@ -1,0 +1,45 @@
+'use strict';
+const mongoose = require('mongoose');
+
+/**
+ * Venta QUITADA de una ficha de efectivo (2026-12-17, pedido del usuario: botón "Ventas" antes de
+ * guardar e imprimir). Un renglón facturado que sumaba en la ficha se quita con un motivo ("por qué no
+ * entra"): deja de sumar en la ficha de su día (ahí va como informativo) y queda PENDIENTE para la
+ * sucursal; después se puede AGREGAR a la ficha que se esté haciendo (suma ahí, con el día en que se
+ * cobró). Cancelar la ficha que la quitó la borra (si no se ha agregado); cancelar la que la agregó la
+ * regresa a pendiente.
+ */
+const ventaQuitadaFichaSchema = new mongoose.Schema({
+  rfc:           { type: String, required: true },
+  centroCostoId: { type: Number, default: null },
+  sucursal:      { type: String, default: null },
+  // Renglón de la ficha del día del cobro (serie de la caja + día) y su concepto original.
+  serie:         { type: String, required: true },
+  dia:           { type: String, required: true },
+  concepto:      { type: String, required: true },
+  remision:      { type: String, default: null },
+  factura:       { type: String, default: null },
+  cobro:         { type: String, default: null },
+  cliente:       { type: String, default: null },
+  fecha:         { type: Date, default: null },
+  // Lo que sumaba (facturado = cobrado − BN).
+  importe:       { type: Number, required: true },
+  motivo:        { type: String, required: true },
+  quitadaPor:    { id: String, nombre: String },
+  quitadaEn:     { type: Date, default: Date.now },
+  fichaQuitaId:    { type: mongoose.Schema.Types.ObjectId, default: null },
+  fichaQuitaFolio: { type: Number, default: null },
+  estado:        { type: String, enum: ['quitada', 'agregada'], default: 'quitada', index: true },
+  agregadaDia:     { type: String, default: null },
+  agregadaSerie:   { type: String, default: null },
+  agregadaPor:     { id: String, nombre: String },
+  agregadaEn:      { type: Date, default: null },
+  fichaAgregaId:    { type: mongoose.Schema.Types.ObjectId, default: null },
+  fichaAgregaFolio: { type: Number, default: null },
+}, { timestamps: true, collection: 'fichas_ventas_quitadas' });
+
+// Un renglón solo se quita una vez.
+ventaQuitadaFichaSchema.index({ rfc: 1, serie: 1, dia: 1, concepto: 1, remision: 1, cobro: 1 }, { unique: true });
+ventaQuitadaFichaSchema.index({ rfc: 1, centroCostoId: 1, estado: 1 });
+
+module.exports = mongoose.models.VentaQuitadaFicha || mongoose.model('VentaQuitadaFicha', ventaQuitadaFichaSchema);

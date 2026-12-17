@@ -45,6 +45,9 @@ const montosSchema = new mongoose.Schema({
   regresoFondo:        Number,
   dotacionGastos:      Number,
   dotacionViaticos:    Number,
+  // 2026-12-17 (botón "Ventas"): venta quitada de otra ficha que suma aquí / venta quitada (informativo).
+  ventaAgregada:       Number,
+  ventaQuitada:        Number,
   totalEntregar:       Number,
 }, { _id: false });
 
@@ -95,6 +98,10 @@ const detalleSchema = new mongoose.Schema({
   devolucionDe:          String,
   // 2026-12-01: renglón de "Recibí efectivo" (recibidoCobranza, recibidoOtrasSucursales, contadoFacturadoEfectivo…).
   recibi:                String,
+  // 2026-12-17 (botón "Ventas"): por qué se quitó o de qué venta quitada viene el renglón agregado.
+  motivo:                String,
+  conceptoOriginal:      String,
+  ventaQuitadaId:        String,
 }, { _id: false });
 
 const denominacionSchema = new mongoose.Schema({

@@ -45,6 +45,12 @@ test('correo con quitadas (motivo y usuario) y agregadas; respeta los avisos apa
   const base = { correos: ['a@x.mx'], notificarQuitar: true, notificarAgregar: true };
   const c = alertas.armarCorreo({ config: base, ficha, usuario: 'Ana', quitados, agregados, motivoAgregar: 'LLEGÓ EL EFECTIVO' });
   expect(c.html).toContain('LLEGÓ EL EFECTIVO');
+  // borrador = guardado + quitado − agregado
+  const c2 = alertas.armarCorreo({ config: base, ficha: { ...ficha, totales: { totalEntregar: 950, ventaQuitada: 100, ventaAgregada: 50 } }, usuario: 'Ana', quitados, agregados });
+  expect(c2.html).toContain('Total del borrador');
+  expect(c2.html).toContain('$1,000.00');
+  expect(c2.html).toContain('Total de la ficha guardada');
+  expect(c2.html).toContain('$950.00');
   expect(c.subject).toBe('Ficha de efectivo 12006 · CEDIS · quitó 1 venta ($100.00) y agregó 1 venta ($50.00)');
   expect(c.html).toContain('Ana');
   expect(c.html).toContain('SIN EFECTIVO');

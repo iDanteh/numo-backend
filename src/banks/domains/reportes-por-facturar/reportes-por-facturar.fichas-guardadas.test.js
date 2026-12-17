@@ -90,6 +90,17 @@ test('listar: usuario con sucursales asignadas solo ve las suyas', async () => {
   expect(FichaEfectivo.find.mock.calls[1][0]).toEqual({ rfc: 'R', centroCostoId: 5 });
 });
 
+test('listar con página: salta, limita y cuenta vigentes / canceladas sin el filtro de estado', async () => {
+  const llamadas = {};
+  FichaEfectivo.find.mockReturnValue({ sort: () => ({ skip: n => { llamadas.skip = n; return { limit: l => { llamadas.limit = l; return { select: () => ({ lean: async () => [{ _id: 'a', folio: 3, estado: 'cancelada' }] }) }; } }; } }) });
+  FichaEfectivo.countDocuments = jest.fn(async f => (f.estado === 'vigente' ? 40 : 7));
+  const r = await svc.listar({ rfc: 'R', estado: 'cancelada', pagina: '2', porPagina: '5' });
+  expect(llamadas).toEqual({ skip: 5, limit: 5 });
+  expect(FichaEfectivo.find.mock.calls[0][0]).toEqual({ rfc: 'R', estado: 'cancelada' });
+  expect(FichaEfectivo.countDocuments.mock.calls.map(c => c[0])).toEqual([{ rfc: 'R', estado: 'vigente' }, { rfc: 'R', estado: 'cancelada' }]);
+  expect(r).toMatchObject({ total: 7, pagina: 2, porPagina: 5, conteo: { vigente: 40, cancelada: 7 }, items: [{ id: 'a', folio: 3 }] });
+});
+
 test('cancelar: solo admin y con motivo', async () => {
   esAdmin.mockResolvedValue(false);
   await expect(svc.cancelar({ rfc: 'R', id: 'x', motivo: 'error de captura' }, {})).rejects.toThrow(/administrador/);

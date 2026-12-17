@@ -102,7 +102,7 @@ jest.mock('./caja-transferencia-sync.service', () => ({ sincronizarTransferencia
 // ficha-efectivo-transferencia (2026-12-17, roadmap avisado por el usuario): reemplazo de
 // transferencias-cajas — mismo criterio de mock, servicios propios con sus propios tests
 // unitarios, acá solo se cubre el cableado HTTP.
-jest.mock('./FichaEfectivoBancoMatch.model');
+jest.mock('./FichaEfectivoMatch.model');
 jest.mock('./ficha-efectivo-transferencia-sync.service', () => ({ sincronizarPendientes: jest.fn() }));
 jest.mock('./ficha-efectivo-transferencia-match.service', () => ({ buscarCandidatosBatch: jest.fn() }));
 jest.mock('./ficha-efectivo-transferencia-confirm.service', () => ({ confirmarMatch: jest.fn() }));
@@ -192,7 +192,7 @@ const { buscarCandidatosBatch } = require('./caja-transferencia-match.service');
 const { confirmarMatch }   = require('./caja-transferencia-confirm.service');
 const { descartarManual }  = require('./caja-transferencia-descartar-manual.service');
 const { sincronizarTransferenciasCajasManual } = require('./caja-transferencia-sync.service');
-const FichaEfectivoBancoMatch = require('./FichaEfectivoBancoMatch.model');
+const FichaEfectivoMatch = require('./FichaEfectivoMatch.model');
 const { sincronizarPendientes: sincronizarFichaEfectivoTransferencias } = require('./ficha-efectivo-transferencia-sync.service');
 const { buscarCandidatosBatch: buscarCandidatosFichaEfectivoTransferencias } = require('./ficha-efectivo-transferencia-match.service');
 const { confirmarMatch: confirmarMatchFichaEfectivoTransferencia } = require('./ficha-efectivo-transferencia-confirm.service');
@@ -1773,13 +1773,13 @@ describe('GET /fichas-efectivo-transferencias/bandeja', () => {
       .set('x-test-permissions', JSON.stringify([]));
 
     expect(res.status).toBe(403);
-    expect(FichaEfectivoBancoMatch.find).not.toHaveBeenCalled();
+    expect(FichaEfectivoMatch.find).not.toHaveBeenCalled();
   });
 
   test('sincroniza primero y luego devuelve pendientes con sus candidatos calculados', async () => {
     const pendiente = { _id: 'm-1', estatusMatch: 'pendiente', importe: 1500 };
     sincronizarFichaEfectivoTransferencias.mockResolvedValue({ nuevos: 0 });
-    FichaEfectivoBancoMatch.find = jest.fn(() => ({
+    FichaEfectivoMatch.find = jest.fn(() => ({
       sort: jest.fn(() => ({
         lean: jest.fn().mockResolvedValue([pendiente]),
       })),
@@ -1799,7 +1799,7 @@ describe('GET /fichas-efectivo-transferencias/bandeja', () => {
   test('match sin entrada en el Map (defensivo): candidatos []', async () => {
     const pendiente = { _id: 'm-2', estatusMatch: 'pendiente', importe: 500 };
     sincronizarFichaEfectivoTransferencias.mockResolvedValue({ nuevos: 0 });
-    FichaEfectivoBancoMatch.find = jest.fn(() => ({
+    FichaEfectivoMatch.find = jest.fn(() => ({
       sort: jest.fn(() => ({
         lean: jest.fn().mockResolvedValue([pendiente]),
       })),

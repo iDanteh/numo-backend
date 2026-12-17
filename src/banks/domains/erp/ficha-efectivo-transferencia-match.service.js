@@ -6,8 +6,8 @@
 // = BankMovement "Depósito en efectivo" (categoria normalizada), sin erpLinks, status !==
 // 'identificado', monto exacto (tolerancia ERP_TOLERANCE) dentro de una ventana de días alrededor
 // de una fecha ancla. Ahí donde el original anclaba en CajaTransferencia.fechaRecepcion y
-// matcheaba contra CajaTransferencia.monto, acá se ancla en FichaEfectivoBancoMatch.fechaFin y
-// se matchea contra FichaEfectivoBancoMatch.importe. Deliberadamente 1:1 exacto, SIN
+// matcheaba contra CajaTransferencia.monto, acá se ancla en FichaEfectivoMatch.fechaFin y
+// se matchea contra FichaEfectivoMatch.importe (totales.totalEntregar de la ficha). Deliberadamente 1:1 exacto, SIN
 // combinaciones de 2+ movimientos (mismo criterio que el original, ver su comentario del
 // 2026-09-08: con suficientes movimientos elegibles, las coincidencias de suma son inevitables
 // y no tienen ninguna señal real de correlación).
@@ -16,6 +16,11 @@
 // NO la misma que TRANSFERENCIAS_DATE_WINDOW_DAYS (transferencias de caja) ni la del motor de
 // coincidencia ERP↔CxC — son procesos conceptualmente distintos, acoplarlas haría que ajustar
 // uno afecte a los otros sin querer (mismo criterio que el original).
+//
+// CORRECCIÓN 2026-12-17 (bug real reportado por el usuario): este archivo NO necesitó cambios
+// de lógica — ya era genérico contra `match.importe`/`match.fechaFin`/`match.fichaEfectivoId`.
+// El fix real fue en FichaEfectivoMatch.model.js y su sync (1 match por ficha, no por banco;
+// importe = totales.totalEntregar, nunca bancos[].importe que nunca se llena).
 
 const BankMovement = require('../banks/BankMovement.model');
 const { ERP_TOLERANCE } = require('../banks/bank.service');
@@ -86,7 +91,7 @@ async function buscarCandidatos(match) {
 // Versión batch (mismo motivo que el original: 1 sola query cubriendo la unión de todas las
 // ventanas individuales, en vez de N queries — ver comentario de caja-transferencia-match.service.js).
 // Filtra además los matches cuya FichaEfectivo ya no esté 'vigente' (se canceló después de
-// sincronizada) — no se puede confiar en que sigue vigente solo porque el FichaEfectivoBancoMatch
+// sincronizada) — no se puede confiar en que sigue vigente solo porque el FichaEfectivoMatch
 // sigue 'pendiente' (cancelar una ficha es código de Daniel, no se toca para que avise acá).
 async function buscarCandidatosBatch(matches) {
   const resultado = new Map(matches.map(m => [String(m._id), []]));

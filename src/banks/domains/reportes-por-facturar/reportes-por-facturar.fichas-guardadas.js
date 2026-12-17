@@ -154,7 +154,11 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
  * Historial. `q`: folio de ficha, remisión (C0-261100086) o factura / global
  * (A0-261100676); sin q, las últimas.
  */
-async function listar({ rfc, centroCostoId, centroCostoIds = null, q, estado = null, limite = 100 }) {
+/**
+ * Lista de Fichas guardadas. Con `pagina` (2026-12-17, pedido del usuario: paginación) devuelve
+ * { items, total, pagina, porPagina, conteo: { vigente, cancelada } }; sin ella, el arreglo de siempre.
+ */
+async function listar({ rfc, centroCostoId, centroCostoIds = null, q, estado = null, limite = 100, pagina = null, porPagina = 20 }) {
   if (!rfc) throw new BadRequestError('RFC requerido');
   const filtro = { rfc };
   if (centroCostoId != null && centroCostoId !== '') filtro.centroCostoId = Number(centroCostoId);
@@ -168,14 +172,28 @@ async function listar({ rfc, centroCostoId, centroCostoIds = null, q, estado = n
     if (/^\d+$/.test(texto)) or.push({ folio: Number(texto) });
     filtro.$or = or;
   }
-  const docs = await FichaEfectivo.find(filtro).sort({ createdAt: -1 }).limit(Math.min(Number(limite) || 100, 500))
+  const paginar = pagina != null && pagina !== '';
+  const pp = Math.min(Math.max(Number(porPagina) || 20, 1), 200);
+  const pag = Math.max(Number(pagina) || 1, 1);
+  let consulta = FichaEfectivo.find(filtro).sort({ createdAt: -1 });
+  consulta = paginar ? consulta.skip((pag - 1) * pp).limit(pp) : consulta.limit(Math.min(Number(limite) || 100, 500));
+  const docs = await consulta
     .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totales.ventaQuitada totales.ventaAgregada totalContado estado creadoPor createdAt canceladaEn motivoCancelacion actualizadaEn actualizadaPor' + (texto ? ' detalle' : ''))
     .lean();
-  return docs.map(d => {
+  const items = docs.map(d => {
     const { detalle, ...resto } = d;
     const coincidencias = texto ? (detalle ?? []).filter(x => x.remision === texto || x.factura === texto) : undefined;
     return { ...resto, id: String(d._id), ...(coincidencias ? { coincidencias } : {}) };
   });
+  if (!paginar) return items;
+  // Conteo de vigentes / canceladas con los mismos filtros, sin el de estado (para el resumen).
+  const { estado: _e, ...sinEstado } = filtro;
+  const [vigente, cancelada] = await Promise.all([
+    FichaEfectivo.countDocuments({ ...sinEstado, estado: 'vigente' }),
+    FichaEfectivo.countDocuments({ ...sinEstado, estado: 'cancelada' }),
+  ]);
+  const total = estado === 'vigente' ? vigente : estado === 'cancelada' ? cancelada : vigente + cancelada;
+  return { items, total, pagina: pag, porPagina: pp, conteo: { vigente, cancelada } };
 }
 
 async function obtener({ rfc, id }) {

@@ -38,7 +38,10 @@ const { ERP_TOLERANCE } = require('../banks/bank.service');
 const FichaEfectivo = require('../reportes-por-facturar/FichaEfectivo.model');
 const globalConfigService = require('../../../shared/services/global-config.service');
 
-const VENTANA_DEFAULT_DIAS = 5;
+// AJUSTE 2026-12-17 (pedido explícito del usuario, caso real: ficha depositada el día +7
+// desde el cierre del periodo, fuera del default anterior de 5) — sube a 10. Mismo valor
+// sembrado en seed-global-config-banks.js para FICHA_EFECTIVO_TRANSFERENCIA_DATE_WINDOW_DAYS.
+const VENTANA_DEFAULT_DIAS = 10;
 
 async function _ventanaDias() {
   let valor;

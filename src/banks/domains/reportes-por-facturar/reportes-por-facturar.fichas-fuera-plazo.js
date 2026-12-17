@@ -15,6 +15,29 @@ const mongoose = require('mongoose');
 const { BadRequestError, ConflictError } = require('../../shared/errors/AppError');
 const VentaQuitada = require('./VentaQuitadaFicha.model');
 const alertas = require('./reportes-por-facturar.fichas-alertas');
+const Counter = require('../../shared/models/Counter');
+
+/**
+ * Liberar sin agregar (2026-12-17, pedido del usuario): quien desbloquea decide si las ventas se agregan
+ * (autorizar) o NO; si no, llena un formato en una ventana con un número de autorización, se guarda y se
+ * desbloquea. Las liberadas ya no están pendientes ni bloquean, y siguen fuera de la ficha de su día.
+ */
+const DESTINOS = Object.freeze({
+  deposito_otro_medio: 'El efectivo se depositó por otro medio',
+  faltante_responsable: 'Faltante a cargo de un responsable',
+  venta_cancelada: 'La venta se canceló o se devolvió',
+  otro: 'Otro',
+});
+const _anioMx = (ahora = new Date()) => new Date(ahora.getTime() - 6 * 3600000).getUTCFullYear();
+const _claveLib = anio => `fichaLiberacion_${anio}`;
+const _numeroLib = (anio, seq) => `AUT-${String(anio).slice(-2)}-${String(seq).padStart(4, '0')}`;
+
+/** Número que tendrá la siguiente autorización (vista previa; el definitivo se asigna al guardar). */
+async function siguienteNumeroLiberacion(ahora = new Date()) {
+  const anio = _anioMx(ahora);
+  const c = await Counter.findById(_claveLib(anio)).lean();
+  return { numero: _numeroLib(anio, (c?.seq ?? 0) + 1), destinos: DESTINOS };
+}
 
 const _dinero = n => `$${(Number(n) || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const _folio = n => (n != null && n !== '' ? String(n).padStart(5, '0') : null);
@@ -37,6 +60,11 @@ function _vista(d, desde) {
     autorizada: d.fueraPlazo?.autorizadaEn ? {
       por: d.fueraPlazo.autorizadaPor?.nombre ?? null, en: d.fueraPlazo.autorizadaEn, motivo: d.fueraPlazo.motivo,
     } : null,
+    liberacion: d.estado === 'liberada' && d.liberacion?.numero ? {
+      numero: d.liberacion.numero, en: d.liberacion.en, por: d.liberacion.por?.nombre ?? null,
+      destino: d.liberacion.destino, destinoTexto: DESTINOS[d.liberacion.destino] ?? d.liberacion.destino,
+      responsable: d.liberacion.responsable, referencia: d.liberacion.referencia, explicacion: d.liberacion.explicacion,
+    } : null,
   };
 }
 
@@ -52,7 +80,9 @@ async function listar({ rfc, centroCostoIds = null }) {
     rfc, estado: 'quitada', ...filtroSuc,
     $or: [...(desde ? [{ dia: { $lt: desde } }] : []), _autorizada],
   }).sort({ sucursal: 1, dia: 1 }).lean();
-  return { desde, ventas: docs.map(d => _vista(d, desde)) };
+  const liberadas = await VentaQuitada.find({ rfc, estado: 'liberada', ...filtroSuc })
+    .sort({ 'liberacion.en': -1 }).limit(300).lean();
+  return { desde, ventas: docs.map(d => _vista(d, desde)), liberadas: liberadas.map(d => _vista(d, desde)) };
 }
 
 /** Las que bloquean la sucursal: fuera de plazo y SIN autorizar. */
@@ -128,7 +158,8 @@ async function avisarBloqueosNuevos() {
  * Autoriza (desbloquea) ventas fuera de plazo con el motivo del vencimiento. Solo de las sucursales del
  * usuario (centroCostoIds null = todas). Quedan obligatorias para la siguiente ficha de su sucursal.
  */
-async function autorizar({ rfc, ids, motivo, centroCostoIds = null }, user) {
+/** Valida la selección (común a autorizar y liberar). */
+async function _validarSeleccion({ rfc, ids, motivo, centroCostoIds }) {
   if (!rfc) throw new BadRequestError('RFC requerido');
   const lista = (Array.isArray(ids) ? ids : []).map(String).filter(id => mongoose.isValidObjectId(id));
   if (!lista.length) throw new BadRequestError('Selecciona las ventas a autorizar');
@@ -139,10 +170,16 @@ async function autorizar({ rfc, ids, motivo, centroCostoIds = null }, user) {
   if (docs.length !== lista.length) throw new BadRequestError('Alguna venta ya no existe; actualiza la lista');
   for (const d of docs) {
     if (centroCostoIds && !new Set([...centroCostoIds].map(Number)).has(Number(d.centroCostoId))) throw new BadRequestError(`No tienes acceso a la sucursal ${d.sucursal ?? ''}`);
+    if (d.estado === 'liberada') throw new BadRequestError(`La venta ${d.remision ?? ''} ya se liberó (autorización ${d.liberacion?.numero ?? ''})`);
     if (d.estado !== 'quitada') throw new BadRequestError(`La venta ${d.remision ?? ''} ya se agregó a una ficha`);
     if (d.fueraPlazo?.autorizadaEn) throw new BadRequestError(`La venta ${d.remision ?? ''} ya está autorizada`);
     if (!desde || d.dia >= desde) throw new BadRequestError(`La venta ${d.remision ?? ''} todavía está dentro del plazo`);
   }
+  return { docs, m, desde };
+}
+
+async function autorizar({ rfc, ids, motivo, centroCostoIds = null }, user) {
+  const { docs, m, desde } = await _validarSeleccion({ rfc, ids, motivo, centroCostoIds });
   const quien = _usuario(user);
   const en = new Date();
   await VentaQuitada.updateMany({ _id: { $in: docs.map(d => d._id) }, estado: 'quitada', ..._sinAutorizar },
@@ -157,4 +194,47 @@ async function autorizar({ rfc, ids, motivo, centroCostoIds = null }, user) {
   return { autorizadas: hechas.map(d => _vista(d, desde)) };
 }
 
-module.exports = { listar, autorizadasPendientes, exigirSinBloqueo, avisarBloqueo, avisarBloqueosNuevos, autorizar };
+/**
+ * Libera SIN agregar: guarda la autorización numerada con el formato y desbloquea. Una autorización es
+ * de una sola sucursal.
+ * formato: { destino (clave de DESTINOS), responsable, referencia?, explicacion, confirmo: true }
+ */
+async function liberar({ rfc, ids, motivo, formato, centroCostoIds = null }, user) {
+  const { docs, m, desde } = await _validarSeleccion({ rfc, ids, motivo, centroCostoIds });
+  if (new Set(docs.map(d => String(d.centroCostoId))).size > 1) throw new BadRequestError('Una autorización es de una sola sucursal: selecciona ventas de la misma sucursal');
+  const f = formato ?? {};
+  const destino = String(f.destino ?? '');
+  if (!DESTINOS[destino]) throw new BadRequestError('Elige qué pasó con el efectivo');
+  const responsable = String(f.responsable ?? '').trim();
+  if (responsable.length < 3) throw new BadRequestError('Escribe el nombre del responsable');
+  const explicacion = String(f.explicacion ?? '').trim();
+  if (explicacion.length < 20) throw new BadRequestError('Explica por qué no se agregan estas ventas (al menos 20 letras)');
+  const referencia = String(f.referencia ?? '').trim();
+  if (destino === 'deposito_otro_medio' && !referencia) throw new BadRequestError('Escribe la referencia o folio del depósito');
+  if (f.confirmo !== true) throw new BadRequestError('Confirma que estas ventas no se agregarán a ninguna ficha');
+  const quien = _usuario(user);
+  const en = new Date();
+  const anio = _anioMx(en);
+  const { seq } = await Counter.nextSeq(_claveLib(anio));
+  const numero = _numeroLib(anio, seq);
+  const r = await VentaQuitada.updateMany({ _id: { $in: docs.map(d => d._id) }, estado: 'quitada', ..._sinAutorizar }, { $set: {
+    estado: 'liberada',
+    fueraPlazo: { autorizadaPor: quien, autorizadaEn: en, motivo: m.slice(0, 500) },
+    liberacion: { numero, en, por: quien, destino, responsable: responsable.slice(0, 120), referencia: referencia.slice(0, 120) || null, explicacion: explicacion.slice(0, 1000) },
+  } });
+  if (r.modifiedCount !== docs.length) {
+    // Otro usuario la tocó al mismo tiempo: se regresan las que sí se liberaron con este número.
+    await VentaQuitada.updateMany({ 'liberacion.numero': numero }, { $set: { estado: 'quitada', fueraPlazo: { autorizadaEn: null }, liberacion: { numero: null } } });
+    throw new ConflictError('Alguna venta cambió mientras llenabas el formato; actualiza la lista y vuelve a intentarlo');
+  }
+  const hechas = await VentaQuitada.find({ _id: { $in: docs.map(d => d._id) } }).lean();
+  const vistas = hechas.map(d => _vista(d, desde));
+  const restantes = await _bloqueantes({ rfc, centroCostoId: hechas[0].centroCostoId });
+  alertas.notificarDesbloqueo({
+    sucursal: hechas[0].sucursal, ventas: vistas, motivo: m, usuario: quien.nombre, siguenBloqueadas: restantes.length,
+    liberacion: vistas[0].liberacion,
+  }).catch(() => {});
+  return { numero, liberadas: vistas, siguenBloqueadas: restantes.length };
+}
+
+module.exports = { listar, autorizadasPendientes, exigirSinBloqueo, avisarBloqueo, avisarBloqueosNuevos, autorizar, liberar, siguienteNumeroLiberacion, DESTINOS };

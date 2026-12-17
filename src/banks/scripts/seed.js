@@ -67,7 +67,7 @@ const PERM_META = {
   'reportes:fichas-efectivo': { label: 'Fichas de efectivo (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:cuentas-clientes': { label: 'Cuentas y clientes (rastro cuenta → cliente y sugerencias de no identificados)', module: 'Visor' },
   'reportes:fichas-efectivo:anexo': { label: 'Fichas de efectivo: ver el anexo de ventas (solo el administrador puede asignarlo)', module: 'Visor' },
-  'reportes:fichas-efectivo:ventas': { label: 'Fichas de efectivo: quitar y agregar ventas (botón Ventas; solo el administrador puede asignarlo)', module: 'Visor' },
+  'reportes:fichas-efectivo:ventas': { label: 'Fichas de efectivo: retirar y agregar ventas (botón Ventas; solo el administrador puede asignarlo)', module: 'Visor' },
   'visor:cierre-mes:revertir': { label: 'Revertir cierre de mes',   module: 'Visor' },
   'drive:read':         { label: 'Google Drive (leer)',             module: 'Drive' },
   'drive:import':       { label: 'Google Drive (importar)',         module: 'Drive' },

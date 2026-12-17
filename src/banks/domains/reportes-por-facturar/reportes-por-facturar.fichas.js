@@ -1329,7 +1329,7 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     d.motivo = nueva ? motivoNuevo : motivoDe.get(k);
     if (nueva) { quitados.push({ ...d, concepto: d.conceptoOriginal, importe }); nuevas.delete(k); }
   }
-  if (nuevas.size) throw new BadRequestError('Alguna venta a quitar ya no está en la ficha; vuelve a generarla.');
+  if (nuevas.size) throw new BadRequestError('Alguna venta a retirar ya no está en la ficha; vuelve a generarla.');
 
   const ids = (ajustes?.agregar ?? []).map(String);
   const filtros = [];

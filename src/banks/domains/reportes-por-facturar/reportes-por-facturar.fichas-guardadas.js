@@ -74,7 +74,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   // Botón "Ventas" (2026-12-17): quitar ventas con su motivo y agregar ventas quitadas pendientes.
   if (!Array.isArray(quitar) || !Array.isArray(agregar) || quitar.length > 5000 || agregar.length > 5000) throw new BadRequestError('Ventas inválidas');
   const m = String(motivo ?? '').trim();
-  if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que quitas');
+  if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que retiras');
   const mA = String(motivoAgregar ?? '').trim();
   if (agregar.length && mA.length < 5) throw new BadRequestError('Escribe por qué se agregan las ventas');
   const conAjustes = quitar.length || agregar.length;

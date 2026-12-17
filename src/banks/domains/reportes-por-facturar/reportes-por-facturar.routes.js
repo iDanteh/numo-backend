@@ -136,7 +136,7 @@ router.post('/fichas/guardar', authenticate, permit(PERM_FICHAS), asyncHandler(a
   await _exigirSucursal(req, req.body?.centroCostoId);
   // Quitar / agregar ventas (botón "Ventas", 2026-12-17): solo con el permiso reportes:fichas-efectivo:ventas.
   if (((req.body?.quitar ?? []).length || (req.body?.agregar ?? []).length) && !(await _puedeVentas(req))) {
-    throw new ForbiddenError('No tienes acceso para quitar o agregar ventas de la ficha');
+    throw new ForbiddenError('No tienes acceso para retirar o agregar ventas de la ficha');
   }
   res.status(201).json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.guardar(req.body ?? {}, req.user)));
 }));
@@ -144,7 +144,7 @@ router.post('/fichas/guardar', authenticate, permit(PERM_FICHAS), asyncHandler(a
 // GET /api/reportes-por-facturar/fichas/ventas-quitadas?rfc=&centroCostoId= — ventas quitadas de fichas, pendientes de
 // agregar (botón "Ventas", 2026-12-17). Solo con el permiso reportes:fichas-efectivo:ventas.
 router.get('/fichas/ventas-quitadas', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
-  if (!(await _puedeVentas(req))) throw new ForbiddenError('No tienes permiso para quitar o agregar ventas de la ficha');
+  if (!(await _puedeVentas(req))) throw new ForbiddenError('No tienes permiso para retirar o agregar ventas de la ficha');
   const { rfc, centroCostoId } = req.query;
   await _exigirSucursal(req, centroCostoId);
   res.json(await fichasGuardadas.ventasQuitadas({ rfc, centroCostoId }));

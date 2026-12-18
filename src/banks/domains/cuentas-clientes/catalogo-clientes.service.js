@@ -105,9 +105,11 @@ function _pipelineDup(tipo) {
  * - rfc_distinto: mismo nombre con RFCs distintos → homónimos o un RFC mal capturado (p. ej. 1 por I).
  * - invalidos: nombres que no identifican a nadie ("0 0", "X X").
  */
-async function duplicados({ tipo = 'rfc', q = '', pagina = 1, limite = 50 } = {}) {
+async function duplicados({ tipo = 'rfc', q = '', pagina = 1, limite = 50 } = {}, { sinTope = false } = {}) {
   if (!TIPOS_DUP.includes(tipo)) throw new BadRequestError('Tipo de duplicado no válido');
-  const lim = Math.min(Number(limite) || 50, 500);
+  // La pantalla pide de 50 en 50 (tope 500). El Excel pide todo (sinTope): antes la hoja "Nombres no
+  // válidos" se cortaba en 500 aunque fueran 1,997 (2026-12-18, pedido del usuario).
+  const lim = sinTope ? Math.max(Number(limite) || 50, 1) : Math.min(Number(limite) || 50, 500);
   const skip = (Math.max(Number(pagina) || 1, 1) - 1) * lim;
   if (tipo === 'invalidos') {
     const f = { nombreInvalido: true };
@@ -144,9 +146,9 @@ async function excelDuplicados() {
     const ws = wb.addWorksheet(titulo);
     ws.columns = [{ header: 'Grupo', key: 'g', width: 8 }, { header: 'Repetido', key: 'clave', width: 40 }, { header: 'Veces', key: 'n', width: 8 },
       { header: 'Id Kore', key: 'kid', width: 28 }, { header: 'Nombre', key: 'nombre', width: 50 }, { header: 'RFC', key: 'rfc', width: 16 }];
-    const { grupos } = await duplicados({ tipo, limite: tipo === 'invalidos' ? 100000 : 500, pagina: 1 });
+    const { grupos } = await duplicados({ tipo, limite: 1000000, pagina: 1 }, { sinTope: true });
     let g = 0;
-    // Hasta 500 grupos por hoja (los más repetidos primero); en la pantalla se pueden ver todos.
+    // Todos los grupos (los más repetidos primero), igual que en la pantalla (2026-12-18: antes hasta 500).
     for (const gr of grupos) {
       g++;
       for (const c of gr.clientes) {

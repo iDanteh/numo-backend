@@ -496,18 +496,8 @@ async function obtenerCruceConPolizas(runId) {
     ? await buscarPolizaPorCxcs([...cxcsPorSerieFolio.values()])
     : new Map();
 
-  const lineasConCruce = lineas.map((linea) => ({
-    idx: linea.idx,
-    resultado: linea.resultado,
-    fecha: linea.fecha,
-    concepto: linea.concepto,
-    deposito: linea.deposito,
-    retiro: linea.retiro,
-    // Snapshot de erpDiferencia(mov) ya persistido en la línea (erp-cuadre.util.js) --
-    // junto a movimientos[].saldoErp, es lo que arma el modal "detalle de la
-    // diferencia" cuando resultado==='diferencia' (pedido explícito del usuario).
-    diferencia: linea.diferencia,
-    movimientos: (linea.movementIds || []).map((movId) => {
+  const lineasConCruce = lineas.map((linea) => {
+    const movimientos = (linea.movementIds || []).map((movId) => {
       const mov = movimientoPorId.get(String(movId));
       const cxcs = (mov?.erpLinks || []).map((link) => {
         const serieFolio = construirSerieFolio(link);
@@ -528,8 +518,36 @@ async function obtenerCruceConPolizas(runId) {
         saldoErp: mov?.saldoErp ?? null,
         cxcs,
       };
-    }),
-  }));
+    });
+
+    // Downgrade presentacional 'conciliado' -> 'registrado' (pedido explícito del
+    // usuario, NO un bug): el snapshot persistido de _clasificarCandidato
+    // (conciliacion-matching.pure.js, intocable aquí) no conoce Fase B/pólizas CONTPAQ.
+    // Si falta la póliza de CUALQUIER CxC de CUALQUIER movimiento de la línea -- lo
+    // que incluye el caso borde de cero CxCs, que NO cuenta como "todas tienen
+    // póliza" -- este endpoint la reporta como 'registrado'. Solo afecta la
+    // respuesta: ni Mongo ni el clasificador puro se tocan.
+    const todosCxcs = movimientos.flatMap((m) => m.cxcs);
+    const resultado = linea.resultado === 'conciliado'
+      && todosCxcs.length > 0
+      && todosCxcs.every((cxc) => cxc.polizas.length > 0)
+      ? 'conciliado'
+      : (linea.resultado === 'conciliado' ? 'registrado' : linea.resultado);
+
+    return {
+      idx: linea.idx,
+      resultado,
+      fecha: linea.fecha,
+      concepto: linea.concepto,
+      deposito: linea.deposito,
+      retiro: linea.retiro,
+      // Snapshot de erpDiferencia(mov) ya persistido en la línea (erp-cuadre.util.js) --
+      // junto a movimientos[].saldoErp, es lo que arma el modal "detalle de la
+      // diferencia" cuando resultado==='diferencia' (pedido explícito del usuario).
+      diferencia: linea.diferencia,
+      movimientos,
+    };
+  });
 
   return {
     runId: run.runId,

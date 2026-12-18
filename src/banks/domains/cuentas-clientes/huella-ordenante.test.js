@@ -322,3 +322,22 @@ test('huellasDe: la referencia SPEI se conserva junto a la CLABE del PDF', () =>
   expect(hs).toContain(extraerHuella('BBVA', c).clave);
   expect(huellasDe('BBVA', c).map(h => h.clave)).toEqual([extraerHuella('BBVA', c).clave]);
 });
+
+test('_mejorCoincidencia: pronto pago a todas, también a las vencidas (FERREMAT GARCIA BBVA 065849)', () => {
+  const { _mejorCoincidencia } = require('./cuentas-clientes.service');
+  const c = (f, saldo, fecha, conDesc = true) => ({ id: f, remision: f, factura: f, total: saldo, saldo, fecha,
+    conDescuento: conDesc ? { saldo: Math.round(saldo * 96) / 100, monto: Math.round(saldo * 4) / 100, porcentaje: 4, politica: null } : null });
+  const cs = [
+    c('13400', 1261.18, '2026-11-26'), c('12634', 2196.26, '2026-11-24'), c('10271', 7608.63, '2026-11-20'),
+    c('06943', 1454.36, '2026-11-16'), c('05171', 507.13, '2026-11-13'), c('02718', 4842.11, '2026-11-09'),
+    c('02406', 22873.09, '2026-11-07'), c('02404', 1402.73, '2026-11-07'), c('02383', 44802.2, '2026-11-07'),
+    c('14269', 1353.56, '2026-10-28'), c('12435', 7798.09, '2026-10-25', false), c('12255', 1774.09, '2026-10-24', false),
+  ];
+  const r = _mejorCoincidencia(cs, 89339.77, { fechaDeposito: '2026-12-16T12:00:00Z' });
+  expect(r.tipo).toBe('descuento_vencido');
+  expect(r.cuentas.map(x => x.factura).sort()).toEqual(['02383', '02404', '02406', '02718', '05171', '06943', '10271', '12255', '12435']);
+  expect(r.cuentas.filter(x => x.conDescuento.vencido).map(x => x.factura).sort()).toEqual(['12255', '12435']);
+  expect(r.cuentas.find(x => x.factura === '12435').conDescuento.saldo).toBe(7486.17);
+  // Sin ninguna cuenta con pronto pago vigente no se sabe el %: no se inventa.
+  expect(_mejorCoincidencia(cs.map(x => ({ ...x, conDescuento: null })), 89339.77).tipo).toBeNull();
+});

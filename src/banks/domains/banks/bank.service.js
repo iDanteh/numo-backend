@@ -2561,10 +2561,22 @@ async function exportMovements(filters) {
       : null;
 
     const links   = m.erpLinks || [];
+    // Bug real 2026-12-17 (reportado por el usuario): la columna "Serie-Folio Venta / Ficha"
+    // nunca consideraba fichaEfectivoLinks (vínculo manual de Ficha de efectivo, ver
+    // arquitectura-erp-modal-fichas-efectivo) — un movimiento identificado SOLO por ahí (sin
+    // ninguna CxC ni m.ficha) salía en blanco. De paso, un erpLink sintético de modo solo ficha
+    // (origen 'transferencia-caja'/'ficha-efectivo-transferencia', sin serie/folioExterno) caía
+    // al fallback `|| l.erpId` y mostraba el erpId crudo (ej. "FICHA-6b19d4…") en vez de nada —
+    // mismo criterio de exclusión que erpIdsReales()/esTransferenciaCaja() en el frontend.
+    const ORIGENES_SOLO_FICHA = new Set(['transferencia-caja', 'ficha-efectivo-transferencia']);
     const erpBase = links
+      .filter(l => !l.origen || !ORIGENES_SOLO_FICHA.has(l.origen))
       .map(l => (l.serie && l.folioExterno) ? `${l.serie}-${l.folioExterno}` : (l.folioExterno || l.erpId))
       .join(', ');
-    const erpIdsFicha = [erpBase, m.ficha ?? null].filter(Boolean).join(' · ') || null;
+    const fichaEfectivoBase = (m.fichaEfectivoLinks || [])
+      .map(l => `Ficha ${l.folio ?? '—'}/${l.anio ?? '—'}`)
+      .join(', ');
+    const erpIdsFicha = [erpBase, fichaEfectivoBase, m.ficha ?? null].filter(Boolean).join(' · ') || null;
 
     const rowData = {
       fecha:              formatUTCDate(m.fecha),

@@ -982,15 +982,19 @@ const MAX_NODOS_SUMA = 300000; // tope de trabajo por depósito
  * cuentas primero (se busca con 2, luego 3…, y se para en el primer tamaño que cuadra).
  * Se corta en `max` resultados; con más de 25 cuentas solo se usan las 25 más recientes.
  */
-function _combinaciones(cuentas, monto, max = 5, { hasta = null } = {}) {
+function _combinaciones(cuentas, monto, max = 5, { hasta = null, maxCuentas = MAX_CUENTAS_SUMA, tolPorCuenta = 0 } = {}) {
+  // Tolerancia: ±5 centavos, o `tolPorCuenta` por cada cuenta si es mayor (descuento vencido: el
+  // cliente redondea el descuento factura por factura).
+  const tolK = k => Math.max(TOL, tolPorCuenta * k);
   // De mayor a menor saldo: con las que faltan, lo más que se puede sumar desde i es xs[i..i+faltan-1].
-  const todas = cuentas.filter(c => c.saldo > 0 && c.saldo < monto + TOL).slice(0, 25).sort((a, b) => b.saldo - a.saldo);
+  const todas = cuentas.filter(c => c.saldo > 0 && c.saldo < monto + tolK(maxCuentas)).slice(0, 25).sort((a, b) => b.saldo - a.saldo);
   // Con 3 o más cuentas, solo las que ya existían al depositar (2026-12-14: si no, salen sumas por
   // casualidad con remisiones de días después; RED DE SERVICIOS A INMUEBLES 061974).
   const previas = hasta == null ? todas : todas.filter(c => !c.fecha || new Date(c.fecha).getTime() <= hasta);
   let nodos = 0;
-  for (let k = 2; k <= Math.min(MAX_CUENTAS_SUMA, todas.length); k++) {
+  for (let k = 2; k <= Math.min(maxCuentas, todas.length); k++) {
     const xs = k >= 3 ? previas : todas;
+    const tol = tolK(k);
     if (xs.length < k) break;
     const acum = [0];
     for (const x of xs) acum.push(acum[acum.length - 1] + x.saldo);
@@ -998,11 +1002,11 @@ function _combinaciones(cuentas, monto, max = 5, { hasta = null } = {}) {
     const res = [];
     const rec = (inicio, elegidas, suma) => {
       if (res.length >= max || ++nodos > MAX_NODOS_SUMA) return;
-      if (elegidas.length === k) { if (Math.abs(suma - monto) <= TOL) res.push([...elegidas]); return; }
+      if (elegidas.length === k) { if (Math.abs(suma - monto) <= tol) res.push([...elegidas]); return; }
       const faltan = k - elegidas.length;
       for (let i = inicio; i <= xs.length - faltan; i++) {
-        if (suma + maxDesde(i, faltan) < monto - TOL) break; // ni con las más grandes que quedan alcanza
-        if (suma + xs[i].saldo > monto + TOL) continue;
+        if (suma + maxDesde(i, faltan) < monto - tol) break; // ni con las más grandes que quedan alcanza
+        if (suma + xs[i].saldo > monto + tol) continue;
         elegidas.push(xs[i]); rec(i + 1, elegidas, suma + xs[i].saldo); elegidas.pop();
       }
     };
@@ -1057,7 +1061,57 @@ function _mejorCoincidencia(cuentas, monto, { fechaDeposito = null } = {}) {
     combosDesc.sort((a, b) => a.length - b.length);
     return { tipo: 'descuento', cuentas: combosDesc[0].map(c => c._orig), alternativas: combosDesc.length - 1 };
   }
+  // Pronto pago a TODAS, también a las que ya no lo tienen (2026-12-18, pedido del usuario: BBVA 065849
+  // FERREMAT GARCIA $89,339.77 = 9 facturas −4 %, dos del 24/25-oct ya sin pronto pago en Kore).
+  const vencido = _coincidenciaDescuentoVencido(cuentas, monto, hasta);
+  if (vencido) return vencido;
   return { tipo: null, cuentas: [], alternativas: 0, aproximadas: _aproximadas(cuentas, monto) };
+}
+
+// Descuento vencido: hasta 12 facturas y ±3 centavos por factura (redondeo del cliente).
+const MAX_CUENTAS_VENCIDO = 12;
+const TOL_VENCIDO_POR_CUENTA = 0.03;
+
+/** % de pronto pago del cliente: el que más se repite entre sus cuentas que hoy lo tienen (null si ninguna). */
+function _porcentajeProntoPago(cuentas) {
+  const veces = new Map();
+  for (const c of cuentas) {
+    if (!c.conDescuento || !(c.saldo > TOL)) continue;
+    const p = c.conDescuento.porcentaje != null ? Number(c.conDescuento.porcentaje)
+      : _r2((1 - c.conDescuento.saldo / c.saldo) * 100);
+    if (!(p > 0 && p < 100)) continue;
+    veces.set(p, (veces.get(p) ?? 0) + 1);
+  }
+  let mejor = null;
+  for (const [p, n] of veces) if (!mejor || n > mejor.n) mejor = { p, n };
+  return mejor?.p ?? null;
+}
+
+/**
+ * Sin coincidencia: el cliente pudo tomar el pronto pago en TODAS las facturas, aun en las que ya
+ * se le venció. Con el % que el cliente tiene en sus otras cuentas se busca una factura o una
+ * combinación (hasta 12) que cuadre; las que ya no tenían descuento salen con conDescuento.vencido.
+ * Solo si al menos una de las elegidas tiene el descuento vencido (si no, ya se habría encontrado antes).
+ */
+function _coincidenciaDescuentoVencido(cuentas, monto, hasta) {
+  const p = _porcentajeProntoPago(cuentas);
+  if (p == null || !cuentas.some(c => c.saldo > TOL && !c.conDescuento)) return null;
+  const xs = cuentas.filter(c => c.saldo > TOL).map(c => {
+    let cd = c.conDescuento;
+    if (!cd) {
+      const saldo = _r2(c.saldo * (1 - p / 100));
+      cd = { saldo, monto: _r2(c.saldo - saldo), porcentaje: p, politica: null, vencido: true };
+    }
+    return { ...c, saldo: cd.saldo, _orig: { ...c, conDescuento: cd } };
+  });
+  const conVencida = combo => combo.some(c => c._orig.conDescuento.vencido);
+  const solas = xs.filter(c => Math.abs(c.saldo - monto) <= TOL && conVencida([c]));
+  if (solas.length) return { tipo: 'descuento_vencido', cuentas: [solas[0]._orig], alternativas: solas.length - 1 };
+  const combos = _combinaciones(xs, monto, 5, { hasta, maxCuentas: MAX_CUENTAS_VENCIDO, tolPorCuenta: TOL_VENCIDO_POR_CUENTA })
+    .filter(conVencida);
+  if (!combos.length) return null;
+  combos.sort((a, b) => a.length - b.length);
+  return { tipo: 'descuento_vencido', cuentas: combos[0].map(c => c._orig), alternativas: combos.length - 1 };
 }
 
 /** La fecha más reciente (Date o texto ISO), o null. */
@@ -1485,7 +1539,7 @@ async function excel({ q, tipo, banco } = {}) {
       { header: 'Cómo cuadra', key: 'como', width: 16 },
       { header: 'Concepto', key: 'concepto', width: 70 },
     ];
-    const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago' };
+    const COMO = { saldo: 'Saldo exacto', total: 'Total exacto', suma: 'Suma de saldos', descuento: 'Con descuento pronto pago', descuento_vencido: 'Con pronto pago (incluye vencido)' };
     const _textoPlataforma = v => {
       const pl = v.plataforma ?? {};
       const que = v.cuentas.length ? v.cuentas.map(k => k.remision).join(' + ') : (pl.tramo ? `ventas del ${pl.tramo.desde} al ${pl.tramo.hasta}` : '');

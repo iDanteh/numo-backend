@@ -20,7 +20,9 @@ const bankMovementSchema = new mongoose.Schema({
   concepto: { type: String, trim: true },
   // 2026-12-16: quién pagó según el estado de cuenta en PDF (nombre, cuenta / CLABE, RFC, concepto).
   // Lo usa Reportes › Cuentas y clientes (rastro y sugerencia); no cambia el concepto del banco.
-  ordenantePdf: { nombre: String, cuenta: String, rfc: String, concepto: String, fuente: String, clave: String },
+  // runId (2026-12-18): copiado de Bancos › Conciliación real (cuentas-clientes/estado-cuenta-real.sync.js);
+  // sin runId = cargado a mano (PDF de octubre).
+  ordenantePdf: { nombre: String, cuenta: String, rfc: String, concepto: String, fuente: String, clave: String, runId: String },
 
   // Montos
   deposito: { type: Number, default: null },

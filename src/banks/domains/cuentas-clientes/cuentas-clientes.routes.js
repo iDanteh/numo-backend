@@ -53,6 +53,15 @@ router.get('/posibles-proveedores', authenticate, permit(PERM), asyncHandler(asy
   res.json(await require('./posibles-proveedores.service').posiblesProveedores({ refrescar: req.query.refrescar === '1' }));
 }));
 
+// GET /api/cuentas-clientes/estado-cuenta/faltantes?banco=&todos=1 — depósitos de los estados de cuenta
+// subidos a Bancos › Conciliación real que NO están en Bancos, con quién pagó y cliente probable (2026-12-18).
+// Antes de responder copia lo nuevo de las corridas (barato si no hay cambios).
+router.get('/estado-cuenta/faltantes', authenticate, permit(PERM), asyncHandler(async (req, res) => {
+  const sync = require('./estado-cuenta-real.sync');
+  await sync.sincronizar();
+  res.json(await sync.faltantes({ banco: req.query.banco || null, todos: req.query.todos === '1' }));
+}));
+
 // GET /api/cuentas-clientes/cfdi/:uuid — detalle de una nota de crédito o factura (ventana flotante, 2026-12-16).
 router.get('/cfdi/:uuid', authenticate, permit(PERM), asyncHandler(async (req, res) => {
   const d = await require('./posibles-proveedores.service').detalleCfdi(req.params.uuid);

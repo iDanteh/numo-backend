@@ -20,6 +20,9 @@ const {
   matchSoft,
   matchCrossDate,
   evaluarCandidato,
+  nombreOrdenanteDeLinea,
+  nombreOrdenanteDeCandidato,
+  normalizarNombreOrdenante,
 } = require('./bank-match.predicates');
 
 describe('isBBVAPseudoAuth / authMatch / buildSoftEnrich (movidas verbatim)', () => {
@@ -474,5 +477,89 @@ describe('evaluarCandidato (cascade unificado 1a-1e, Fase 4)', () => {
     const linea = { hash: 'x', banco: 'BBVA', deposito: 100, saldo: 500 };
     const cand  = { hash: 'y', banco: 'Banamex', deposito: 999, saldo: 999 };
     expect(evaluarCandidato(linea, cand)).toBeNull();
+  });
+});
+
+describe('nombreOrdenanteDeLinea / nombreOrdenanteDeCandidato / normalizarNombreOrdenante (Capa 1i)', () => {
+  describe('nombreOrdenanteDeLinea', () => {
+    test('banco distinto de Banamex -> null aunque el concepto matchee "REF....CAJA"', () => {
+      const linea = {
+        banco: 'BBVA',
+        concepto: 'PAGO RECIBIDO DE REF.0000123456 PEDRO GOMEZ | CAJA 0005 AUT 04940474',
+      };
+      expect(nombreOrdenanteDeLinea(linea)).toBeNull();
+    });
+
+    test('formato no reconocido: "caja" en minúsculas pegado a otra palabra (sin límite de palabra) -> null', () => {
+      // "cajero" contiene "caja" como substring pero `\bCAJA\b` exige que termine
+      // ahí la palabra -- no matchea, a diferencia de "caja" sola (que sí matchea
+      // igual que "CAJA", por el flag /i del regex).
+      const linea = {
+        banco: 'Banamex',
+        concepto: 'PAGO RECIBIDO DE REF.0000123456 PEDRO GOMEZ | cajero 0005 AUT 04940474',
+      };
+      expect(nombreOrdenanteDeLinea(linea)).toBeNull();
+    });
+
+    test('formato no reconocido: falta el pipe antes de CAJA -> null', () => {
+      const linea = {
+        banco: 'Banamex',
+        concepto: 'PAGO RECIBIDO DE REF.0000123456 PEDRO GOMEZ CAJA 0005 AUT 04940474',
+      };
+      expect(nombreOrdenanteDeLinea(linea)).toBeNull();
+    });
+
+    test('formato no reconocido: "CAJA" aparece ANTES de "REF." en el concepto -> null', () => {
+      const linea = {
+        banco: 'Banamex',
+        concepto: 'PAGO RECIBIDO DE CAJA 0005 | REF.0000123456 PEDRO GOMEZ AUT 04940474',
+      };
+      expect(nombreOrdenanteDeLinea(linea)).toBeNull();
+    });
+
+    test('formato no reconocido: concepto sin nada de esta estructura -> null', () => {
+      const linea = { banco: 'Banamex', concepto: 'DEPOSITO EN EFECTIVO SUCURSAL CENTRO' };
+      expect(nombreOrdenanteDeLinea(linea)).toBeNull();
+    });
+
+    test('REGRESIÓN (fix guard numérico): token de referencia NO puramente numérico (residuo pegado sin espacio) -> null', () => {
+      // Antes del fix, `\d+` cortaba en "123456" y el residuo "A7" quedaba
+      // absorbido dentro del nombre capturado ("A7PEDRO GOMEZ") en vez de
+      // rechazar el formato.
+      const linea = {
+        banco: 'Banamex',
+        concepto: 'PAGO RECIBIDO DE REF.123456A7PEDRO GOMEZ | CAJA 0005 AUT 04940474',
+      };
+      expect(nombreOrdenanteDeLinea(linea)).toBeNull();
+    });
+  });
+
+  describe('nombreOrdenanteDeCandidato', () => {
+    test('con "Nombre del Emisor" presente -> se prefiere ese campo', () => {
+      const cand = {
+        concepto: 'Abono Interbancario | Referencia alfanumérica: 111222 | Nombre del Emisor: PEDRO GOMEZ',
+      };
+      expect(nombreOrdenanteDeCandidato(cand)).toBe('PEDRO GOMEZ');
+    });
+
+    test('solo "Referencia alfanumérica" presente (sin "Nombre del Emisor") -> fallback (caso real NESYU SA DE CV)', () => {
+      const cand = { concepto: 'Abono Interbancario | Referencia alfanumérica: NESYU SA DE CV' };
+      expect(nombreOrdenanteDeCandidato(cand)).toBe('NESYU SA DE CV');
+    });
+
+    test('ninguno de los dos campos presente -> null', () => {
+      const cand = { concepto: 'Abono Interbancario | Sin más datos' };
+      expect(nombreOrdenanteDeCandidato(cand)).toBeNull();
+    });
+  });
+
+  describe('normalizarNombreOrdenante', () => {
+    test('resultado normalizado de exactamente 3 caracteres -> null (bajo el umbral mínimo)', () => {
+      expect(normalizarNombreOrdenante('ABC')).toBeNull();
+    });
+
+    test('resultado normalizado de exactamente 4 caracteres -> se acepta (umbral mínimo)', () => {
+      expect(normalizarNombreOrdenante('ABCD')).toBe('ABCD');
+    });
   });
 });

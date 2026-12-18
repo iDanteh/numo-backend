@@ -35,6 +35,24 @@ async function _ventas(origen, soloNuevos = false) {
 // recalcula ese al momento.
 cron.schedule('10 8-20/2 * * 1-6', () => _ventas('de día (nuevos)', true), { timezone: 'America/Mexico_City' });
 
+// Estados de cuenta de Bancos › Conciliación real (2026-12-18): cada 10 min se copia quién pagó cada
+// depósito y los que faltan en Bancos (estado-cuenta-real.sync.js). Si cambió algo, se rearma el rastro
+// (aprende las CLABEs de los ya ligados) y se calcula la venta sugerida de los depósitos que ahora tienen
+// cliente probable (sin consultar a Kore los que ya tenían cálculo).
+let _ultimoEstadoCuenta = Promise.resolve();
+async function _estadoCuenta() {
+  try {
+    const r = await require('../domains/cuentas-clientes/estado-cuenta-real.sync').sincronizar();
+    if (!r.cambios) return;
+    console.log(`[CronCuentasClientes] conciliación real: ${r.aplicadas} corrida(s) copiada(s), ${r.quitadas} quitada(s), ${r.ordenantes} depósitos con quién pagó, ${r.faltantes} faltan en Bancos`);
+    await _correr('tras conciliación real');
+    await service.calcularTrasCarga('tras conciliación real');
+  } catch (err) {
+    console.error(`[CronCuentasClientes] Error al copiar la conciliación real: ${err.message}`);
+  }
+}
+cron.schedule('*/10 * * * *', () => { _ultimoEstadoCuenta = _ultimoEstadoCuenta.then(_estadoCuenta); }, { timezone: 'America/Mexico_City' });
+
 setTimeout(async () => {
   try {
     if (!(await OrdenanteCliente.estimatedDocumentCount())) await _correr('arranque');

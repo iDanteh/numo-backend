@@ -13,7 +13,7 @@ const cuentaSchema = new mongoose.Schema({
   id: String, remision: String, factura: String, fecha: String,
   total: Number, saldo: Number, almacen: String,
   // Pronto pago vigente en Kore: saldo con el descuento (SaldoActualCalculado) y de cuánto es
-  conDescuento: { type: new mongoose.Schema({ saldo: Number, monto: Number, porcentaje: Number, politica: String }, { _id: false }), default: null },
+  conDescuento: { type: new mongoose.Schema({ saldo: Number, monto: Number, porcentaje: Number, politica: String, vencido: Boolean }, { _id: false }), default: null },
 }, { _id: false });
 
 const ventaSugeridaSchema = new mongoose.Schema({
@@ -23,9 +23,10 @@ const ventaSugeridaSchema = new mongoose.Schema({
   nombre:    { type: String, default: null },
   // 'saldo' = una cuenta cuyo saldo cuadra · 'total' = una cuyo total cuadra ·
   // 'suma' = varias cuentas cuyos saldos suman el depósito · 'descuento' = una cuyo saldo con
-  // el descuento de pronto pago cuadra · null = ninguna cuadra
+  // el descuento de pronto pago cuadra · 'descuento_vencido' = con pronto pago a todas, también a las
+  // que ya no lo tenían (cuenta.conDescuento.vencido) · null = ninguna cuadra
   // 'plataforma' = depósito de Shopify / Stripe: venta(s) en línea de Kore menos la comisión
-  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', 'plataforma', null], default: null },
+  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', 'descuento_vencido', 'plataforma', null], default: null },
   cuentas:   { type: [cuentaSchema], default: [] },
   // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (las 3 más cercanas),
   // de la más cercana a la más lejana, con la diferencia (depósito − saldo).

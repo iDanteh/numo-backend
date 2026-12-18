@@ -775,6 +775,28 @@ router.put('/movements/:id/erp-ids',
   }),
 );
 
+// PATCH /api/banks/movements/:id/ficha-efectivo-ids  (remove individual)
+// arquitectura-erp-modal-fichas-efectivo (2026-12-17): mismo criterio de permiso que
+// PATCH .../erp-ids — 'banks:erp:unlink' es quien puede eliminar una vinculación existente.
+router.patch('/movements/:id/ficha-efectivo-ids',
+  authenticate,
+  permit('banks:erp:unlink'),
+  asyncHandler(async (req, res) => {
+    res.json(await service.updateFichaEfectivoIds(req.params.id, req.body.action, req.body.fichaEfectivoId, req.user));
+  }),
+);
+
+// PUT /api/banks/movements/:id/ficha-efectivo-ids  (replace full array)
+// Sin permit() propio, mismo motivo que PUT .../erp-ids: el alta ('banks:erp:link' o
+// 'banks:cobro') y la baja ('banks:erp:unlink') se resuelven dentro del servicio porque
+// depende de comparar contra el estado actual del movimiento.
+router.put('/movements/:id/ficha-efectivo-ids',
+  authenticate,
+  asyncHandler(async (req, res) => {
+    res.json(await service.setFichaEfectivoIds(req.params.id, req.body.fichaEfectivoIds, req.user));
+  }),
+);
+
 // Best-effort 2026-07-31 (mismo bug de fondo que en Solicitudes de Cobro, ver
 // collection-request.service.js#identificar paso 2b): el panel de cobros manual
 // (cobro-panel.component.ts + erp-modal.component.ts#confirmErp) arma erpLinks con el

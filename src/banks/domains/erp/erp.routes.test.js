@@ -99,6 +99,14 @@ jest.mock('./caja-transferencia-match.service', () => ({ buscarCandidatosBatch: 
 jest.mock('./caja-transferencia-confirm.service', () => ({ confirmarMatch: jest.fn() }));
 jest.mock('./caja-transferencia-descartar-manual.service', () => ({ descartarManual: jest.fn() }));
 jest.mock('./caja-transferencia-sync.service', () => ({ sincronizarTransferenciasCajasManual: jest.fn(), init: jest.fn() }));
+// ficha-efectivo-transferencia (2026-12-17, roadmap avisado por el usuario): reemplazo de
+// transferencias-cajas — mismo criterio de mock, servicios propios con sus propios tests
+// unitarios, acá solo se cubre el cableado HTTP.
+jest.mock('./FichaEfectivoMatch.model');
+jest.mock('./ficha-efectivo-transferencia-sync.service', () => ({ sincronizarPendientes: jest.fn() }));
+jest.mock('./ficha-efectivo-transferencia-match.service', () => ({ buscarCandidatosBatch: jest.fn() }));
+jest.mock('./ficha-efectivo-transferencia-confirm.service', () => ({ confirmarMatch: jest.fn() }));
+jest.mock('./ficha-efectivo-transferencia-descartar-manual.service', () => ({ descartarManual: jest.fn() }));
 jest.mock('./netpay-transacciones.service', () => ({ consultarTransaccionesNetpay: jest.fn() }));
 
 // Netpay: carga manual del reporte (Implementación 1) — límite de I/O real de las nuevas
@@ -184,6 +192,11 @@ const { buscarCandidatosBatch } = require('./caja-transferencia-match.service');
 const { confirmarMatch }   = require('./caja-transferencia-confirm.service');
 const { descartarManual }  = require('./caja-transferencia-descartar-manual.service');
 const { sincronizarTransferenciasCajasManual } = require('./caja-transferencia-sync.service');
+const FichaEfectivoMatch = require('./FichaEfectivoMatch.model');
+const { sincronizarPendientes: sincronizarFichaEfectivoTransferencias } = require('./ficha-efectivo-transferencia-sync.service');
+const { buscarCandidatosBatch: buscarCandidatosFichaEfectivoTransferencias } = require('./ficha-efectivo-transferencia-match.service');
+const { confirmarMatch: confirmarMatchFichaEfectivoTransferencia } = require('./ficha-efectivo-transferencia-confirm.service');
+const { descartarManual: descartarManualFichaEfectivoTransferencia } = require('./ficha-efectivo-transferencia-descartar-manual.service');
 const { consultarTransaccionesNetpay } = require('./netpay-transacciones.service');
 const {
   cargarReporte, iniciarCargaReporteJob, obtenerEstadoJobCarga,
@@ -1706,6 +1719,185 @@ describe('POST /transferencias-cajas/:id/descartar-manual', () => {
 
     const res = await request(app)
       .post('/transferencias-cajas/t-1/descartar-manual')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(409);
+  });
+});
+
+// ── Ficha de efectivo: transferencias (2026-12-17, roadmap avisado por el usuario) ─────────
+// Reemplazo de transferencias-cajas: mismo permiso banks:transferencias-caja, mismo criterio
+// de test (solo cableado HTTP — la lógica de cada service tiene sus propios tests unitarios).
+describe('POST /fichas-efectivo-transferencias/sincronizar-manual', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('responde 403 sin banks:transferencias-caja', async () => {
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/sincronizar-manual')
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(sincronizarFichaEfectivoTransferencias).not.toHaveBeenCalled();
+  });
+
+  test('delega en sincronizarPendientes y devuelve su resultado', async () => {
+    sincronizarFichaEfectivoTransferencias.mockResolvedValue({ nuevos: 3 });
+
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/sincronizar-manual')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ nuevos: 3 });
+  });
+});
+
+describe('GET /fichas-efectivo-transferencias/bandeja', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(router);
+  });
+
+  test('responde 403 sin banks:transferencias-caja', async () => {
+    const res = await request(app)
+      .get('/fichas-efectivo-transferencias/bandeja')
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(FichaEfectivoMatch.find).not.toHaveBeenCalled();
+  });
+
+  test('sincroniza primero y luego devuelve pendientes con sus candidatos calculados', async () => {
+    const pendiente = { _id: 'm-1', estatusMatch: 'pendiente', importe: 1500 };
+    sincronizarFichaEfectivoTransferencias.mockResolvedValue({ nuevos: 0 });
+    FichaEfectivoMatch.find = jest.fn(() => ({
+      sort: jest.fn(() => ({
+        lean: jest.fn().mockResolvedValue([pendiente]),
+      })),
+    }));
+    buscarCandidatosFichaEfectivoTransferencias.mockResolvedValue(new Map([['m-1', [[{ _id: 'mov-1' }]]]]));
+
+    const res = await request(app)
+      .get('/fichas-efectivo-transferencias/bandeja')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(200);
+    expect(sincronizarFichaEfectivoTransferencias).toHaveBeenCalledTimes(1);
+    expect(buscarCandidatosFichaEfectivoTransferencias).toHaveBeenCalledWith([pendiente]);
+    expect(res.body.pendientes).toEqual([{ match: pendiente, candidatos: [[{ _id: 'mov-1' }]] }]);
+  });
+
+  test('match sin entrada en el Map (defensivo): candidatos []', async () => {
+    const pendiente = { _id: 'm-2', estatusMatch: 'pendiente', importe: 500 };
+    sincronizarFichaEfectivoTransferencias.mockResolvedValue({ nuevos: 0 });
+    FichaEfectivoMatch.find = jest.fn(() => ({
+      sort: jest.fn(() => ({
+        lean: jest.fn().mockResolvedValue([pendiente]),
+      })),
+    }));
+    buscarCandidatosFichaEfectivoTransferencias.mockResolvedValue(new Map());
+
+    const res = await request(app)
+      .get('/fichas-efectivo-transferencias/bandeja')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(200);
+    expect(res.body.pendientes).toEqual([{ match: pendiente, candidatos: [] }]);
+  });
+});
+
+describe('POST /fichas-efectivo-transferencias/:id/confirmar', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use(router);
+  });
+
+  test('responde 403 sin banks:transferencias-caja', async () => {
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/m-1/confirmar')
+      .send({ movementIds: ['mov-1'] })
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(confirmarMatchFichaEfectivoTransferencia).not.toHaveBeenCalled();
+  });
+
+  test('delega en confirmarMatch con los movementIds del body y el usuario autenticado', async () => {
+    confirmarMatchFichaEfectivoTransferencia.mockResolvedValue({ match: { _id: 'm-1', estatusMatch: 'matcheada' }, movimientos: [] });
+
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/m-1/confirmar')
+      .send({ movementIds: ['mov-a', 'mov-b'] })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(200);
+    expect(confirmarMatchFichaEfectivoTransferencia).toHaveBeenCalledWith('m-1', ['mov-a', 'mov-b'], expect.objectContaining({ _id: 'user-test' }));
+    expect(res.body.match.estatusMatch).toBe('matcheada');
+  });
+
+  test('propaga el status code de un error de negocio (ej. ConflictError) a la respuesta', async () => {
+    const { ConflictError } = require('../../../shared/errors/AppError');
+    confirmarMatchFichaEfectivoTransferencia.mockRejectedValue(new ConflictError('El movimiento ya tiene un ID ERP vinculado'));
+
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/m-1/confirmar')
+      .send({ movementIds: ['mov-1'] })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(409);
+  });
+});
+
+describe('POST /fichas-efectivo-transferencias/:id/descartar-manual', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = express();
+    app.use(express.json());
+    app.use(router);
+  });
+
+  test('responde 403 sin banks:transferencias-caja', async () => {
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/m-1/descartar-manual')
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(descartarManualFichaEfectivoTransferencia).not.toHaveBeenCalled();
+  });
+
+  test('delega en descartarManual con el id y el usuario autenticado', async () => {
+    descartarManualFichaEfectivoTransferencia.mockResolvedValue({ match: { _id: 'm-1', estatusMatch: 'descartada-manual' } });
+
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/m-1/descartar-manual')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
+
+    expect(res.status).toBe(200);
+    expect(descartarManualFichaEfectivoTransferencia).toHaveBeenCalledWith('m-1', expect.objectContaining({ _id: 'user-test' }));
+    expect(res.body.match.estatusMatch).toBe('descartada-manual');
+  });
+
+  test('propaga el status code de un error de negocio (ej. ConflictError) a la respuesta', async () => {
+    const { ConflictError } = require('../../../shared/errors/AppError');
+    descartarManualFichaEfectivoTransferencia.mockRejectedValue(new ConflictError('Este match ya tiene candidato(s) para revisar'));
+
+    const res = await request(app)
+      .post('/fichas-efectivo-transferencias/m-1/descartar-manual')
       .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_TRANSFERENCIAS_CAJA]));
 
     expect(res.status).toBe(409);

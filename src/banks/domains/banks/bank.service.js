@@ -18,6 +18,8 @@ const { MOVEMENT_SCOPE, PERMISSIONS } = require('../../../shared/config/rbac');
 const rbacStore = require('../../../shared/services/rbac-store');
 const { logger }         = require('../../../shared/utils/logger');
 const { subirImagenFicha, eliminarImagenFicha, descargarImagenFicha } = require('./drive-fichas.service');
+// arquitectura-erp-modal-fichas-efectivo (2026-12-17): solo LEE el modelo de Daniel, no toca su código.
+const FichaEfectivo = require('../reportes-por-facturar/FichaEfectivo.model');
 // ── Constantes ────────────────────────────────────────────────────────────────
 
 const BANCOS_VALIDOS = [
@@ -1411,21 +1413,29 @@ async function importIndividual(mov, banco, userId, { auth0Sub } = {}) {
 // ERP_TOLERANCE importada de erp-cuadre.util.js (misma constante $1 MXN que
 // antes se declaraba acá inline — ver import al inicio del archivo).
 
-// Calcula saldoErp, uuidXML y status a partir de erpLinks del movimiento.
-// Para cada link:
+// Calcula saldoErp, uuidXML y status a partir de erpLinks Y fichaEfectivoLinks del
+// movimiento. Para cada erpLink:
 //   - Si saldoActual > 0  → usar saldoActual (pago parcial pendiente en ERP)
 //   - Si saldoActual es null o 0 → usar total del comprobante
 //     (ERP marcó la CxC como cobrada o no devolvió saldo; se compara contra
 //      el importe original para permitir la identificación manual o automática)
+// Para cada fichaEfectivoLink (arquitectura-erp-modal-fichas-efectivo, 2026-12-17):
+// suma directo su `importe` (snapshot de FichaEfectivo.totales.totalEntregar al vincular,
+// ver BankMovement.model.js) — las Fichas de efectivo no tienen saldo parcial como las
+// CxC, así que no hay equivalente a saldoActual/saldoPagado que resolver.
+//
+// CxC y Fichas de efectivo COEXISTEN y SUMAN al mismo saldoErp (decisión explícita del
+// usuario) — un depósito puede cubrirse con una combinación de ambas.
 //
 // Regla de identificación automática:
 //   saldoErp >= bankAmount - ERP_TOLERANCE
-//   Es decir: la CxC cubre o excede el depósito → identificado.
-//   Si la CxC es MENOR que el depósito → no_identificado (pago insuficiente).
+//   Es decir: CxC + fichas vinculadas cubren o exceden el depósito → identificado.
+//   Si la suma es MENOR que el depósito → no_identificado (pago insuficiente).
 function aplicarLogicaErp(mov) {
   const links = mov.erpLinks || [];
-  const saldoErp = links.length > 0
-    ? links.reduce((sum, l) => {
+  const fichaEfectivoLinks = mov.fichaEfectivoLinks || [];
+  const tieneVinculos = links.length > 0 || fichaEfectivoLinks.length > 0;
+  const saldoErpCxC = links.reduce((sum, l) => {
         // saldoPagadoTotal: monto acumulado cobrado por CUALQUIER forma de pago para este
         // link (ver cobro-panel _buildCobroSaldosErp) — es la fuente de verdad para saldoErp/
         // status: si el depósito bancario cubre la CxC aunque se haya pagado con cheque,
@@ -1447,8 +1457,9 @@ function aplicarLogicaErp(mov) {
             : (l.total ?? 0);
         }
         return sum + ref;
-      }, 0)
-    : null;
+      }, 0);
+  const saldoErpFichas = fichaEfectivoLinks.reduce((sum, l) => sum + (l.importe ?? 0), 0);
+  const saldoErp   = tieneVinculos ? saldoErpCxC + saldoErpFichas : null;
   const uuidXML    = links.find(l => l.folioFiscal)?.folioFiscal?.toUpperCase() ?? null;
   const bankAmount = Math.abs(mov.deposito ?? mov.retiro ?? 0);
   let status       = (saldoErp !== null && saldoErp >= bankAmount - ERP_TOLERANCE)
@@ -2001,6 +2012,216 @@ async function setErpIds(id, erpLinks, user, opts = {}) {
   return updated;
 }
 
+// ── Fichas de efectivo (arquitectura-erp-modal-fichas-efectivo, 2026-12-17) ──────────────
+// Mismo rol que updateErpIds/setErpIds (arriba), pero para Fichas de efectivo
+// (reportes-por-facturar, feature de Daniel) en vez de CxC. CxC y fichas COEXISTEN y suman
+// al mismo saldoErp (decisión explícita del usuario) — por eso ambos pares de funciones
+// conviven en el mismo archivo y comparten aplicarLogicaErp/resolvePrimeraIdentificacion/
+// historialVinculacion/identificadoPor.
+//
+// Diferencia deliberada con setErpIds: acá el snapshot (folio/sucursal/importe) se resuelve
+// SIEMPRE consultando nuestra propia colección FichaEfectivo — nunca se confía en lo que
+// mande el cliente. CxC es distinto (setErpIds confía en saldos que ya vinieron de un
+// preview en vivo contra Kore) porque Kore es una fuente externa sin acceso directo a BD
+// desde el cliente; FichaEfectivo sí es nuestra, así que no hay razón para no releerla.
+
+// arquitectura-erp-modal-fichas-efectivo (2026-12-17): fichaEfectivoEstado es un eje
+// SEPARADO de `status` (mismo criterio que conciliacionReal) — indica que las Fichas de
+// efectivo vinculadas, POR SÍ SOLAS, ya cuadran con el depósito. Deliberadamente no se toca
+// aplicarLogicaErp() ni sus otros call-sites: esto vive solo acá, en las 2 funciones que
+// tocan fichaEfectivoLinks. vinculadoEn es "primera vez que cuadró" (no se pisa en corridas
+// posteriores que sigan cuadrando), mismo espíritu que primeraIdentificacionAt.
+function _aplicarFichaEfectivoEstado(mov) {
+  const saldoFichas = (mov.fichaEfectivoLinks || []).reduce((s, l) => s + (l.importe ?? 0), 0);
+  const bankAmount  = Math.abs(mov.deposito ?? mov.retiro ?? 0);
+  const vinculado = (mov.fichaEfectivoLinks || []).length > 0 && saldoFichas >= bankAmount - ERP_TOLERANCE;
+
+  if (vinculado) {
+    if (mov.fichaEfectivoEstado?.estado !== 'vinculado') {
+      mov.fichaEfectivoEstado = { estado: 'vinculado', vinculadoEn: new Date() };
+    }
+    // ya era 'vinculado': se deja vinculadoEn existente intacto.
+  } else {
+    mov.fichaEfectivoEstado = null;
+  }
+}
+
+async function updateFichaEfectivoIds(id, action, fichaEfectivoId, user) {
+  if (action !== 'remove') throw new BadRequestError('Solo se acepta action "remove"');
+  if (!fichaEfectivoId || typeof fichaEfectivoId !== 'string' || !fichaEfectivoId.trim()) {
+    throw new BadRequestError('fichaEfectivoId inválido o vacío');
+  }
+  const cleanId = fichaEfectivoId.trim();
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  const linkRemovido = (mov.fichaEfectivoLinks || []).find(l => String(l.fichaEfectivoId) === cleanId);
+
+  mov.fichaEfectivoIds   = (mov.fichaEfectivoIds   || []).filter(x => String(x) !== cleanId);
+  mov.fichaEfectivoLinks = (mov.fichaEfectivoLinks || []).filter(l => String(l.fichaEfectivoId) !== cleanId);
+  if (linkRemovido) {
+    mov.historialVinculacion = [...(mov.historialVinculacion || []), {
+      at: new Date(), accion: 'desvinculado', fichaEfectivoId: cleanId, origen: 'ficha-efectivo-manual',
+      userId: user?._id ?? null, userNombre: user?.nombre ?? null, snapshot: linkRemovido,
+    }];
+  }
+  // Mismo criterio que updateErpIds: si ya no queda NINGÚN vínculo (ni CxC ni ficha), limpiar
+  // identificadoPor por completo; si no, solo quitar las entradas de esta ficha puntual.
+  if (mov.fichaEfectivoIds.length === 0 && (mov.erpIds || []).length === 0) {
+    mov.identificadoPor = [];
+  } else {
+    mov.identificadoPor = (mov.identificadoPor || []).filter(e => String(e.fichaEfectivoId ?? '') !== cleanId);
+  }
+
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
+  mov.saldoErp = saldoErp;
+  mov.uuidXML  = uuidXML;
+  mov.status   = status;
+  _aplicarFichaEfectivoEstado(mov);
+  const primeraId = resolvePrimeraIdentificacion(
+    mov.status,
+    { primeraIdentificacionAt: mov.primeraIdentificacionAt, primeraIdentificacionPor: mov.primeraIdentificacionPor },
+    user,
+  );
+  mov.primeraIdentificacionAt  = primeraId.primeraIdentificacionAt;
+  mov.primeraIdentificacionPor = primeraId.primeraIdentificacionPor;
+
+  await mov.save();
+
+  const updated = {
+    _id: mov._id, banco: mov.banco, fichaEfectivoIds: mov.fichaEfectivoIds, fichaEfectivoLinks: mov.fichaEfectivoLinks,
+    historialVinculacion: mov.historialVinculacion,
+    saldoErp: mov.saldoErp, uuidXML: mov.uuidXML, status: mov.status, identificadoPor: mov.identificadoPor,
+    fichaEfectivoEstado: mov.fichaEfectivoEstado,
+    vinculoRemovido: Boolean(linkRemovido),
+  };
+  emitToBanco(mov.banco, 'bank:movement:updated', updated);
+  return updated;
+}
+
+// opts.session: mismo propósito que en setErpIds (multi-bank-movement) — si el caller trae
+// una transacción Mongo real, el guardado se difiere al commit del caller y el emit también.
+async function setFichaEfectivoIds(id, fichaEfectivoIds, user, opts = {}) {
+  const { session = null } = opts;
+  if (!Array.isArray(fichaEfectivoIds)) throw new BadRequestError('fichaEfectivoIds debe ser un arreglo');
+  const nuevosIds = fichaEfectivoIds.map(x => String(x || '').trim()).filter(Boolean);
+
+  const movQuery = BankMovement.findById(id);
+  const mov = await (session ? movQuery.session(session) : movQuery);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  const antesIds = (mov.fichaEfectivoIds || []).map(String);
+  const seAgregaAlgo = nuevosIds.some(fid => !antesIds.includes(fid));
+  const seQuitaAlgo  = antesIds.some(fid => !nuevosIds.includes(fid));
+
+  // Mismo candado de "bloqueado por otro usuario" que setErpIds, generalizado a
+  // identificadoPor sin importar si las entradas son de CxC o de ficha.
+  const idPorSet = mov.identificadoPor ?? [];
+  const puedeDesvincularCualquiera = user?.role === 'admin' ||
+    await rbacStore.hasPermission(user?.role, 'banks:erp:unlink', user?.extraPermissions);
+  if (
+    user?.role !== 'admin' &&
+    mov.status === 'identificado' &&
+    idPorSet.length > 0 &&
+    !idPorSet.some(e => e.userId === user?._id) &&
+    (seAgregaAlgo || !puedeDesvincularCualquiera)
+  ) {
+    throw new ConflictError('Movimiento bloqueado: fue identificado por otro usuario');
+  }
+  if (seAgregaAlgo) {
+    const puedeVincular =
+      (await rbacStore.hasPermission(user?.role, 'banks:erp:link', user?.extraPermissions)) ||
+      (await rbacStore.hasPermission(user?.role, 'banks:cobro', user?.extraPermissions));
+    if (!puedeVincular) {
+      throw new ForbiddenError('No tienes permiso para vincular una Ficha de efectivo a este movimiento.');
+    }
+  }
+
+  // Resolver el snapshot de las fichas NUEVAS desde la DB — solo vigentes. Una ficha ya
+  // cancelada DESPUÉS de haber sido vinculada no se desvincula sola acá (eso requeriría un
+  // hook propio, análogo a los de transferencia-caja); solo se bloquea agregar una cancelada.
+  const fichasNuevasIds = nuevosIds.filter(fid => !antesIds.includes(fid));
+  let fichasDoc = [];
+  if (fichasNuevasIds.length > 0) {
+    fichasDoc = await FichaEfectivo.find({ _id: { $in: fichasNuevasIds }, estado: 'vigente' })
+      .select('folio anio sucursal centroCostoId totales.totalEntregar')
+      .lean();
+    const encontradasIds = new Set(fichasDoc.map(f => String(f._id)));
+    const faltantes = fichasNuevasIds.filter(fid => !encontradasIds.has(fid));
+    if (faltantes.length > 0) {
+      throw new BadRequestError(`Ficha(s) de efectivo no encontrada(s) o no vigente(s): ${faltantes.join(', ')}`);
+    }
+  }
+
+  const linksConservados = (mov.fichaEfectivoLinks || []).filter(l => nuevosIds.includes(String(l.fichaEfectivoId)));
+  const linksNuevos = fichasDoc.map(f => ({
+    fichaEfectivoId: f._id, folio: f.folio, anio: f.anio,
+    sucursal: f.sucursal, centroCostoId: f.centroCostoId, importe: f.totales?.totalEntregar ?? null,
+  }));
+  const fichaEfectivoLinksFinal = [...linksConservados, ...linksNuevos];
+
+  const historial = [...(mov.historialVinculacion || [])];
+  for (const fid of nuevosIds) {
+    if (!antesIds.includes(fid)) {
+      const link = fichaEfectivoLinksFinal.find(l => String(l.fichaEfectivoId) === fid);
+      historial.push({
+        at: new Date(), accion: 'vinculado', fichaEfectivoId: fid, origen: 'ficha-efectivo-manual',
+        userId: user?._id ?? null, userNombre: user?.nombre ?? null, snapshot: link ?? null,
+      });
+    }
+  }
+  const removidasIds = antesIds.filter(fid => !nuevosIds.includes(fid));
+  for (const fid of removidasIds) {
+    const linkRemovido = (mov.fichaEfectivoLinks || []).find(l => String(l.fichaEfectivoId) === fid);
+    historial.push({
+      at: new Date(), accion: 'desvinculado', fichaEfectivoId: fid, origen: 'ficha-efectivo-manual',
+      userId: user?._id ?? null, userNombre: user?.nombre ?? null, snapshot: linkRemovido ?? null,
+    });
+  }
+
+  mov.fichaEfectivoIds   = nuevosIds;
+  mov.fichaEfectivoLinks = fichaEfectivoLinksFinal;
+  mov.historialVinculacion = historial;
+
+  if (nuevosIds.length === 0 && (mov.erpIds || []).length === 0) {
+    mov.identificadoPor = [];
+  } else {
+    mov.identificadoPor = (mov.identificadoPor || []).filter(e => !e.fichaEfectivoId || nuevosIds.includes(String(e.fichaEfectivoId)));
+    for (const fid of fichasNuevasIds) {
+      mov.identificadoPor.push({
+        userId: user?._id ?? null, nombre: user?.nombre ?? null, fechaId: new Date(),
+        fichaEfectivoId: fid, source: null, runId: null,
+      });
+    }
+  }
+
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
+  mov.saldoErp = saldoErp;
+  mov.uuidXML  = uuidXML;
+  mov.status   = status;
+  _aplicarFichaEfectivoEstado(mov);
+  const primeraId = resolvePrimeraIdentificacion(
+    mov.status,
+    { primeraIdentificacionAt: mov.primeraIdentificacionAt, primeraIdentificacionPor: mov.primeraIdentificacionPor },
+    user,
+  );
+  mov.primeraIdentificacionAt  = primeraId.primeraIdentificacionAt;
+  mov.primeraIdentificacionPor = primeraId.primeraIdentificacionPor;
+
+  await mov.save({ session: session ?? undefined });
+
+  const updated = {
+    _id: mov._id, banco: mov.banco, fichaEfectivoIds: mov.fichaEfectivoIds, fichaEfectivoLinks: mov.fichaEfectivoLinks,
+    historialVinculacion: mov.historialVinculacion,
+    saldoErp: mov.saldoErp, uuidXML: mov.uuidXML, status: mov.status, identificadoPor: mov.identificadoPor,
+    fichaEfectivoEstado: mov.fichaEfectivoEstado,
+  };
+  if (!session) {
+    emitToBanco(mov.banco, 'bank:movement:updated', updated);
+  }
+  return updated;
+}
+
 async function getConfig(banco) {
   const cfg = await bankConfigRepo.findByBanco(banco);
   return cfg ?? { banco, cuentaContable: null, numeroCuenta: null };
@@ -2340,10 +2561,22 @@ async function exportMovements(filters) {
       : null;
 
     const links   = m.erpLinks || [];
+    // Bug real 2026-12-17 (reportado por el usuario): la columna "Serie-Folio Venta / Ficha"
+    // nunca consideraba fichaEfectivoLinks (vínculo manual de Ficha de efectivo, ver
+    // arquitectura-erp-modal-fichas-efectivo) — un movimiento identificado SOLO por ahí (sin
+    // ninguna CxC ni m.ficha) salía en blanco. De paso, un erpLink sintético de modo solo ficha
+    // (origen 'transferencia-caja'/'ficha-efectivo-transferencia', sin serie/folioExterno) caía
+    // al fallback `|| l.erpId` y mostraba el erpId crudo (ej. "FICHA-6b19d4…") en vez de nada —
+    // mismo criterio de exclusión que erpIdsReales()/esTransferenciaCaja() en el frontend.
+    const ORIGENES_SOLO_FICHA = new Set(['transferencia-caja', 'ficha-efectivo-transferencia']);
     const erpBase = links
+      .filter(l => !l.origen || !ORIGENES_SOLO_FICHA.has(l.origen))
       .map(l => (l.serie && l.folioExterno) ? `${l.serie}-${l.folioExterno}` : (l.folioExterno || l.erpId))
       .join(', ');
-    const erpIdsFicha = [erpBase, m.ficha ?? null].filter(Boolean).join(' · ') || null;
+    const fichaEfectivoBase = (m.fichaEfectivoLinks || [])
+      .map(l => `Ficha ${l.folio ?? '—'}/${l.anio ?? '—'}`)
+      .join(', ');
+    const erpIdsFicha = [erpBase, fichaEfectivoBase, m.ficha ?? null].filter(Boolean).join(' · ') || null;
 
     const rowData = {
       fecha:              formatUTCDate(m.fecha),
@@ -3534,7 +3767,9 @@ async function revertirConciliacion(runId, userId) {
 
 module.exports = {
   getCards, listMovements, getSummary, getStatusStats, getAvailableYears,
-  importFile, updateStatus, updateErpIds, setErpIds, setFicha, deleteFicha, adjuntarImagenFicha,
+  importFile, updateStatus, updateErpIds, setErpIds,
+  updateFichaEfectivoIds, setFichaEfectivoIds,
+  setFicha, deleteFicha, adjuntarImagenFicha,
   quitarImagenFicha, obtenerImagenFicha,
   registerErpUnlinkHook, _clearErpUnlinkHooksParaTests,
   getConfig, saveConfig, setSaldoInicial, listCategories, listIdentificadores, importIndividual,

@@ -1,0 +1,111 @@
+'use strict';
+
+jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn() }));
+jest.mock('../banks/BankMovement.model', () => ({ find: jest.fn() }));
+
+const FichaEfectivo = require('./FichaEfectivo.model');
+const BankMovement = require('../banks/BankMovement.model');
+const { foliosDelCampo, enVentana, resumir, listar } = require('./reportes-por-facturar.fichas-depositos');
+
+const consulta = docs => {
+  const q = { sort: () => q, limit: () => q, select: () => q, lean: async () => docs };
+  return q;
+};
+
+// Datos reales de producción (18-dic-2026): fichas CEDIS 12004 / 12007 / 12012.
+const F12004 = { _id: 'f4', folio: 12004, anio: 2026, sucursal: 'CEDIS', centroCostoId: 1, fechaInicio: '2026-12-15', fechaFin: '2026-12-15', estado: 'vigente', totales: { totalEntregar: 426225.58 }, createdAt: '2026-12-16T23:14:20Z' };
+const F12007 = { _id: 'f7', folio: 12007, anio: 2026, sucursal: 'CEDIS', centroCostoId: 1, fechaInicio: '2026-12-16', fechaFin: '2026-12-16', estado: 'vigente', totales: { totalEntregar: 403025.27 }, createdAt: '2026-12-17T17:46:14Z' };
+const F12012 = { _id: 'f12', folio: 12012, anio: 2026, sucursal: 'CEDIS', centroCostoId: 1, fechaInicio: '2026-12-17', fechaFin: '2026-12-17', estado: 'vigente', totales: { totalEntregar: 563074.53 }, createdAt: '2026-12-18T16:28:59Z' };
+const mv = (id, ficha, fecha, deposito, retiro = null, extra = {}) => ({ _id: id, banco: 'BBVA', fecha: `${fecha}T12:00:00Z`, folio: id, concepto: retiro ? 'CHEQUE PAGADO' : 'DEPOSITO EN EFECTIVO', deposito, retiro, status: 'identificado', ficha, fichaNombre: 'jorgecruz', ...extra });
+const MOVS = [
+  mv('065426', '12004', '2026-12-15', 17815.01), mv('065639', '12004', '2026-12-16', 1145.26), mv('065640', '12004', '2026-12-16', 10813.67),
+  mv('065641', '12004', '2026-12-16', 276.75), mv('065642', '12004', '2026-12-16', 68031.35), mv('065643', '12004', '2026-12-16', 119732.97),
+  mv('066095', '12007', '2026-12-17', 203025.27, null, { banco: 'Santander' }), mv('065894', '12007', '2026-12-17', 161391.08), mv('065895', '12007', '2026-12-17', 4336.07),
+  mv('065896', '12007', '2026-12-17', 1583.77), mv('065897', '12007', '2026-12-17', 5936.42), mv('065898', '12007', '2026-12-17', 26752.66),
+  mv('066187', '12012', '2026-12-18', 17002.83), mv('066188', '12012', '2026-12-18', 1218.05), mv('066189', '12012', '2026-12-18', 113356.9),
+  mv('066190', '12012', '2026-12-18', 118422.22), mv('066274', '12012', '2026-12-18', 6174.89), mv('066275', '12012', '2026-12-18', 221067.23),
+  mv('066265', '12012', '2026-12-18', null, 28067.85), mv('066267', '12012', '2026-12-18', null, 24863.83),
+  mv('066269', '12012', '2026-12-18', null, 3150), mv('066272', '12012', '2026-12-18', null, 29751),
+];
+
+describe('foliosDelCampo', () => {
+  test('lee uno o varios folios de ficha (MM + 3 dígitos)', () => {
+    expect(foliosDelCampo('12004')).toEqual([12004]);
+    expect(foliosDelCampo(' 12004 / 12007 ')).toEqual([12004, 12007]);
+    expect(foliosDelCampo('Ficha 01015')).toEqual([1015]);
+  });
+  test('ignora números que no son folio (mes 13+, más dígitos, vacío)', () => {
+    expect(foliosDelCampo('13004')).toEqual([]);
+    expect(foliosDelCampo('120045')).toEqual([]);
+    expect(foliosDelCampo(null)).toEqual([]);
+  });
+});
+
+describe('enVentana', () => {
+  test('acepta del inicio −3 días al fin +45 días; rechaza el mismo folio de otro año', () => {
+    expect(enVentana(F12004, '2026-12-16T12:00:00Z')).toBe(true);
+    expect(enVentana(F12004, '2026-12-12T12:00:00Z')).toBe(true);
+    expect(enVentana(F12004, '2027-01-28T12:00:00Z')).toBe(true);
+    expect(enVentana(F12004, '2027-12-16T12:00:00Z')).toBe(false);
+    expect(enVentana(F12004, '2026-12-01T12:00:00Z')).toBe(false);
+  });
+});
+
+describe('resumir', () => {
+  test('12012: depósitos + cheques pagados cubren la ficha (dif −0.27 → cuadra)', () => {
+    const r = resumir(F12012, MOVS.filter(m => m.ficha === '12012').map(m => ({ ...m, como: 'campo' })));
+    expect(r.sumaDepositos).toBe(477242.12);
+    expect(r.sumaCargos).toBe(85832.68);
+    expect(r.diferencia).toBe(-0.27);
+    expect(r.cuadre).toBe('cuadra');
+    expect([r.numDepositos, r.numCargos]).toEqual([6, 4]);
+  });
+  test('sin movimientos → sin', () => {
+    expect(resumir(F12004, []).cuadre).toBe('sin');
+  });
+});
+
+describe('listar', () => {
+  beforeEach(() => {
+    FichaEfectivo.find.mockReset();
+    BankMovement.find.mockReset();
+  });
+
+  test('las 3 fichas CEDIS con sus depósitos: 12004 falta, 12007 cuadra, 12012 cuadra', async () => {
+    const sinDeps = { ...F12004, _id: 'fx', folio: 12020, fechaInicio: '2026-12-18', fechaFin: '2026-12-18', createdAt: '2026-12-19T10:00:00Z' };
+    FichaEfectivo.find.mockReturnValue(consulta([F12012, F12007, F12004, sinDeps]));
+    BankMovement.find
+      .mockReturnValueOnce(consulta(MOVS))   // por campo Ficha
+      .mockReturnValueOnce(consulta([]));    // ligados
+    const r = await listar({ rfc: 'X', estado: 'vigente' });
+    expect(r.total).toBe(3);
+    expect(r.conteo).toMatchObject({ con: 3, sin: 1, cuadra: 2, falta: 1, sobra: 0 });
+    const by = Object.fromEntries(r.items.map(i => [i.folio, i]));
+    expect(by[12004]).toMatchObject({ numDepositos: 6, sumaDepositos: 217815.01, diferencia: 208410.57, cuadre: 'falta' });
+    expect(by[12007]).toMatchObject({ numDepositos: 6, sumaDepositos: 403025.27, diferencia: 0, cuadre: 'cuadra' });
+    expect(by[12012]).toMatchObject({ numDepositos: 6, numCargos: 4, cuadre: 'cuadra' });
+    expect(by[12004].depositos.every(d => d.como === 'campo')).toBe(true);
+  });
+
+  test('relación sin depósitos y búsqueda por folio del depósito', async () => {
+    const sinDeps = { ...F12004, _id: 'fx', folio: 12020, fechaInicio: '2026-12-18', fechaFin: '2026-12-18', createdAt: '2026-12-19T10:00:00Z' };
+    FichaEfectivo.find.mockReturnValue(consulta([F12007, F12004, sinDeps]));
+    BankMovement.find.mockReturnValueOnce(consulta(MOVS)).mockReturnValueOnce(consulta([]));
+    const sin = await listar({ rfc: 'X', relacion: 'sin' });
+    expect(sin.items.map(i => i.folio)).toEqual([12020]);
+
+    FichaEfectivo.find.mockReturnValue(consulta([F12007, F12004]));
+    BankMovement.find.mockReturnValueOnce(consulta(MOVS)).mockReturnValueOnce(consulta([]));
+    const dep = await listar({ rfc: 'X', q: '065639' });
+    expect(dep.items.map(i => i.folio)).toEqual([12004]);
+  });
+
+  test('ligado con "Ficha de efectivo +" y además con el folio escrito → ambos (sin duplicar)', async () => {
+    const m = mv('070001', '12007', '2026-12-17', 100, null, { fichaEfectivoLinks: [{ fichaEfectivoId: 'f7' }] });
+    const solo = mv('070002', null, '2026-12-17', 50, null, { fichaEfectivoLinks: [{ fichaEfectivoId: 'f7' }] });
+    FichaEfectivo.find.mockReturnValue(consulta([F12007]));
+    BankMovement.find.mockReturnValueOnce(consulta([m])).mockReturnValueOnce(consulta([m, solo]));
+    const r = await listar({ rfc: 'X' });
+    expect(r.items[0].depositos.map(d => [d.folio, d.como])).toEqual([['070001', 'ambos'], ['070002', 'ligado']]);
+  });
+});

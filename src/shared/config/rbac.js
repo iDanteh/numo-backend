@@ -179,6 +179,7 @@ const PERMISSIONS = Object.freeze({
   // Botón "Ventas" de la ficha (2026-12-17): quitar y agregar ventas; solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_VENTAS: 'reportes:fichas-efectivo:ventas',
   REPORTES_FICHAS_EFECTIVO_FUERA_PLAZO: 'reportes:fichas-efectivo:fuera-plazo', // Fuera de plazo (2026-12-17)
+  REPORTES_FICHAS_EFECTIVO_DEPOSITOS: 'reportes:fichas-efectivo:depositos', // Depósitos de cada ficha (2026-12-18)
   REPORTES_CUENTAS_CLIENTES: 'reportes:cuentas-clientes', // Cuentas y clientes (2026-12-10)
 });
 

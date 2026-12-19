@@ -70,6 +70,7 @@ const PERM_META = {
   'reportes:fichas-efectivo:anexo': { label: 'Fichas de efectivo: ver el anexo de ventas (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:ventas': { label: 'Fichas de efectivo: retirar y agregar ventas (botón Ventas; solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:fuera-plazo': { label: 'Fichas de efectivo: ventas fuera de plazo, desbloquear fichas (solo el administrador puede asignarlo)', module: 'Visor' },
+  'reportes:fichas-efectivo:depositos': { label: 'Fichas de efectivo: ver los depósitos de cada ficha (solo el administrador puede asignarlo)', module: 'Visor' },
   'visor:cierre-mes:revertir': { label: 'Revertir cierre de mes',   module: 'Visor' },
   'drive:read':         { label: 'Google Drive (leer)',             module: 'Drive' },
   'drive:import':       { label: 'Google Drive (importar)',         module: 'Drive' },

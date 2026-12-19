@@ -22,6 +22,19 @@ jest.mock('./VentaQuitadaFicha.model', () => ({
     for (const d of docs.filter(x => _match(x, q))) { Object.assign(d, $set); n++; }
     return { modifiedCount: n };
   }),
+  collection: {
+    bulkWrite: jest.fn(async ops => {
+      let n = 0;
+      for (const { updateOne: { filter, update } } of ops) {
+        for (const d of docs.filter(x => _match(x, filter))) {
+          Object.assign(d, update.$set);
+          for (const [k, v] of Object.entries(update.$push ?? {})) d[k] = [...(d[k] ?? []), v];
+          n++;
+        }
+      }
+      return { modifiedCount: n };
+    }),
+  },
 }));
 jest.mock('./reportes-por-facturar.fichas-alertas', () => ({
   obtenerConfig: jest.fn(async () => ({ diasAgregar: 30 })),
@@ -117,4 +130,24 @@ test('liberar: valida el formato, asigna número, no queda pendiente ni bloquea 
   expect(l.ventas.map(v => v.remision)).toEqual(['H0-1']);
   expect(l.liberadas.map(v => v.liberacion.numero)).toEqual([r.numero]);
   await expect(fp.liberar({ ...base, formato: FORMATO }, {})).rejects.toThrow(/ya se liberó/);
+});
+
+test('revertir liberación: las ventas vuelven a Por autorizar, la sucursal se vuelve a bloquear y queda el historial', async () => {
+  mockSeqLib = 0;
+  const r = await fp.liberar({ rfc: 'R', ids: [ID1], motivo: 'Nadie revisó las retiradas a tiempo', formato: FORMATO }, { nombre: 'daniel6' });
+  await expect(fp.exigirSinBloqueo({ rfc: 'R', centroCostoId: 5 })).resolves.toBeUndefined();
+  await expect(fp.revertirLiberacion({ rfc: 'R', numero: r.numero, motivo: 'corto' }, {})).rejects.toThrow(/10 letras/);
+  await expect(fp.revertirLiberacion({ rfc: 'R', numero: r.numero, motivo: 'Fue una prueba controlada', centroCostoIds: [7] }, {})).rejects.toThrow(/No tienes acceso/);
+  const v = await fp.revertirLiberacion({ rfc: 'R', numero: r.numero, motivo: 'Fue una prueba controlada' }, { nombre: 'saul' });
+  expect(v).toMatchObject({ numero: r.numero, revertidas: 1, sucursal: 'CEDIS', bloqueada: true });
+  expect(docs[0]).toMatchObject({ estado: 'quitada', bloqueoAvisadoEn: null, fueraPlazo: { autorizadaEn: null }, liberacion: { numero: null } });
+  expect(docs[0].liberacionesRevertidas).toEqual([expect.objectContaining({ numero: r.numero, responsable: 'Juan Pérez', motivoPlazo: 'Nadie revisó las retiradas a tiempo', motivo: 'Fue una prueba controlada', revertidaPor: expect.objectContaining({ nombre: 'saul' }) })]);
+  const l = await fp.listar({ rfc: 'R' });
+  expect(l.liberadas).toEqual([]);
+  expect(l.ventas.map(x => x.remision).sort()).toEqual(['A0-1', 'H0-1']);
+  await expect(fp.exigirSinBloqueo({ rfc: 'R', centroCostoId: 5 })).rejects.toMatchObject({ code: 'FICHA_BLOQUEADA_FUERA_PLAZO' });
+  await expect(fp.revertirLiberacion({ rfc: 'R', numero: r.numero, motivo: 'Fue una prueba controlada' }, {})).rejects.toThrow(/ya se revirtió/);
+  // Se puede volver a liberar con un número nuevo (el anterior queda anulado).
+  const r2 = await fp.liberar({ rfc: 'R', ids: [ID1], motivo: 'Nadie revisó las retiradas a tiempo', formato: FORMATO }, {});
+  expect(r2.numero).not.toBe(r.numero);
 });

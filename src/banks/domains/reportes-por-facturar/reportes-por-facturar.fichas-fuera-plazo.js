@@ -237,4 +237,44 @@ async function liberar({ rfc, ids, motivo, formato, centroCostoIds = null }, use
   return { numero, liberadas: vistas, siguenBloqueadas: restantes.length };
 }
 
-module.exports = { listar, autorizadasPendientes, exigirSinBloqueo, avisarBloqueo, avisarBloqueosNuevos, autorizar, liberar, siguienteNumeroLiberacion, DESTINOS };
+/**
+ * Revierte una autorización de liberación (2026-12-18, pedido del usuario): sus ventas regresan a
+ * "Por autorizar" (estado 'quitada', sin autorizar) y, si siguen fuera de plazo, la sucursal se vuelve a
+ * bloquear hasta que alguien las autorice o las libere otra vez. El número queda anulado (no se reutiliza)
+ * y la autorización revertida se guarda en liberacionesRevertidas. Se vuelve a avisar el bloqueo.
+ */
+async function revertirLiberacion({ rfc, numero, motivo, centroCostoIds = null }, user) {
+  if (!rfc) throw new BadRequestError('RFC requerido');
+  const num = String(numero ?? '').trim();
+  if (!num) throw new BadRequestError('Falta el número de autorización');
+  const m = String(motivo ?? '').trim();
+  if (m.length < 10) throw new BadRequestError('Escribe por qué se revierte la autorización (al menos 10 letras)');
+  const docs = await VentaQuitada.find({ rfc, estado: 'liberada', 'liberacion.numero': num }).lean();
+  if (!docs.length) throw new BadRequestError(`La autorización ${num} no existe o ya se revirtió`);
+  if (centroCostoIds) {
+    const permitidas = new Set([...centroCostoIds].map(Number));
+    const ajena = docs.find(d => !permitidas.has(Number(d.centroCostoId)));
+    if (ajena) throw new BadRequestError(`No tienes acceso a la sucursal ${ajena.sucursal ?? ''}`);
+  }
+  const quien = _usuario(user);
+  const en = new Date();
+  const r = await VentaQuitada.collection.bulkWrite(docs.map(d => ({
+    updateOne: {
+      filter: { _id: d._id, estado: 'liberada', 'liberacion.numero': num },
+      update: {
+        $set: {
+          estado: 'quitada', bloqueoAvisadoEn: null,
+          fueraPlazo: { autorizadaPor: { id: null, nombre: null }, autorizadaEn: null, motivo: null },
+          liberacion: { numero: null, en: null, por: { id: null, nombre: null }, destino: null, responsable: null, referencia: null, explicacion: null },
+          updatedAt: en,
+        },
+        $push: { liberacionesRevertidas: { ...d.liberacion, motivoPlazo: d.fueraPlazo?.motivo ?? null, revertidaEn: en, revertidaPor: quien, motivo: m.slice(0, 500) } },
+      },
+    },
+  })));
+  const desde = await _desde();
+  const restantes = await _bloqueantes({ rfc, centroCostoId: docs[0].centroCostoId });
+  return { numero: num, revertidas: r.modifiedCount, sucursal: docs[0].sucursal, bloqueada: restantes.length > 0, bloqueantes: restantes.length, desde };
+}
+
+module.exports = { listar, autorizadasPendientes, exigirSinBloqueo, avisarBloqueo, avisarBloqueosNuevos, autorizar, liberar, revertirLiberacion, siguienteNumeroLiberacion, DESTINOS };

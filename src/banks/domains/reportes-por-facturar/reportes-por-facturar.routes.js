@@ -194,6 +194,16 @@ router.post('/fichas/fuera-plazo/liberar', authenticate, permit(PERM_FICHAS), as
   res.json(await fueraPlazo.liberar({ rfc, ids, motivo, formato, centroCostoIds: permitidas }, req.user));
 }));
 
+// POST /fichas/fuera-plazo/liberar/revertir { rfc, numero, motivo } (2026-12-18): anula una autorización de
+// liberación; sus ventas vuelven a "Por autorizar" y la sucursal se vuelve a bloquear si siguen fuera de plazo.
+router.post('/fichas/fuera-plazo/liberar/revertir', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req))) throw new ForbiddenError('No tienes permiso para revertir autorizaciones de fuera de plazo');
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  const { rfc, numero, motivo } = req.body ?? {};
+  res.json(await fueraPlazo.revertirLiberacion({ rfc, numero, motivo, centroCostoIds: permitidas }, req.user));
+}));
+
 // Alertas de efectivo (2026-12-17): configuración que solo el administrador ve y cambia (Central de
 // configuración): días de las ventas en "Agregar", correos (Brevo) y avisos de quitar / agregar.
 const fichasAlertas = require('./reportes-por-facturar.fichas-alertas');

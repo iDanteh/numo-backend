@@ -85,6 +85,9 @@ const _puedeVentas = req => rbacStore.hasPermission(req.user?.role, PERM_VENTAS,
 const PERM_FUERA_PLAZO = 'reportes:fichas-efectivo:fuera-plazo';
 const _puedeFueraPlazo = req => rbacStore.hasPermission(req.user?.role, PERM_FUERA_PLAZO, req.user?.extraPermissions);
 const fueraPlazo = require('./reportes-por-facturar.fichas-fuera-plazo');
+const PERM_DEPOSITOS = 'reportes:fichas-efectivo:depositos';
+const _puedeDepositos = req => rbacStore.hasPermission(req.user?.role, PERM_DEPOSITOS, req.user?.extraPermissions);
+const fichasDepositos = require('./reportes-por-facturar.fichas-depositos');
 /**
  * Sucursales que puede consultar el usuario en Fichas de efectivo (2026-11-05):
  * null = todas (casilla "Todas"); si no, Set de ids — vacío = NINGUNA (2026-11-06,
@@ -219,6 +222,16 @@ router.get('/fichas/guardadas', authenticate, permit(PERM_FICHAS), asyncHandler(
   const centroCostoIds = permitidas ? [...permitidas] : null;
   const r = await fichasGuardadas.listar({ rfc, centroCostoId, centroCostoIds, q, estado, pagina, porPagina });
   res.json(Array.isArray(r) ? await _sinAnexoSiNoPuede(req, r) : { ...r, items: await _sinAnexoSiNoPuede(req, r.items) });
+}));
+
+// GET /fichas/depositos?rfc=&centroCostoId=&q=&estado=&relacion=con|sin|todas&cuadre=&pagina=&porPagina= (2026-12-18):
+// fichas guardadas con los movimientos de Bancos relacionados (folio en el campo Ficha o ligados). Solo lectura.
+router.get('/fichas/depositos', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeDepositos(req))) throw new ForbiddenError('No tienes permiso para ver los depósitos de las fichas');
+  const { rfc, centroCostoId, q, estado, relacion, cuadre, pagina, porPagina } = req.query;
+  const permitidas = centroCostoId ? await _exigirSucursal(req, centroCostoId) : await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  res.json(await fichasDepositos.listar({ rfc, centroCostoId, centroCostoIds: permitidas ? [...permitidas] : null, q, estado: estado || null, relacion: relacion || 'con', cuadre: cuadre || null, pagina, porPagina }));
 }));
 
 // GET /api/reportes-por-facturar/fichas/guardadas/:id?rfc=

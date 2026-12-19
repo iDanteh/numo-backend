@@ -14,7 +14,7 @@ beforeEach(() => {
 test('detecta cuando se pone o se quita (también por rol con *)', () => {
   expect(cambiosSoloAdmin([], [FICHAS])).toEqual([FICHAS]);
   expect(cambiosSoloAdmin([FICHAS], ['banks:read'])).toEqual([FICHAS]);
-  expect(cambiosSoloAdmin(['*'], ['banks:read'])).toEqual([FICHAS, 'reportes:fichas-efectivo:anexo', 'reportes:fichas-efectivo:ventas', 'reportes:fichas-efectivo:fuera-plazo']);
+  expect(cambiosSoloAdmin(['*'], ['banks:read'])).toEqual([FICHAS, 'reportes:fichas-efectivo:anexo', 'reportes:fichas-efectivo:ventas', 'reportes:fichas-efectivo:fuera-plazo', 'reportes:fichas-efectivo:depositos']);
   // Anexo de la ficha (2026-11-05): también solo lo asigna el administrador.
   expect(cambiosSoloAdmin([], ['reportes:fichas-efectivo:anexo'])).toEqual(['reportes:fichas-efectivo:anexo']);
   expect(cambiosSoloAdmin(['banks:read'], ['banks:read', 'visor:read'])).toEqual([]);

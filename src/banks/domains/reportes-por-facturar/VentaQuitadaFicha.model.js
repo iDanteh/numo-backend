@@ -60,6 +60,14 @@ const ventaQuitadaFichaSchema = new mongoose.Schema({
     referencia:  { type: String, default: null },
     explicacion: { type: String, default: null },
   },
+  // Liberaciones revertidas (2026-12-18, pedido del usuario): al revertir, la venta vuelve a 'quitada' sin
+  // autorizar (otra vez bloquea a su sucursal) y aquí queda el historial de la autorización anulada.
+  liberacionesRevertidas: [{
+    _id: false,
+    numero: String, en: Date, por: { id: String, nombre: String }, destino: String, responsable: String,
+    referencia: String, explicacion: String, motivoPlazo: String,
+    revertidaEn: Date, revertidaPor: { id: String, nombre: String }, motivo: String,
+  }],
 }, { timestamps: true, collection: 'fichas_ventas_quitadas' });
 
 // Un renglón solo se quita una vez.

@@ -288,6 +288,9 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   // guardado). Se piden a Kore los últimos DIAS_OTRAS_PREVIAS días de esta caja; lo más viejo
   // sigue saliendo de las fichas guardadas (_otrasSucursalesFacturadasHoy).
   const globalesOtrasHoy = new Set();
+  if (!previasKore.error) {
+    try { previasKore.lista = await _ligarPorDocumentosRelacionados(rfc, previasKore.lista, dia); } catch { /* sin liga extra */ }
+  }
   try {
     if (previasKore.error) throw previasKore.error;
     const previas = (previasKore.lista ?? [])
@@ -832,8 +835,43 @@ async function _otrasSucursalesFacturadasHoy({ rfc, serie, dia, asegurarReciente
  * cobro — solo si hay exactamente una (Kore guarda la fecha de la factura en hora local con
  * "Z": 6 h antes que la del cobro, por eso la ventana). Regresa copias de las cuentas ligadas.
  */
-async function _ligarContraEntrega(rfc, cuentas, serie, dia) {
+/**
+ * Factura que Kore no liga a la cuenta (2026-12-21, pedido del usuario: BERTIN BOANERGES JERONIMO
+ * MARTINEZ, pagos contra entrega CCE-261200110… del 19-dic, facturas individuales A0-261212260…
+ * timbradas 20 min después por el importe COMPLETO —el cobro fue con 4% de BON— y la cuenta de
+ * Kore sin factura): la copia ERP del CFDI trae la remisión en `documentosRelacionados`
+ * ({ Serie, Folio }). Solo si hay exactamente UNA factura vigente para esa remisión. Regresa copias.
+ * Solo facturas timbradas alrededor de `dia` (día anterior a día siguiente): lo que se factura
+ * después va como "sin factura" ese día de todos modos, y sin acotar la búsqueda es muy lenta.
+ */
+async function _ligarPorDocumentosRelacionados(rfc, cuentas, dia) {
   const lista = cuentas ?? [];
+  const sinFactura = lista.filter(c => !c.serieFactura && c.serieVenta && c.folioVenta);
+  if (!sinFactura.length || !dia) return lista;
+  const docs = await CFDI.find({
+    'emisor.rfc': rfc, fecha: _rangoCfdi(_masDias(dia, -1), _masDias(dia, 1)), tipoDeComprobante: 'I', source: 'ERP',
+    // Sin $or (con un $or por remisión Mongo dejaba de usar el índice emisor+fecha: 84 s); la serie se revisa abajo.
+    'documentosRelacionados.Folio': { $in: [...new Set(sinFactura.map(c => String(c.folioVenta).trim()))] },
+  }).select('uuid serie folio fecha documentosRelacionados satStatus erpStatus source').lean();
+  const porRemision = new Map();
+  for (const [uuid, f] of _vigentesPorUuid(docs ?? [])) {
+    for (const dr of f.documentosRelacionados ?? []) {
+      const k = `${_serie(dr.Serie)}-${String(dr.Folio ?? '').trim()}`;
+      if (!porRemision.has(k)) porRemision.set(k, new Map());
+      porRemision.get(k).set(uuid, f);
+    }
+  }
+  return lista.map(c => {
+    if (c.serieFactura || !c.serieVenta || !c.folioVenta) return c;
+    const fs = porRemision.get(`${_serie(c.serieVenta)}-${String(c.folioVenta).trim()}`);
+    if (!fs || fs.size !== 1) return c;
+    const [f] = fs.values();
+    return { ...c, serieFactura: _serie(f.serie), folioFactura: String(f.folio ?? '').trim() };
+  });
+}
+
+async function _ligarContraEntrega(rfc, cuentas, serie, dia) {
+  const lista = await _ligarPorDocumentosRelacionados(rfc, cuentas, dia);
   const usadas = new Set();
   const ligadas = new Map();
   for (const c of lista) {

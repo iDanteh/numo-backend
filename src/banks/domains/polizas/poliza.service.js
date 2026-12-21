@@ -5287,6 +5287,13 @@ async function _renglonesDepositoEfectivoFactura(poliza, movimientos, nombresCli
 
   const renglones = [];
   const contabilizados = new Set();
+  // Un depósito que además paga tickets que NO son depósito en efectivo de esta
+  // póliza (otra factura, un anticipo OPA, otro día) sale solo por lo aplicado
+  // a esta venta, nunca completo: lo demás se contabiliza en su propia póliza
+  // (nov-dic: 057650 $75,686.22 también paga 5 facturas A0 de octubre; 061991
+  // $80,000 también es del anticipo OPA-01554).
+  const ticketsDeEstaPoliza = new Set(entradas.map(({ m }) => `${m[1].toUpperCase()}-${m[2]}`));
+  const pagaOtros = b => (b.erpLinks ?? []).some(l => !ticketsDeEstaPoliza.has(`${String(l.serie ?? '').toUpperCase()}-${String(l.folioExterno ?? '')}`));
   for (const { d, m } of entradas) {
     const ticket = `${m[1].toUpperCase()}-${m[2]}`;
     const suyos = depositos.filter(b => /^\d{6}$/.test(String(b.folio ?? ''))
@@ -5321,6 +5328,7 @@ async function _renglonesDepositoEfectivoFactura(poliza, movimientos, nombresCli
         debe: Math.round(monto * 100) / 100, haber: 0,
         cfdiUuid: d.cfdiUuid ?? null, _subcodigo: 21, _categoria: null,
         _ordenCobro: ORDEN_COBRO.TRANSFERENCIA,
+        _soloAplicado: pagaOtros(b),
         _tipoDesglose: 'Depósito',
         _detalle: [{
           cfdiUuid: d.cfdiUuid ?? null, serie: ticket, monto: Math.round(Number(d.monto) * 100) / 100,
@@ -5505,7 +5513,7 @@ function _inyectarDepositosAnticipo(bloques, renglones) {
  */
 async function _unificarRenglonesPorDepositoBancario(bloques) {
   // Los depósitos de una ficha de efectivo van por lo aplicado a sus ventas, no completos.
-  const esRenglonBanco = m => !m._fichaEfectivo && Number(m.debe) > 0 && !(Number(m.haber) > 0)
+  const esRenglonBanco = m => !m._fichaEfectivo && !m._soloAplicado && Number(m.debe) > 0 && !(Number(m.haber) > 0)
     && /^\d{6}$/.test(m.serie || '') && String(m.cuenta?.codigo || '').startsWith('1102');
 
   const porFolio = new Map(); // folio → [{ bloque, mov }]

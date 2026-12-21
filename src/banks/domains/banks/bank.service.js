@@ -634,9 +634,9 @@ async function listMovements(filters) {
 
     // ── Campo calculado para ordenar por diferencia ──────────────────────────
     // ERP_DIFERENCIA_AGG_EXPR (erp-cuadre.util.js) — misma fórmula y gate que
-    // erpDiferencia() en el frontend: null si no hay saldoErp o no hay CxC
-    // vinculadas (en vez de tratarlos como 0, que antes producía una
-    // "diferencia" fantasma igual al depósito completo).
+    // erpDiferencia() en el frontend: null si no hay saldoErp o no hay ningún
+    // vínculo, CxC o Ficha de efectivo (en vez de tratarlos como 0, que antes
+    // producía una "diferencia" fantasma igual al depósito completo).
     if (rawSortBy === 'diferencia') {
       pipeline.push({ $addFields: { _diferencia: ERP_DIFERENCIA_AGG_EXPR } });
     }
@@ -748,9 +748,10 @@ async function getSummary(fechaInicio, fechaFin) {
 
 async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } = {}) {
   const bancoValidado = BANCOS_VALIDOS.includes(banco) ? banco : null;
-  const { movements, sinFecha, sinImporte, summary, errors } = await parseBankFile(buffer, bancoValidado);
-  const sinFechaMovs   = sinFecha   || [];
-  const sinImporteMovs = sinImporte || [];
+  const { movements, sinFecha, sinImporte, summary, errors, saldoWarnings } = await parseBankFile(buffer, bancoValidado);
+  const sinFechaMovs   = sinFecha      || [];
+  const sinImporteMovs = sinImporte    || [];
+  const saldoWarningsList = saldoWarnings || [];
 
   if (!movements.length && errors.length) {
     const err = new Error('No se pudo procesar ninguna hoja del archivo');
@@ -1320,6 +1321,19 @@ async function importFile(buffer, banco, userId, { auth0Sub, nombre, filename } 
         banco:    m.banco,
         concepto: (m.concepto || '').substring(0, 100),
         fecha:    m.fecha,
+      })),
+      // Advertencia NO bloqueante: huecos de saldo detectados dentro del propio
+      // archivo subido (saldo[i] no encadena con saldo[i-1] + deposito - retiro).
+      // No impide el import — solo señala para revisión manual (ver bug real:
+      // 7 movimientos BBVA de noviembre 2026 perdidos sin que nada lo detectara).
+      saldoWarnings: saldoWarningsList.map(w => ({
+        banco:         w.banco,
+        fecha:         w.fecha,
+        concepto:      (w.concepto || '').substring(0, 100),
+        saldoAnterior: w.saldoAnterior,
+        saldoEsperado: w.saldoEsperado,
+        saldoReal:     w.saldoReal,
+        diferencia:    w.diferencia,
       })),
     };
 }

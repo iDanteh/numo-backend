@@ -225,6 +225,15 @@ router.post('/dni/reversion/generar',
   }),
 );
 
+// POST /api/polizas/dni/:id/actualizar — rehace la póliza con lo que hoy hay en Bancos para su periodo
+router.post('/dni/:id/actualizar',
+  authenticate,
+  permit('polizas:write'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.actualizar(req.params.id, req.user));
+  }),
+);
+
 // GET /api/polizas/dni/:id — detalle con los depósitos
 router.get('/dni/:id',
   authenticate,

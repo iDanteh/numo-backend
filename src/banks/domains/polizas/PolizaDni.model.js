@@ -45,6 +45,8 @@ const polizaDniSchema = new mongoose.Schema({
   generadoPor:  { userId: String, nombre: String },
   canceladaPor: { userId: String, nombre: String },
   canceladaEn:  Date,
+  actualizadaPor: { userId: String, nombre: String },
+  actualizadaEn:  Date,
   motivoCancelacion: String,
 }, { timestamps: true, collection: 'polizas_dni' });
 

@@ -64,9 +64,11 @@ function _conceptoPoliza(banco, fechaInicio, fechaFin) {
 }
 
 /** movimientoId → folio de la póliza DNI vigente en la que ya está. */
-async function _yaEnPolizaVigente(ids) {
+async function _yaEnPolizaVigente(ids, excluirId = null) {
   if (!ids.length) return new Map();
-  const polizas = await PolizaDni.find({ estado: 'vigente', tipo: { $ne: 'reversion' }, 'bancos.movimientos.movimientoId': { $in: ids } })
+  const q = { estado: 'vigente', tipo: { $ne: 'reversion' }, 'bancos.movimientos.movimientoId': { $in: ids } };
+  if (excluirId) q._id = { $ne: excluirId };
+  const polizas = await PolizaDni.find(q)
     .select('bancos.banco bancos.folio bancos.movimientos.movimientoId fechaInicio fechaFin').lean();
   const set = new Set(ids);
   const res = new Map();
@@ -84,7 +86,7 @@ async function _yaEnPolizaVigente(ids) {
  * Depósitos no identificados del periodo, por banco. Los que ya están en una póliza DNI
  * vigente se regresan aparte (`yaEnPoliza`) y no cuentan en los totales.
  */
-async function candidatos({ fechaInicio, fechaFin }) {
+async function candidatos({ fechaInicio, fechaFin, excluirId = null }) {
   _validarPeriodo(fechaInicio, fechaFin);
   const movs = await BankMovement.find({
     isActive: true,
@@ -94,7 +96,7 @@ async function candidatos({ fechaInicio, fechaFin }) {
     fecha:    { $gte: _inicioDia(fechaInicio), $lte: _finDia(fechaFin) },
   }).select('_id banco fecha folio concepto deposito saldoErp referenciaNumerica numeroAutorizacion').sort({ banco: 1, fecha: 1, folio: 1 }).lean();
 
-  const ya = await _yaEnPolizaVigente(movs.map(m => String(m._id)));
+  const ya = await _yaEnPolizaVigente(movs.map(m => String(m._id)), excluirId);
   const porBanco = new Map();
   const yaEnPoliza = [];
   const sinCuenta = new Map();
@@ -146,9 +148,11 @@ function _folioInicial(folioInicial, siguiente) {
 }
 
 /** movimientoId → { polizaId, folio } de la reversión vigente en la que ya está. */
-async function _yaRevertidos(ids) {
+async function _yaRevertidos(ids, excluirId = null) {
   if (!ids.length) return new Map();
-  const revs = await PolizaDni.find({ estado: 'vigente', tipo: 'reversion', 'bancos.movimientos.movimientoId': { $in: ids } })
+  const q = { estado: 'vigente', tipo: 'reversion', 'bancos.movimientos.movimientoId': { $in: ids } };
+  if (excluirId) q._id = { $ne: excluirId };
+  const revs = await PolizaDni.find(q)
     .select('bancos.folio bancos.movimientos.movimientoId').lean();
   const set = new Set(ids);
   const res = new Map();
@@ -197,7 +201,7 @@ async function generar({ fechaInicio, fechaFin, folioInicial }, user) {
  * otros, reclasificado, oculto o eliminado) con fecha de salida dentro del periodo y que no están
  * en otra reversión vigente. Por banco; el importe es el mismo con el que entraron a la DNI.
  */
-async function candidatosReversion({ fechaInicio, fechaFin }) {
+async function candidatosReversion({ fechaInicio, fechaFin, excluirId = null }) {
   _validarPeriodo(fechaInicio, fechaFin);
   const desde = _inicioDia(fechaInicio).getTime() + 6 * 3600000; // días de México para la identificación
   const hasta = _finDia(fechaFin).getTime() + 6 * 3600000;
@@ -209,7 +213,7 @@ async function candidatosReversion({ fechaInicio, fechaFin }) {
   const ids = [...new Set(filas.map(f => f.movimientoId))];
   const [actuales, revertidos] = await Promise.all([
     ids.length ? BankMovement.find({ _id: { $in: ids } }).select('_id status isActive oculto identificadoPor.fechaId primeraIdentificacionAt updatedAt').lean() : [],
-    _yaRevertidos(ids),
+    _yaRevertidos(ids, excluirId),
   ]);
   const actualDe = new Map(actuales.map(a => [String(a._id), a]));
   const porBanco = new Map();
@@ -259,10 +263,48 @@ async function generarReversion({ fechaInicio, fechaFin, folioInicial }, user) {
   return { poliza: _resumen(doc.toObject()) };
 }
 
+/**
+ * ↻ Actualizar (2026-12-21): rehace la póliza con lo que hoy hay en Bancos para su periodo
+ * (estados de cuenta cargados después, depósitos que ya se identificaron antes de importarla en
+ * CONTPAQ). Conserva el folio de cada banco que sigue; un banco nuevo toma el siguiente folio.
+ * Una DNI con reversiones vigentes no se actualiza (cancelar la reversión primero).
+ */
+async function actualizar(id, user) {
+  const p = await PolizaDni.findById(id);
+  if (!p) throw new NotFoundError('Póliza DNI');
+  if (p.estado !== 'vigente') throw new ValidationError('Solo se actualizan pólizas vigentes.');
+  const rev = p.tipo === 'reversion';
+  if (!rev) {
+    const revs = await PolizaDni.countDocuments({ estado: 'vigente', tipo: 'reversion', 'bancos.movimientos.polizaDniId': String(p._id) });
+    if (revs) throw new ValidationError('Esta póliza DNI ya tiene reversiones vigentes: cancélalas primero para actualizarla.');
+  }
+  const args = { fechaInicio: p.fechaInicio, fechaFin: p.fechaFin, excluirId: p._id };
+  const c = rev ? await candidatosReversion(args) : await candidatos(args);
+  if (!c.bancos.length) {
+    throw new ValidationError(rev
+      ? 'Ya no hay depósitos identificados por revertir en ese periodo: si no la quieres, cancela la reversión.'
+      : 'Ya no hay depósitos no identificados en ese periodo: si no la quieres, cancela la póliza.');
+  }
+  const folioDe = new Map((p.bancos ?? []).map(b => [b.banco, b.folio]));
+  let siguiente = await _siguienteFolio(rev ? 'reversion' : 'dni');
+  const antes = { total: p.total, movimientos: p.movimientos };
+  p.bancos = c.bancos.map(b => ({
+    banco: b.banco, cuenta: b.cuenta, folio: folioDe.get(b.banco) ?? siguiente++, total: b.total,
+    movimientos: b.movimientos.map(({ dia, periodoDni, ...m }) => m),
+  }));
+  p.total = c.total;
+  p.movimientos = c.movimientos;
+  p.actualizadaPor = _usuario(user);
+  p.actualizadaEn = new Date();
+  await p.save();
+  return { poliza: _resumen(p.toObject()), antes, quitados: [...folioDe.keys()].filter(b => !c.bancos.some(x => x.banco === b)) };
+}
+
 function _resumen(p) {
   return {
     _id: String(p._id), tipo: p.tipo ?? 'dni', fechaInicio: p.fechaInicio, fechaFin: p.fechaFin, fecha: p.fecha, estado: p.estado,
     total: p.total, movimientos: p.movimientos, createdAt: p.createdAt, generadoPor: p.generadoPor,
+    actualizadaPor: p.actualizadaPor ?? null, actualizadaEn: p.actualizadaEn ?? null,
     canceladaPor: p.canceladaPor ?? null, canceladaEn: p.canceladaEn ?? null, motivoCancelacion: p.motivoCancelacion ?? null,
     bancos: (p.bancos ?? []).map(b => ({ banco: b.banco, cuenta: b.cuenta, folio: b.folio, total: b.total, movimientos: (b.movimientos ?? []).length })),
   };
@@ -382,6 +424,6 @@ async function excel(id) {
 }
 
 module.exports = {
-  CUENTA_DNI, candidatos, generar, candidatosReversion, generarReversion, listar, detalle, cancelar, excel, generarExcel,
+  CUENTA_DNI, candidatos, generar, actualizar, candidatosReversion, generarReversion, listar, detalle, cancelar, excel, generarExcel,
   _montoDni, _conceptoPoliza,
 };

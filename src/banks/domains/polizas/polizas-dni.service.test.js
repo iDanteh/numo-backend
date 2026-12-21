@@ -1,7 +1,7 @@
 'use strict';
 
 jest.mock('../banks/BankMovement.model', () => ({ find: jest.fn() }));
-jest.mock('./PolizaDni.model', () => ({ find: jest.fn(), aggregate: jest.fn(), create: jest.fn(), findById: jest.fn() }));
+jest.mock('./PolizaDni.model', () => ({ find: jest.fn(), aggregate: jest.fn(), create: jest.fn(), findById: jest.fn(), countDocuments: jest.fn() }));
 
 const ExcelJS = require('exceljs');
 const BankMovement = require('../banks/BankMovement.model');
@@ -124,5 +124,38 @@ describe('reversión (2026-12-21)', () => {
     expect(filas[0].slice(2, 7)).toEqual(['3', 2, '1', '0', 'REVERSION DEPOSITOS NO IDENTIFICADOS BBVA ENERO 2027']);
     expect(filas[1]).toEqual(['M1', 2103030001, '070001', 0, 500, 0, 0, 'REV DNI 5 05/12/2026 DEP A', 1, '']);
     expect(filas[2]).toEqual(['M1', 1102011001, '070001', 1, 500, 21, 0, 'REV DNI 5 05/12/2026 DEP A', 1, '']);
+  });
+});
+
+describe('actualizar (2026-12-21)', () => {
+  test('rehace la póliza con lo de hoy en Bancos: conserva folio del banco, banco nuevo toma el siguiente, excluye la propia póliza', async () => {
+    const doc = {
+      _id: 'P1', tipo: 'dni', estado: 'vigente', fechaInicio: '2026-12-01', fechaFin: '2026-12-31', total: 500, movimientos: 1,
+      bancos: [{ banco: 'BBVA', cuenta: '1102011001', folio: 7, total: 500, movimientos: [{ movimientoId: 'a', monto: 500 }] }],
+      save: jest.fn(async () => {}),
+      toObject() { return this; },
+    };
+    PolizaDni.findById.mockResolvedValue(doc);
+    PolizaDni.countDocuments.mockResolvedValue(0);
+    PolizaDni.aggregate.mockResolvedValue([{ max: 9 }]);
+    BankMovement.find.mockReturnValue(cadena([
+      { _id: 'a', banco: 'BBVA', fecha: new Date('2026-12-05T12:00:00Z'), folio: '070001', concepto: 'DEP', deposito: 500 },
+      { _id: 'n', banco: 'Banamex', fecha: new Date('2026-12-20T12:00:00Z'), folio: '070099', concepto: 'NUEVO', deposito: 800 },
+    ]));
+    PolizaDni.find.mockImplementation((q) => {
+      expect(q._id).toEqual({ $ne: 'P1' }); // no se cuenta a sí misma como "ya en póliza"
+      return { select: () => ({ lean: async () => [] }) };
+    });
+    const r = await dni.actualizar('P1', { nombre: 'yo' });
+    expect(doc.bancos.map(b => [b.banco, b.folio, b.total])).toEqual([['BBVA', 7, 500], ['Banamex', 10, 800]]);
+    expect(doc.total).toBe(1300);
+    expect(doc.actualizadaPor.nombre).toBe('yo');
+    expect(r.antes).toEqual({ total: 500, movimientos: 1 });
+  });
+
+  test('DNI con reversión vigente no se actualiza', async () => {
+    PolizaDni.findById.mockResolvedValue({ _id: 'P1', tipo: 'dni', estado: 'vigente' });
+    PolizaDni.countDocuments.mockResolvedValue(1);
+    await expect(dni.actualizar('P1', {})).rejects.toThrow(/reversiones vigentes/);
   });
 });

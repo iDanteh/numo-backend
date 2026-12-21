@@ -270,7 +270,17 @@ async function construirVerdadBancaria(movimientos, rfc, fechaReferencia = null,
           ? Math.round((montoBancoReal - (m.erpLinks ?? []).reduce((s, l) => s + (typeof l.saldoPagado === 'number' ? l.saldoPagado : Number(l.total) || 0), 0)) * 100) / 100
           : null,
       };
+      // Tickets (serie-folioExterno) de este depósito ligados a este uuid — en
+      // una Global el uuid es de decenas de tickets (ver `_bancarioDelTicketCruce`).
       if (!todosPorUuid.has(uuidResuelto)) todosPorUuid.set(uuidResuelto, new Map());
+      const ticketLink = link.serie && link.folioExterno
+        ? `${String(link.serie).trim().toUpperCase()}-${String(link.folioExterno).trim()}` : null;
+      const prevDeposito = todosPorUuid.get(uuidResuelto).get(candidato._idDeposito);
+      candidato._tickets = [...new Set([...(prevDeposito?._tickets ?? []), ...(ticketLink ? [ticketLink] : [])])];
+      const actualMismoDeposito = mapa.get(uuidResuelto);
+      if (actualMismoDeposito && actualMismoDeposito._idDeposito === candidato._idDeposito) {
+        actualMismoDeposito._tickets = candidato._tickets;
+      }
       todosPorUuid.get(uuidResuelto).set(candidato._idDeposito, { ...candidato });
       const actual = mapa.get(uuidResuelto);
       if (!actual) {
@@ -2400,6 +2410,23 @@ const REGLA_COBRANZA_NO_IDENTIFICADO     = 'NI';
 const CUENTA_DEPOSITOS_NO_IDENTIFICADOS  = '2103030001';
 const ORDEN_COBRO_POR_LABEL_CONSOLIDADO = { EFECTIVO: ORDEN_COBRO.EFECTIVO, TARJETA: ORDEN_COBRO.TARJETA, SF: ORDEN_COBRO.SF, PUNTOS: ORDEN_COBRO.PUNTOS };
 
+// Cobro de otra sucursal (Cargo 'Venta' sin serieVentaTicket, concepto
+// "<cliente> / <serieVenta-folioVenta>", ver cfdi-poliza-generator): su uuid
+// suele ser la Global de la sucursal vendedora, así que `verdadBancaria` (por
+// uuid) puede traer el depósito de OTRO ticket de esa Global. Solo vale un
+// depósito ligado a ESE ticket (2026-12-21, Símbolos 18-dic póliza 615:
+// B0-261205543 tarjeta $2,789.32 salía como el depósito en efectivo Azteca
+// 066372 de $2,253.00 de B0-261205519, de Hidalgo, misma Global B0-261202358).
+function _bancarioDelTicketCruce(m, bancario) {
+  if (!bancario || (m.serieVentaTicket && m.folioVentaTicket) || m.tipoOrigen !== 'Venta') return bancario;
+  const ticket = /\/\s*([A-Z0-9]+-\d+)\s*$/i.exec(String(m.concepto ?? ''))?.[1]?.toUpperCase();
+  if (!ticket || ticket === String(m.serie ?? '').trim().toUpperCase()) return bancario;
+  const suyos = (bancario._candidatos ?? [bancario]).filter(c => (c._tickets ?? []).includes(ticket));
+  if (!suyos.length) return null;
+  const { _candidatos, ...elegido } = suyos[0];
+  return suyos.length > 1 ? { ...elegido, _candidatos: suyos } : elegido;
+}
+
 function consolidarCargos(movs, subcodigoTransferencia, detectarAnticipo = false, verdadBancaria = null, nombresClientes = null, bancoRealPorTicket = null, cuentaDepositosReal = null, netpayInfo = null) {
   const grupos = new Map();
   const gruposDetallados = new Map(); // Transferencia y Cheque: agrupan SOLO por mismo número de autorización real
@@ -2445,7 +2472,7 @@ function consolidarCargos(movs, subcodigoTransferencia, detectarAnticipo = false
       ? `${notaAjusteSinCfdi} - ${serieParaDetalle}`
       : notaAjusteSinCfdi;
     const serieColumnaDetalle = notaAjusteSinCfdi ? '' : serieParaDetalle;
-    const bancario    = verdadBancaria?.get((m.cfdiUuid || '').toUpperCase());
+    const bancario    = _bancarioDelTicketCruce(m, verdadBancaria?.get((m.cfdiUuid || '').toUpperCase()));
     // Dato POR TICKET (bancoRealPorTicket) — se calcula ANTES del gate y se
     // reutiliza más abajo (ya no se recalcula dentro del bloque de detalle).
     // Tiene prioridad sobre `bancario` (CFDI completo) para decidir si ESTA

@@ -669,3 +669,17 @@ test('_contraEntregaGlobalAConsignacion: CCE con global pasa a Consignación fac
   expect(detalle[0].tipoVenta).toBe('PAGO CONTRA ENTREGA');
   expect(filas[0]).toMatchObject({ efectivoFacturado: 1076.58, consignacionFacturada: 4923.42 });
 });
+
+// 2026-12-21: "Recibí efectivo" no cuenta lo retirado y sí lo agregado (ficha 12014: 70,279.27 + 19,567.79).
+test('_aplicarAjustes: Recibí efectivo resta la cobranza retirada y suma la agregada', async () => {
+  const VQ = require('./VentaQuitadaFicha.model');
+  VQ.find.mockReturnValueOnce({ lean: async () => [{ serie: 'A0', dia: '2026-12-18', concepto: 'cobranzaEfectivo', remision: 'A0-1', cobro: 'ABO-1', motivo: 'm' }] })
+    .mockReturnValueOnce({ lean: async () => [{ _id: 'q2', estado: 'agregada', fichaAgregaId: 'F', concepto: 'cobranzaEfectivo', serie: 'A0', dia: '2026-12-16', remision: 'A0-7', cobro: 'ABO-7', importe: 500 }] });
+  const filas = [{ serie: 'A0', dia: '2026-12-18', cobranzaEfectivo: 1000, recibidoCobranza: 1000, ventaQuitada: 0, ventaAgregada: 0, totalEntregar: 1000 }];
+  const detalle = [{ serie: 'A0', dia: '2026-12-18', concepto: 'cobranzaEfectivo', recibi: 'recibidoCobranza', remision: 'A0-1', cobro: 'ABO-1', importe: 300, facturado: 300 }];
+  await fichas._aplicarAjustes({ rfc: 'R', series: ['A0'], fechaFin: '2026-12-18', filas, detalle, ajustes: { fichaId: 'F' } });
+  expect(filas[0]).toMatchObject({ cobranzaEfectivo: 700, recibidoCobranza: 1200, ventaQuitada: 300, ventaAgregada: 500, totalEntregar: 1200 });
+  expect(detalle[0]).toMatchObject({ concepto: 'ventaQuitada', recibiOriginal: 'recibidoCobranza' });
+  expect(detalle[0].recibi).toBeUndefined();
+  expect(detalle[1]).toMatchObject({ concepto: 'ventaAgregada', recibi: 'recibidoCobranza', importe: 500 });
+});

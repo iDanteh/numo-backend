@@ -301,10 +301,91 @@ function derivarIdsAzteca(concepto) {
   return { numeroAutorizacion, referenciaNumerica };
 }
 
+// ── Santander (Fase 3, construcción PR3h, sdd/conciliacion-bancaria-estado-cuenta-real) ──
+// Verificación empírica contra 4 PDFs reales (ago/sep/oct/nov-2026) ANTES de
+// escribir este código, ver santander.estado-cuenta.js para el detalle de
+// parsing. 2 identificadores posibles por movimiento:
+//   - "FOLIO:" (columna propia de CADA movimiento, embebida por
+//     santander.estado-cuenta.js — ver ese archivo): es el MISMO valor que el
+//     import legado (Excel, bank.parser.js#parseSantander/SANTANDER_ALIASES.autorizacion,
+//     columna "Referencia" del portal) guarda como numeroAutorizacion del lado
+//     Numo — confirmado contra Mongo real (sep-2026, 65/65 líneas SPEI/PAGO de
+//     Conciliacion-Santander-2026-9-NoMatcheados.xlsx: FOLIO del PDF ==
+//     numeroAutorizacion de Numo tras normalizeAuthNum, salvo ceros a la
+//     izquierda ya cubiertos por esa función). SIEMPRE presente (toda línea
+//     trae su FOLIO) — se prioriza como numeroAutorizacion.
+//   - "CLAVE DE RASTREO" (bloque de detalle SPEI, alfanumérico, ej.
+//     "7875APR1202608035611089563"): único por transacción cuando presente,
+//     pero NO es lo que el import legado guardó del lado Numo (confirmado:
+//     numeroAutorizacion real en Mongo es el FOLIO, no esta clave) — usarlo
+//     como numeroAutorizacion garantiza 0% de match contra datos ya
+//     importados, por eso NO se prioriza (bug real corregido 2026-12: con la
+//     prioridad invertida, 65/90 líneas "Solo banco" de sep-2026 no
+//     matcheaban). Se mantiene solo como fallback si por algún motivo faltara
+//     el FOLIO (no observado en los 4 meses reales disponibles).
+//   - "0000000" es un placeholder real de FOLIO (confirmado: interés,
+//     retención ISR y varios abonos ENLACE sin folio propio comparten
+//     "0000000") — normaliza a null, mismo criterio que Banamex con AUT/REF
+//     todo-ceros.
+// "REF" (numérico) se usa como referenciaNumerica, con el mismo tratamiento
+// de placeholder: "999999" se repite entre transacciones DISTINTAS (mismo
+// caso confirmado arriba) — null, no identificador real. A diferencia de
+// Azteca, acá SÍ puede estar ausente del concepto sin que eso sea un error
+// (transferencias ENLACE no tienen bloque "REF" en absoluto).
+//
+// NOTA (bug real confirmado 2026-12, residual tras el fix de FOLIO arriba):
+// para transferencias "ABONO TRANSFERENCIA ENLACE" el import legado guardó un
+// numeroAutorizacion de 9-10 dígitos que NO es el FOLIO ni se puede derivar
+// del texto del PDF (contiene el FOLIO como substring en 25/25 casos reales
+// confirmados, con prefijo/sufijo variables — no hay patrón de padding fijo
+// reconstruible). Esas líneas quedan sin match exacto posible pase lo que
+// pase acá; el fallback de fecha+monto para este patrón vive en
+// conciliacion-matching.pure.js#_sinIdentificadorReal vía
+// TRANSFERENCIA_ENLACE_SANTANDER_RE (bank-match.predicates.js).
+const RE_RASTREO_SANTANDER = /\bCLAVE\s+DE\s+RASTREO\s+([^\s|]*)/i;
+const RE_REF_SANTANDER = /\bREF\s+([^\s|]*)/i;
+const RE_FOLIO_SANTANDER = /\bFOLIO:([^\s|]*)/i;
+
+/**
+ * Deriva numeroAutorizacion y referenciaNumerica de un concepto Santander (ya
+ * armado por santander.estado-cuenta.js uniendo folio + líneas de
+ * continuación con ' | ').
+ *
+ * @param {string} concepto
+ * @returns {{ numeroAutorizacion: string|null, referenciaNumerica: string|null }}
+ */
+function derivarIdsSantander(concepto) {
+  let numeroAutorizacion = null;
+  const folioMatch = concepto.match(RE_FOLIO_SANTANDER);
+  if (folioMatch && folioMatch[1]) {
+    const normalizada = normalizeAuthNum(folioMatch[1]);
+    numeroAutorizacion = normalizada === '0' ? null : normalizada;
+  }
+  // FOLIO ausente o placeholder "0000000" (no observado junto a CLAVE DE
+  // RASTREO en la muestra real, pero defensivo): cae a RASTREO si existe, en
+  // vez de quedar null pudiendo tener un identificador real disponible.
+  if (numeroAutorizacion == null) {
+    const rastreoMatch = concepto.match(RE_RASTREO_SANTANDER);
+    if (rastreoMatch && rastreoMatch[1]) {
+      numeroAutorizacion = rastreoMatch[1].trim() || null;
+    }
+  }
+
+  let referenciaNumerica = null;
+  const refMatch = concepto.match(RE_REF_SANTANDER);
+  if (refMatch && refMatch[1] && /^\d+$/.test(refMatch[1])) {
+    const normalizada = normalizeAuthNum(refMatch[1]);
+    referenciaNumerica = (normalizada === '0' || normalizada === '999999') ? null : normalizada;
+  }
+
+  return { numeroAutorizacion, referenciaNumerica };
+}
+
 module.exports = {
   derivarIdsBBVA,
   derivarIdsBanamex,
   derivarIdsAzteca,
+  derivarIdsSantander,
   normalizeAuthNum,
   CONCEPTO_FOLIO_FIJO_RE,
 };

@@ -14,6 +14,7 @@ const { extraerLineasPdf } = require('./pdf-lines');
 const { parseEstadoCuentaBBVA } = require('./bbva.estado-cuenta');
 const { parseEstadoCuentaBanamex } = require('./banamex.estado-cuenta');
 const { parseEstadoCuentaAzteca } = require('./azteca.estado-cuenta');
+const { parseEstadoCuentaSantander } = require('./santander.estado-cuenta');
 const { BadRequestError } = require('../../../shared/errors/AppError');
 
 // Cada entrada adapta la forma de salida propia de su máquina de estados al
@@ -38,6 +39,10 @@ const PARSERS = {
   },
   Azteca: (lineasVisuales) => {
     const { lineas, periodo, totalesDeclarados } = parseEstadoCuentaAzteca(lineasVisuales);
+    return { lineas, periodo, totalesDeclarados };
+  },
+  Santander: (lineasVisuales) => {
+    const { lineas, periodo, totalesDeclarados } = parseEstadoCuentaSantander(lineasVisuales);
     return { lineas, periodo, totalesDeclarados };
   },
 };

@@ -85,7 +85,7 @@ function tj(x, y, texto) {
 
 describe('parseEstadoCuentaReal', () => {
   test('banco no reconocido -> 400 BANCO_NO_SOPORTADO (no llega a tocar el buffer)', async () => {
-    await expect(parseEstadoCuentaReal(Buffer.from('cualquier cosa'), 'Santander')).rejects.toMatchObject({
+    await expect(parseEstadoCuentaReal(Buffer.from('cualquier cosa'), 'Inbursa')).rejects.toMatchObject({
       statusCode: 400,
       code: 'BANCO_NO_SOPORTADO',
     });

@@ -415,6 +415,78 @@ describe('Capa 1f — Azteca: bank-wide "sin identificador comparable" (bug real
   });
 });
 
+describe('Santander — fix prioridad FOLIO + excepción ENLACE (bug real confirmado 2026-12, Conciliacion-Santander-2026-9-NoMatcheados.xlsx)', () => {
+  // Diagnóstico real: 90/91 líneas "Solo banco"/"Solo Numo" de septiembre 2026
+  // cruzaban por fecha+monto+saldo pero no por identificador. 65/90 eran SPEI/
+  // PAGO (derivarIdsSantander priorizaba la CLAVE DE RASTREO, que el import
+  // legado nunca guarda — el FOLIO sí coincide exacto). Las 25/90 restantes
+  // eran "ABONO TRANSFERENCIA ENLACE": el import legado guardó un
+  // numeroAutorizacion de 9-10 dígitos que NO es el FOLIO (lo contiene como
+  // substring en 25/25 casos reales, con prefijo/sufijo variables — no
+  // reconstruible desde el PDF). Tras ambos fixes, la corrida real completa de
+  // septiembre dio falta=0/ambiguo=0/sobra=4 (los 4 "sobra" son movimientos del
+  // 1/oct que entran a la ventana ampliada ±7 días pero pertenecen a la corrida
+  // de octubre, no un bug) — verificado contra el PDF real + Mongo real.
+  test('SPEI con CLAVE DE RASTREO: matchea EXACTO por FOLIO (Capa 1b), no necesita el fallback', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 6027.82, retiro: null,
+      concepto: 'FOLIO:6976118 | ABONO TRANSFERENCIA SPEI HORA 12:24:27 | RECIBIDO DE BANORTE | '
+        + 'CLAVE DE RASTREO 38432P04202609025726504084 | REF 0260902',
+      numeroAutorizacion: '6976118',
+      referenciaNumerica: '260902',
+    });
+    const cand = fakeCand({
+      _id: 'mov-santander-044514', banco: 'Santander', folio: '044514', deposito: 6027.82, retiro: null,
+      concepto: 'ABONO TRANSFERENCIA SPEI | pago',
+      numeroAutorizacion: '6976118', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Santander' });
+
+    expect(lineasFinal[0].capa).toBe('1b');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-santander-044514']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('ABONO TRANSFERENCIA ENLACE: numeroAutorizacion de Numo no reconstruible desde el PDF, pero SI entra al fallback (Capa 1f)', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 4127.62, retiro: null,
+      concepto: 'FOLIO:5958470 | ABONO TRANSFERENCIA ENLACE 67542',
+      numeroAutorizacion: '5958470',
+      referenciaNumerica: null,
+    });
+    const cand = fakeCand({
+      _id: 'mov-santander-044513', banco: 'Santander', folio: '044513', deposito: 4127.62, retiro: null,
+      concepto: 'ABONO TRANSFERENCIA ENLACE | 67542',
+      numeroAutorizacion: '2959584709', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Santander' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-santander-044513']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('control negativo: la excepción ENLACE no se filtra a otros bancos', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 4127.62, retiro: null,
+      concepto: 'ABONO TRANSFERENCIA ENLACE 67542',
+      numeroAutorizacion: '5958470',
+      referenciaNumerica: null,
+    });
+    const cand = fakeCand({
+      _id: 'mov-bbva-control-enlace', banco: 'BBVA', folio: '044513', deposito: 4127.62, retiro: null,
+      numeroAutorizacion: '2959584709',
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'BBVA' });
+
+    expect(lineasFinal[0].resultado).toBe('falta');
+    expect(resumen.falta).toBe(1);
+  });
+});
+
 describe('Capa 1f — separación de bucket por día / tipo / monto, y folio no numérico', () => {
   test('mismo monto, día distinto: Capa 1f NO los agrupa (día calendario exacto), pero Capa 1h los rescata (1 día, dentro de CROSS_DATE_WINDOW_DIAS, sin referencia real de ningún lado)', () => {
     const linea = fakeLinea({

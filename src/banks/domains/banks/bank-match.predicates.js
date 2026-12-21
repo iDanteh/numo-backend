@@ -170,6 +170,22 @@ const DEPOSITO_EFECTIVO_RE = /\bDEPOSITO EN EFECTIVO\b/i;
 // (97%) de los conceptos no-matcheados empiezan con "DEPOSITO".
 const DEPOSITO_BANAMEX_RE = /^DEPOSITO\b/i;
 
+// Santander "ABONO TRANSFERENCIA ENLACE" (bug real confirmado 2026-12 contra
+// Mongo real, sep-2026: 25/90 líneas "Solo banco" no matcheadas): a diferencia
+// del resto de Santander (SPEI/PAGO), donde numeroAutorizacion = FOLIO impreso
+// en el PDF coincide EXACTO con lo que el import legado guardó en Mongo (ver
+// derivarIdsSantander, bank-ids.js), el "Aut. Bancaria" que el import legado
+// capturó para movimientos ENLACE es un número de 9-10 dígitos que NO puede
+// reconstruirse desde el texto del PDF: contiene el FOLIO como substring en
+// 25/25 casos reales confirmados (ej. FOLIO:5958470 ↔ Numo "2959584709"), pero
+// con prefijo/sufijo variables (no es un patrón fijo de padding) — el PDF de
+// Santander nunca imprime ese número completo para transferencias ENLACE, solo
+// su propio FOLIO (columna embebida por santander.estado-cuenta.js). Mismo
+// principio que DEPOSITO_BANAMEX_RE arriba: numeroAutorizacion de la línea SÍ
+// pasa tieneAuthReal() (el FOLIO es un número real, no placeholder), así que
+// esta excepción debe evaluarse ANTES del chequeo genérico.
+const TRANSFERENCIA_ENLACE_SANTANDER_RE = /\bTRANSFERENCIA\s+ENLACE\b/i;
+
 // ── Capa 1i: nombre del ordenante (abonos interbancarios Banamex) ───────────
 //
 // Diagnóstico real (Banamex, octubre 2026, ver cabecera de
@@ -564,6 +580,7 @@ module.exports = {
   BNET_RE,
   DEPOSITO_EFECTIVO_RE,
   DEPOSITO_BANAMEX_RE,
+  TRANSFERENCIA_ENLACE_SANTANDER_RE,
   NOMBRE_ORDENANTE_BANAMEX_RE,
   nombreOrdenanteDeLinea,
   nombreOrdenanteDeCandidato,

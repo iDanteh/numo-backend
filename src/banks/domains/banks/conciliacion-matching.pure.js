@@ -25,7 +25,8 @@
 // erp-cuadre.util.js#erpDiferencia), mismo criterio de ambigüedad.
 
 const {
-  evaluarCandidato, tieneAuthReal, authMatch, BNET_RE, DEPOSITO_EFECTIVO_RE, DEPOSITO_BANAMEX_RE, MATCH_LAYER,
+  evaluarCandidato, tieneAuthReal, authMatch, BNET_RE, DEPOSITO_EFECTIVO_RE, DEPOSITO_BANAMEX_RE,
+  TRANSFERENCIA_ENLACE_SANTANDER_RE, MATCH_LAYER,
   CROSS_DATE_WINDOW_MS, nombreOrdenanteDeLinea, nombresOrdenanteDeCandidato, normalizarNombreOrdenante,
 } = require('./bank-match.predicates');
 
@@ -232,6 +233,14 @@ function _sinIdentificadorReal(linea) {
   if (linea.banco === 'Azteca') return true;
 
   if (linea.banco === 'Banamex' && DEPOSITO_BANAMEX_RE.test(linea.concepto || '')) return true;
+
+  // Santander "TRANSFERENCIA ENLACE" (bug real confirmado 2026-12 contra Mongo
+  // real, sep-2026): ver TRANSFERENCIA_ENLACE_SANTANDER_RE en
+  // bank-match.predicates.js para el detalle completo. A diferencia de Azteca,
+  // el resto de Santander (SPEI/PAGO) SÍ tiene un identificador comparable
+  // (FOLIO) tras el fix de derivarIdsSantander — por eso la excepción se acota
+  // a este patrón de concepto, no a todo el banco.
+  if (linea.banco === 'Santander' && TRANSFERENCIA_ENLACE_SANTANDER_RE.test(linea.concepto || '')) return true;
 
   if (tieneAuthReal(linea.banco, linea.numeroAutorizacion)) return false;
   if (

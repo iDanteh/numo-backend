@@ -24,6 +24,7 @@ const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
 const configService = require('./domains/config/loyalty-config.service');
 const securityEventService = require('./domains/security/loyalty-security-event.service');
+const anomaliasService = require('./domains/reportes/loyalty-anomalias.service');
 
 const router = express.Router();
 
@@ -376,6 +377,15 @@ router.put('/config/otp-whatsapp', authenticate, permit(PERMISSIONS.LOYALTY_CONF
 router.get('/auditoria/eventos-seguridad', authenticate, permit(PERMISSIONS.LOYALTY_AUDITORIA), asyncHandler(async (req, res) => {
   const { telefono, tipo, resultado, desde, hasta, limit, offset } = req.query ?? {};
   res.json(await securityEventService.listarEventosSeguridad({ telefono, tipo, resultado, desde, hasta, limit, offset }));
+}));
+
+// Reporte "Anomalías" (2026-12-21, pedido explícito del usuario) — a diferencia del resto de
+// Reportes de Tuberos (agregan en memoria sobre /ledger/export y /cards/export), este corre su
+// propia detección server-side (ver loyalty-anomalias.service.js). desde/hasta OBLIGATORIOS.
+// Permiso propio, nunca loyalty:read — ver rbac.js#LOYALTY_REPORTES_ANOMALIAS.
+router.get('/reportes/anomalias', authenticate, permit(PERMISSIONS.LOYALTY_REPORTES_ANOMALIAS), asyncHandler(async (req, res) => {
+  const { desde, hasta } = req.query ?? {};
+  res.json(await anomaliasService.generarReporteAnomalias({ desde, hasta }));
 }));
 
 // Especialidades (2026-10-23) — catálogo de referencia, mismo criterio de permisos que arriba:

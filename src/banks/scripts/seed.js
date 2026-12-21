@@ -118,6 +118,7 @@ const PERM_META = {
   // Lealtad como el resto del bloque de arriba.
   'loyalty:importar':        { label: 'Migración de clientes legados (Club Tuberos)', module: 'Lealtad' },
   'loyalty:comisiones':      { label: 'Pago de comisiones', module: 'Lealtad' },
+  'loyalty:reportes:anomalias': { label: 'Ver reporte de Anomalías', module: 'Lealtad' },
   'kiosco:admin':            { label: 'Entrar al panel del Kiosco de facturación', module: 'Kiosco' },
 };
 

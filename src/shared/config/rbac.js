@@ -318,6 +318,13 @@ const PERMISSIONS = Object.freeze({
   // extiende por persona vía extraPermissions (pantalla Usuarios) si alguien más lo necesita.
   LOYALTY_COMISIONES:      'loyalty:comisiones',
 
+  // Reporte "Anomalías" (2026-12-21, pedido explícito del usuario, Reportes de Tuberos) — cruza
+  // ledger + eventos de seguridad para señalar patrones de abuso, incluyendo de STAFF (ajustes
+  // manuales desproporcionados). Permiso PROPIO, nunca loyalty:read (mismo criterio que
+  // LOYALTY_AUDITORIA/LOYALTY_COMISIONES): expone patrones sensibles, exclusivo de admin a
+  // propósito — se extiende por persona vía extraPermissions si alguien más lo necesita.
+  LOYALTY_REPORTES_ANOMALIAS: 'loyalty:reportes:anomalias',
+
   // Kiosco de facturación (2026-10-26) — muestra el espacio "Kiosco de facturación" en
   // "Espacios de NUMO" y permite pedir el pase con el que se entra a su panel de
   // administración (ver shared/services/kiosco-pase.service.js). Solo abre la puerta:

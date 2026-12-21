@@ -29,7 +29,7 @@ const { runInPool } = require('./pdf-worker-pool');
  * en su JSDoc) — este archivo solo despacha al pool de workers.
  *
  * @param {Buffer} buffer - contenido del PDF
- * @param {string} banco - 'BBVA' | 'Banamex', elegido por el usuario al subir
+ * @param {string} banco - 'BBVA' | 'Banamex' | 'Azteca', elegido por el usuario al subir
  *   el archivo (ver nota de detección de banco en la cabecera del archivo)
  * @returns {Promise<{
  *   lineas: Array<{idx:number,fecha:Date,concepto:string,deposito:?number,retiro:?number,saldo:?number,numeroAutorizacion:?string,referenciaNumerica:?string}>,

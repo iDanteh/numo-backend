@@ -249,9 +249,62 @@ function derivarIdsBanamex(concepto) {
   return { numeroAutorizacion, referenciaNumerica };
 }
 
+// ── Azteca (Fase 3, construcción PR3g, sdd/conciliacion-bancaria-estado-cuenta-real) ──
+// Verificación empírica contra 3 PDFs reales (ago/sep/oct-2026, 31-33 páginas c/u)
+// ANTES de escribir este código: a diferencia de Banamex (AUT/REF siempre
+// numéricos), Azteca imprime un campo "RASTREO:" ALFANUMÉRICO (clave de rastreo
+// SPEI real, ej. "CPO170713791151", "2608310909271813178H") — nunca se le aplica
+// normalizeAuthNum (asume numérico, podría corromper un valor alfanumérico real).
+// "REFERENCIA:" sí es numérica cuando viene poblada, pero puede venir PRESENTE y
+// VACÍA (confirmado en un SPEI enviado real: "REFERENCIA:" sin nada después) — se
+// trata igual que un valor no numérico de BBVA/Banamex: queda null.
+//
+// "FOLIO:" (presente en traspasos, código 160) se descarta A PROPÓSITO, NUNCA se
+// usa como identificador: verificado contra el PDF real que es un folio FIJO
+// derivado de la cuenta REMITENTE (coincide con los últimos dígitos de "No. DE
+// CUENTA" del encabezado), se repite IDÉNTICO en traspasos a destinatarios
+// DISTINTOS en fechas distintas — mismo riesgo exacto que FUNDACION BBVA MEXIC/
+// SICOCO/TPV/TARJETAS BANCARIAS de derivarIdsBBVA más arriba: usarlo como
+// referenciaNumerica colisionaría el dedup entre traspasos reales distintos.
+//
+// `[^\s|]` en vez de `\S` en ambos patrones: el `concepto` que arma
+// azteca.estado-cuenta.js (ver ese archivo) une TODAS las líneas de continuación
+// con ' | ', así que cuando "REFERENCIA:" viene vacía el siguiente carácter no
+// blanco en el concepto COMPLETO es el separador '|' de la línea siguiente — sin
+// excluirlo, `\S*` lo capturaría como si fuera el valor.
+const RE_RASTREO_AZTECA = /\bRASTREO:\s*([^\s|]*)/i;
+const RE_REFERENCIA_AZTECA = /\bREFERENCIA:\s*([^\s|]*)/i;
+
+/**
+ * Deriva numeroAutorizacion y referenciaNumerica de un concepto Azteca (ya
+ * armado por azteca.estado-cuenta.js uniendo las líneas de continuación con
+ * ' | ', mismo criterio que derivarIdsBanamex).
+ *
+ * @param {string} concepto
+ * @returns {{ numeroAutorizacion: string|null, referenciaNumerica: string|null }}
+ */
+function derivarIdsAzteca(concepto) {
+  let numeroAutorizacion = null;
+  const rastreoMatch = concepto.match(RE_RASTREO_AZTECA);
+  if (rastreoMatch && rastreoMatch[1]) {
+    numeroAutorizacion = rastreoMatch[1].trim() || null;
+  }
+
+  let referenciaNumerica = null;
+  const refMatch = concepto.match(RE_REFERENCIA_AZTECA);
+  if (refMatch && refMatch[1] && /^\d+$/.test(refMatch[1])) {
+    const normalizada = normalizeAuthNum(refMatch[1]);
+    referenciaNumerica = normalizada === '0' ? null : normalizada;
+  }
+  // No numérica o vacía -> queda null (ver nota de "REFERENCIA:" vacía arriba).
+
+  return { numeroAutorizacion, referenciaNumerica };
+}
+
 module.exports = {
   derivarIdsBBVA,
   derivarIdsBanamex,
+  derivarIdsAzteca,
   normalizeAuthNum,
   CONCEPTO_FOLIO_FIJO_RE,
 };

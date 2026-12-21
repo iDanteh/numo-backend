@@ -13,16 +13,20 @@
 const { extraerLineasPdf } = require('./pdf-lines');
 const { parseEstadoCuentaBBVA } = require('./bbva.estado-cuenta');
 const { parseEstadoCuentaBanamex } = require('./banamex.estado-cuenta');
+const { parseEstadoCuentaAzteca } = require('./azteca.estado-cuenta');
 const { BadRequestError } = require('../../../shared/errors/AppError');
 
 // Cada entrada adapta la forma de salida propia de su máquina de estados al
 // contrato COMÚN que esta función necesita armar: `{lineas, periodo, totalesDeclarados}`.
-// `periodo` se normaliza acá a `{desde, hasta}` para ambos bancos (design.md
+// `periodo` se normaliza acá a `{desde, hasta}` para todos los bancos (design.md
 // D.3 "meta.periodo"), aunque Banamex solo declara el corte (`hasta`) — su
 // estado de cuenta nunca imprime una fecha de inicio explícita (a diferencia
 // de BBVA, que sí imprime "Periodo DEL ... AL ..."), así que `desde` queda
 // `null` para Banamex: es fiel a lo que el PDF realmente declara, no un dato
-// inventado.
+// inventado. Azteca (PR3g) sí declara periodo completo (desde/hasta), igual
+// que BBVA, pero su `totalesDeclarados` siempre es `null` — ver
+// azteca.estado-cuenta.js punto 6 de su cabecera (sin `cantidad` declarada, el
+// self-check compartido no puede validar esa pieza honestamente).
 const PARSERS = {
   BBVA: (lineasVisuales) => {
     const { lineas, periodo, totalesDeclarados } = parseEstadoCuentaBBVA(lineasVisuales);
@@ -31,6 +35,10 @@ const PARSERS = {
   Banamex: (lineasVisuales) => {
     const { lineas, corte, totalesDeclarados } = parseEstadoCuentaBanamex(lineasVisuales);
     return { lineas, periodo: { desde: null, hasta: corte }, totalesDeclarados };
+  },
+  Azteca: (lineasVisuales) => {
+    const { lineas, periodo, totalesDeclarados } = parseEstadoCuentaAzteca(lineasVisuales);
+    return { lineas, periodo, totalesDeclarados };
   },
 };
 
@@ -48,7 +56,7 @@ const PARSERS = {
  * `ESTADO_CUENTA_INCONSISTENTE` (self-check.js).
  *
  * @param {Buffer} buffer - contenido del PDF
- * @param {string} banco - 'BBVA' | 'Banamex', elegido por el usuario al subir
+ * @param {string} banco - 'BBVA' | 'Banamex' | 'Azteca', elegido por el usuario al subir
  *   el archivo (ver nota de detección de banco en la cabecera del archivo)
  * @returns {Promise<{
  *   lineas: Array<{idx:number,fecha:Date,concepto:string,deposito:?number,retiro:?number,saldo:?number,numeroAutorizacion:?string,referenciaNumerica:?string}>,

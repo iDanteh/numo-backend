@@ -1406,6 +1406,8 @@ async function aplicarAjustesACalculo({ rfc, ficha, ajustes = null }) {
   return ficha;
 }
 
+// Renglones de "Recibí efectivo" que se ajustan al retirar una venta (el mostrador sale de las globales).
+const RECIBI_AJUSTABLE = new Set(['recibidoCobranza', 'recibidoOtrasSucursales', 'contadoFacturadoEfectivo']);
 const _claveVenta = d => [d.serie, d.dia, d.concepto, d.remision ?? '', d.cobro ?? ''].join('|');
 /**
  * Botón "Ventas" de la ficha (2026-12-17, pedido del usuario). Quita de la ficha los renglones que suman
@@ -1436,6 +1438,13 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     fila[d.concepto] = _r2(fila[d.concepto] - importe);
     fila.ventaQuitada = _r2((fila.ventaQuitada || 0) + importe);
     fila.totalEntregar = _r2(fila.totalEntregar - importe);
+    // "Recibí efectivo" (2026-12-21, pedido del usuario: ficha 12014 CEDIS 18-dic mostraba Cobranza - Efectivo
+    // $100,418.04 con los 8 abonos retirados; debía ser $89,847.06): lo retirado no se recibió.
+    if (RECIBI_AJUSTABLE.has(d.recibi)) {
+      fila[d.recibi] = _r2((fila[d.recibi] || 0) - (Number(d.importe) || 0));
+      d.recibiOriginal = d.recibi;
+      delete d.recibi;
+    }
     d.conceptoOriginal = d.concepto;
     d.concepto = 'ventaQuitada';
     d.motivo = nueva ? motivoNuevo : motivoDe.get(k);
@@ -1460,7 +1469,12 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     }
     fila.ventaAgregada = _r2((fila.ventaAgregada || 0) + r.importe);
     fila.totalEntregar = _r2(fila.totalEntregar + r.importe);
+    // Lo agregado sí se recibió con esta ficha (2026-12-21): en "Recibí efectivo" va en Cobranza
+    // (cobro de otra sucursal → Sucursales).
+    const recibi = r.concepto === 'cobroOtraSucursal' ? 'recibidoOtrasSucursales' : 'recibidoCobranza';
+    fila[recibi] = _r2((fila[recibi] || 0) + r.importe);
     detalle.push({
+      recibi,
       dia: fila.dia, serie: fila.serie, concepto: 'ventaAgregada', remision: r.remision, factura: r.factura, cobro: r.cobro,
       cliente: r.cliente, fecha: r.fecha, importe: r.importe, facturado: r.importe, cobradoEl: r.dia, motivo: r.motivo,
       motivoAgregar: ajustes?.motivoAgregar || r.agregadaMotivo || null,

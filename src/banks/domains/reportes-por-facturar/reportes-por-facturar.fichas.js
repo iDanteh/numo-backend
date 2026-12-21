@@ -1198,6 +1198,26 @@ function _juntaPpdACobranza({ filas, detalle }) {
     d.recibi = 'recibidoCobranza';
   }
 }
+/**
+ * Pago contra entrega (CCE) amparado por una GLOBAL → "Consignación facturada" con la leyenda
+ * PAGO CONTRA ENTREGA (2026-12-21, pedido del usuario: en su Excel todo lo que va en la global está
+ * en POR FACTURAR; FERRETERIA LA RAZA CCE-261200124… del 19-dic salían en Efectivo facturado).
+ * Solo cambia el renglón; el total a entregar es el mismo. Con factura individual se queda igual
+ * (Contado facturado). Fichas guardadas antes no cambian hasta que se les da ↻ Actualizar.
+ */
+function _contraEntregaGlobalAConsignacion({ filas, detalle }) {
+  for (const d of detalle) {
+    if (d.concepto !== 'efectivoFacturado' || d.esGlobal !== true || !/^CCE-/i.test(String(d.cobro ?? ''))) continue;
+    const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
+    if (!f) continue;
+    const imp = Number(d.importe) || 0;
+    f.efectivoFacturado = _r2((f.efectivoFacturado || 0) - imp);
+    f.consignacionFacturada = _r2((f.consignacionFacturada || 0) + imp);
+    d.concepto = 'consignacionFacturada';
+    d.tipoVenta = 'PAGO CONTRA ENTREGA';
+  }
+}
+
 function _contadoFacturado({ filas, detalle }) {
   for (const f of filas) f.contadoFacturadoEfectivo = 0;
   for (const d of detalle) {
@@ -1331,6 +1351,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
     rfc, filas, detalle, propias: new Set([...series, ...(SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [])]),
   }));
   _juntaPpdACobranza({ filas, detalle });
+  _contraEntregaGlobalAConsignacion({ filas, detalle });
   _contadoFacturado({ filas, detalle });
   const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
   _ordenarDetalle(detalle);
@@ -1512,4 +1533,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

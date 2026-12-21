@@ -998,6 +998,82 @@ describe('Capa 1i — fallback final "nombre del ordenante" (abonos interbancari
     expect(movUpdates.get('mov-ordenante-ambiguo-a')).toMatchObject({ estado: 'sobra' });
     expect(movUpdates.get('mov-ordenante-ambiguo-b')).toMatchObject({ estado: 'sobra' });
   });
+
+  // FIX "candidato con 2 campos a la vez" (confirmado con 2 casos reales
+  // Banamex nov-2026, tras ampliar Capa 1h): el concepto síntético de Numo
+  // puede traer "Nombre del Emisor" Y "Referencia alfanumérica" a la vez, con
+  // textos DISTINTOS -- la línea del banco puede coincidir con cualquiera de
+  // los 2, no solo con el preferido ("Nombre del Emisor"). Strings EXACTOS de
+  // producción (no sintéticos), ver memoria Engram del diagnóstico.
+  test('REGRESIÓN real (MEZCAL BENEVA): la línea coincide con "Referencia alfanumérica", el candidato también trae "Nombre del Emisor" distinto -- igual resuelve', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 8868.34, retiro: null, fecha: new Date('2026-11-23T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE MEZCAL BENEVA | SA DE CV SU REF.0000222697 | PAGO BENEVA | CAJA 0062 AUT 00000000',
+      referenciaNumerica: '222697',
+    });
+    const cand = fakeCand({
+      _id: 'mov-mezcal-beneva', folio: '059999', banco: 'Banamex', deposito: 8868.34, retiro: null,
+      concepto: 'Abono Interbancario | Sucursal: 870 | Referencia Numérica: 1 | Referencia alfanumérica: PAGO BENEVA | Nombre del Emisor: MEZCAL BENEVA SA DE CV',
+      referenciaNumerica: '1',
+      fecha: new Date('2026-11-23T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 8868.34, erpLinks: [{ folioFiscal: 'FAC-1I-MEZCAL' }],
+    });
+
+    const { lineasFinal, resumen, movUpdates } = matchear([linea], [cand], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].resultado).toBe('conciliado');
+    expect(lineasFinal[0].capa).toBe('1i');
+    expect(resumen).toMatchObject({ conciliado: 1, falta: 0, sobra: 0 });
+    expect(movUpdates.get('mov-mezcal-beneva')).toMatchObject({ estado: 'conciliado', capa: '1i' });
+  });
+
+  test('REGRESIÓN real (VICTOR MANUEL,HERNANDEZ/SANTIA): mismo caso, con los 2 campos en el orden inverso en el concepto', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 5995.50, retiro: null, fecha: new Date('2026-11-20T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE VICTOR | MANUEL,HERNANDEZ/SANTIA SU | REF.0000830263 CCO011113663 | CAJA 0062 AUT 00000000',
+      referenciaNumerica: '830263',
+    });
+    const cand = fakeCand({
+      _id: 'mov-victor-manuel', folio: '059998', banco: 'Banamex', deposito: 5995.50, retiro: null,
+      concepto: 'Abono Interbancario | Sucursal: 519 | Referencia Numérica: 3919 | Referencia alfanumérica: CCO011113663 | Nombre del Emisor: VICTOR MANUEL,HERNANDEZ/SANTIA',
+      referenciaNumerica: '3919',
+      fecha: new Date('2026-11-20T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 5995.50, erpLinks: [{ folioFiscal: 'FAC-1I-VICTOR' }],
+    });
+
+    const { lineasFinal, resumen, movUpdates } = matchear([linea], [cand], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].resultado).toBe('conciliado');
+    expect(lineasFinal[0].capa).toBe('1i');
+    expect(resumen).toMatchObject({ conciliado: 1, falta: 0, sobra: 0 });
+    expect(movUpdates.get('mov-victor-manuel')).toMatchObject({ estado: 'conciliado', capa: '1i' });
+  });
+
+  test('guard anti-doble-consumo: un candidato cuyos 2 nombres (emisor/refAlfa) matchean 2 líneas DISTINTAS -- solo resuelve la primera, la 2da queda sin candidato (nunca 2 líneas comparten 1 candidato)', () => {
+    const lineaA = fakeLinea({
+      idx: 0, deposito: 300, retiro: null, fecha: new Date('2026-11-18T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE | ALFA SU | REF.0000001111 ALFA NOMBRE | CAJA 0001 AUT 00000000',
+      referenciaNumerica: '1111',
+    });
+    const lineaB = fakeLinea({
+      idx: 1, deposito: 300, retiro: null, fecha: new Date('2026-11-18T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE | BETA SU | REF.0000002222 ALFA REFALFA | CAJA 0001 AUT 00000000',
+      referenciaNumerica: '2222',
+    });
+    const cand = fakeCand({
+      _id: 'mov-doble-clave', folio: '059997', banco: 'Banamex', deposito: 300, retiro: null,
+      concepto: 'Abono Interbancario | Referencia alfanumérica: ALFA REFALFA | Nombre del Emisor: ALFA NOMBRE',
+      referenciaNumerica: null,
+      fecha: new Date('2026-11-18T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 300, erpLinks: [{ folioFiscal: 'FAC-1I-DOBLE' }],
+    });
+
+    const { lineasFinal, resumen } = matchear([lineaA, lineaB], [cand], { banco: 'Banamex' });
+
+    const resueltas = lineasFinal.filter((l) => l.resultado !== 'falta');
+    expect(resueltas).toHaveLength(1); // el candidato solo puede resolver UNA línea, no las 2
+    expect(resumen.falta).toBe(1);
+  });
 });
 
 describe('resumen.porCapa (WARNING de resiliencia, revisión 4R) — desglose de líneas conciliado/diferencia por capa de match', () => {

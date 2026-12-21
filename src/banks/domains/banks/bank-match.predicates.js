@@ -224,9 +224,39 @@ function nombreOrdenanteDeLinea(linea) {
 function nombreOrdenanteDeCandidato(cand) {
   const concepto = cand.concepto || '';
   const emisor = concepto.match(/Nombre del Emisor:\s*([^|]+)/i);
-  if (emisor) return emisor[1];
+  if (emisor) return emisor[1].trim();
   const refAlfa = concepto.match(/Referencia alfanumérica:\s*([^|]+)/i);
-  return refAlfa ? refAlfa[1] : null;
+  return refAlfa ? refAlfa[1].trim() : null;
+}
+
+// Variante PLURAL de nombreOrdenanteDeCandidato, usada SOLO por Capa 1i
+// (_aplicarFallbackPorNombreOrdenante en conciliacion-matching.pure.js) para
+// indexar un candidato bajo TODAS sus claves posibles, no solo la preferida.
+//
+// Hallazgo real (Banamex nov-2026, 2 casos confirmados tras ampliar Capa 1h):
+// el concepto síntético de Numo puede traer "Nombre del Emisor" Y "Referencia
+// alfanumérica" A LA VEZ, con textos DISTINTOS entre sí (ej. "Nombre del
+// Emisor: MEZCAL BENEVA SA DE CV" + "Referencia alfanumérica: PAGO BENEVA").
+// El lado LÍNEA (nombreOrdenanteDeLinea) extrae lo que haya entre REF.<dígitos>
+// y "| CAJA" en el concepto del banco -- en estos 2 casos, ese texto coincidía
+// exacto con "Referencia alfanumérica", NO con "Nombre del Emisor" (que
+// también estaba poblado). `nombreOrdenanteDeCandidato` (singular, arriba, con
+// sus propios tests, sin tocar) SIEMPRE prefiere "Nombre del Emisor" cuando
+// existe -- antes de este fix, eso descartaba la otra clave sin intentarla,
+// dejando la línea 'falta' aunque el dato correlacionara perfecto del lado
+// correcto. Devuelve un array (puede estar vacío, nunca con duplicados) con
+// los nombres que el concepto trae -- el caller prueba con TODOS.
+function nombresOrdenanteDeCandidato(cand) {
+  const concepto = cand.concepto || '';
+  const nombres = [];
+  const emisor = concepto.match(/Nombre del Emisor:\s*([^|]+)/i);
+  if (emisor) nombres.push(emisor[1].trim());
+  const refAlfa = concepto.match(/Referencia alfanumérica:\s*([^|]+)/i);
+  if (refAlfa) {
+    const valor = refAlfa[1].trim();
+    if (!nombres.includes(valor)) nombres.push(valor);
+  }
+  return nombres;
 }
 
 // Normaliza un nombre de ordenante para comparar AMBOS lados: mayúsculas, sin
@@ -537,6 +567,7 @@ module.exports = {
   NOMBRE_ORDENANTE_BANAMEX_RE,
   nombreOrdenanteDeLinea,
   nombreOrdenanteDeCandidato,
+  nombresOrdenanteDeCandidato,
   normalizarNombreOrdenante,
   CROSS_DATE_WINDOW_MS,
   AMOUNT_TOLERANCE,

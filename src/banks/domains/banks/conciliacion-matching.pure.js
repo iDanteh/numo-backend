@@ -26,7 +26,7 @@
 
 const {
   evaluarCandidato, tieneAuthReal, authMatch, BNET_RE, DEPOSITO_EFECTIVO_RE, DEPOSITO_BANAMEX_RE, MATCH_LAYER,
-  CROSS_DATE_WINDOW_MS, nombreOrdenanteDeLinea, nombreOrdenanteDeCandidato, normalizarNombreOrdenante,
+  CROSS_DATE_WINDOW_MS, nombreOrdenanteDeLinea, nombresOrdenanteDeCandidato, normalizarNombreOrdenante,
 } = require('./bank-match.predicates');
 
 // Ventana máxima (en días calendario) para emparejar por fecha más cercana en
@@ -713,6 +713,16 @@ function _aplicarFallbackDepositoEfectivoSinReferencia({
 // Comparación EXACTA tras normalizar -- normalizarNombreOrdenante ya descarta
 // (retorna null) un nombre de menos de 4 caracteres tras normalizar, así que
 // esa clave nunca llega a formarse del lado que corresponda.
+//
+// FIX "candidato con 2 campos a la vez" (confirmado con 2 casos reales
+// Banamex nov-2026, tras ampliar Capa 1h): el concepto síntético de Numo
+// puede traer "Nombre del Emisor" Y "Referencia alfanumérica" simultáneamente,
+// con textos DISTINTOS (ej. MEZCAL BENEVA: emisor="MEZCAL BENEVA SA DE CV",
+// refAlfa="PAGO BENEVA" -- la línea del banco capturaba "PAGO BENEVA", no el
+// nombre de la empresa). El indexado de candidatos ahora usa
+// `nombresOrdenanteDeCandidato` (plural, bank-match.predicates.js) en vez de
+// la variante singular que solo probaba el campo preferido -- ver su
+// comentario de cabecera para el detalle completo.
 function _claveNombreOrdenante(nombre, deposito, retiro, fecha) {
   const normalizado = normalizarNombreOrdenante(nombre);
   if (!normalizado) return null;
@@ -743,16 +753,30 @@ function _aplicarFallbackPorNombreOrdenante({
 
   if (faltaPorClave.size === 0) return new Set();
 
+  // Indexado por TODAS las claves del candidato (nombresOrdenanteDeCandidato,
+  // plural -- fix real: un concepto puede traer "Nombre del Emisor" Y
+  // "Referencia alfanumérica" a la vez con textos DISTINTOS, y el lado línea
+  // puede coincidir con cualquiera de los 2, no solo con el preferido. Ver
+  // comentario de cabecera de nombresOrdenanteDeCandidato en
+  // bank-match.predicates.js para el diagnóstico completo con casos reales).
   const sobraPorClave = new Map(); // clave -> [cand, ...]
   for (const cand of sobraCandidatos) {
     if (!cand.fecha || !_esDeposito(cand)) continue;
-    const nombre = nombreOrdenanteDeCandidato(cand);
-    if (!nombre) continue;
-    const key = _claveNombreOrdenante(nombre, cand.deposito, cand.retiro, cand.fecha);
-    if (!key) continue;
-    if (!faltaPorClave.has(key)) continue; // nadie espera esta clave
-    if (!sobraPorClave.has(key)) sobraPorClave.set(key, []);
-    sobraPorClave.get(key).push(cand);
+    // Guard (fix real, caso PEDRO,GOMEZ/LUNA vs PEDRO GOMEZ LUNA): 2 nombres
+    // RAW distintos del mismo candidato pueden normalizar a la MISMA clave
+    // (normalizarNombreOrdenante quita comas/slashes/pipes) -- sin este guard,
+    // el candidato se empujaba 2 VECES al mismo bucket, rompiendo la
+    // cardinalidad 1:1 que espera _emparejarPorNivelesDeDistancia (lo volvía
+    // "ambiguo" sin razón real, regresión real detectada por los tests).
+    const keysYaIndexadas = new Set();
+    for (const nombre of nombresOrdenanteDeCandidato(cand)) {
+      const key = _claveNombreOrdenante(nombre, cand.deposito, cand.retiro, cand.fecha);
+      if (!key || keysYaIndexadas.has(key)) continue;
+      keysYaIndexadas.add(key);
+      if (!faltaPorClave.has(key)) continue; // nadie espera esta clave
+      if (!sobraPorClave.has(key)) sobraPorClave.set(key, []);
+      sobraPorClave.get(key).push(cand);
+    }
   }
 
   const consumidos = new Set(); // candId consumidos -- el caller los saca de sobraIds
@@ -773,6 +797,11 @@ function _aplicarFallbackPorNombreOrdenante({
     for (const { linea: entrada, cand } of pares) {
       const { pos, linea } = entrada;
       const candId = String(cand._id);
+      // Guard (fix del indexado plural de arriba): un mismo candidato puede
+      // aparecer en 2 `key` distintas (una por cada nombre que trae su
+      // concepto) -- si ya se resolvió por la primera, no reconsiderarlo bajo
+      // la segunda (evitaría pisar su propio match con uno distinto/bogus).
+      if (consumidos.has(candId)) continue;
       const { resultado, conciliado, diferencia } = _clasificarCandidato(cand);
       resumen.falta--;
       resumen.sobra--;

@@ -22,6 +22,7 @@ const {
   evaluarCandidato,
   nombreOrdenanteDeLinea,
   nombreOrdenanteDeCandidato,
+  nombresOrdenanteDeCandidato,
   normalizarNombreOrdenante,
 } = require('./bank-match.predicates');
 
@@ -550,6 +551,39 @@ describe('nombreOrdenanteDeLinea / nombreOrdenanteDeCandidato / normalizarNombre
     test('ninguno de los dos campos presente -> null', () => {
       const cand = { concepto: 'Abono Interbancario | Sin más datos' };
       expect(nombreOrdenanteDeCandidato(cand)).toBeNull();
+    });
+  });
+
+  describe('nombresOrdenanteDeCandidato (plural, fix real Banamex nov-2026)', () => {
+    test('REGRESIÓN caso real MEZCAL BENEVA: "Nombre del Emisor" y "Referencia alfanumérica" presentes con textos DISTINTOS -> devuelve AMBOS', () => {
+      const cand = {
+        concepto: 'Abono Interbancario | Sucursal: 870 | Referencia Numérica: 1 | Referencia alfanumérica: PAGO BENEVA | Nombre del Emisor: MEZCAL BENEVA SA DE CV',
+      };
+      expect(nombresOrdenanteDeCandidato(cand)).toEqual(['MEZCAL BENEVA SA DE CV', 'PAGO BENEVA']);
+    });
+
+    test('REGRESIÓN caso real VICTOR MANUEL,HERNANDEZ/SANTIA: la línea del banco capturaba "Referencia alfanumérica", no "Nombre del Emisor"', () => {
+      const cand = {
+        concepto: 'Abono Interbancario | Sucursal: 519 | Referencia Numérica: 3919 | Referencia alfanumérica: CCO011113663 | Nombre del Emisor: VICTOR MANUEL,HERNANDEZ/SANTIA',
+      };
+      expect(nombresOrdenanteDeCandidato(cand)).toEqual(['VICTOR MANUEL,HERNANDEZ/SANTIA', 'CCO011113663']);
+    });
+
+    test('solo "Nombre del Emisor" presente -> array de 1 elemento', () => {
+      const cand = { concepto: 'Abono Interbancario | Nombre del Emisor: PEDRO GOMEZ' };
+      expect(nombresOrdenanteDeCandidato(cand)).toEqual(['PEDRO GOMEZ']);
+    });
+
+    test('mismo texto en los 2 campos -> no duplica', () => {
+      const cand = {
+        concepto: 'Abono Interbancario | Referencia alfanumérica: NESYU SA DE CV | Nombre del Emisor: NESYU SA DE CV',
+      };
+      expect(nombresOrdenanteDeCandidato(cand)).toEqual(['NESYU SA DE CV']);
+    });
+
+    test('ninguno de los dos campos presente -> array vacío', () => {
+      const cand = { concepto: 'Abono Interbancario | Sin más datos' };
+      expect(nombresOrdenanteDeCandidato(cand)).toEqual([]);
     });
   });
 

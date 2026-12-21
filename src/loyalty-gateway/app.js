@@ -4,15 +4,21 @@
  * loyalty-gateway/app.js
  * ─────────────────────────────────────────────────────────────────────────────
  * Sistema de Lealtad — gateway independiente de los webhooks de Kore (venta,
- * catálogo de clientes, catálogo de niveles), para que la acumulación/canje de
- * puntos siga funcionando aunque el backend principal de Numo esté caído. Ver
+ * catálogo de clientes, catálogo de niveles, congelamiento por inactividad),
+ * para que la acumulación/canje de puntos siga funcionando aunque el backend
+ * principal de Numo esté caído. Ver
  * `architecture/microservicios-evaluacion-lealtad` (Engram) para el análisis de
  * acoplamiento completo que llevó a este diseño.
  *
- * Reusa TAL CUAL los 3 routers de Kore y todo lo que ya existe debajo de ellos
+ * Reusa TAL CUAL los 4 routers de Kore y todo lo que ya existe debajo de ellos
  * (servicios, modelos) — nunca se duplica lógica de negocio, nunca se cambia una
  * URL que Kore ya conoce (sigue siendo /api/loyalty/kore/* una vez Nginx rutea
- * acá, ver infra/servidor). A propósito deja afuera todo lo que no necesita:
+ * acá, ver infra/servidor). El router de congelamiento (desactivación de
+ * tarjeta/cancelación de puntos por inactividad) califica para vivir acá por el
+ * mismo motivo que los otros 3: su service chain completo (ledger, auditoría de
+ * tarjeta, emisión de socket) es 100% Postgres + emitToLoyaltyCard/emitToAll vía
+ * Redis — nunca toca Mongo ni necesita un Socket.IO server propio. A propósito
+ * deja afuera todo lo que no necesita:
  *
  *   - MongoDB: el dominio loyalty es 100% Postgres, nunca lo toca. Bono real: si
  *     Mongo se cae, este gateway sigue funcionando (el backend principal no).
@@ -46,6 +52,7 @@ const { logger } = require('../shared/utils/logger');
 const loyaltyKoreVentaRoutes = require('../loyalty/domains/ledger/loyalty-kore-venta.routes');
 const loyaltyKoreClienteRoutes = require('../loyalty/domains/kore-match/loyalty-kore-cliente.routes');
 const loyaltyKoreNivelRoutes = require('../loyalty/domains/kore-match/loyalty-kore-nivel.routes');
+const loyaltyKoreCongelamientoRoutes = require('../loyalty/domains/ledger/loyalty-kore-congelamiento.routes');
 
 process.on('unhandledRejection', (reason) => {
   logger.error(`[loyalty-gateway][unhandledRejection] ${reason?.message || reason}`, { stack: reason?.stack });
@@ -70,6 +77,7 @@ app.use(morgan('combined', { stream: { write: (msg) => logger.info(msg.trim()) }
 app.use('/api/loyalty/kore', loyaltyKoreVentaRoutes);
 app.use('/api/loyalty/kore', loyaltyKoreClienteRoutes);
 app.use('/api/loyalty/kore', loyaltyKoreNivelRoutes);
+app.use('/api/loyalty/kore', loyaltyKoreCongelamientoRoutes);
 
 // Swagger UI (2026-11-18, pedido explícito del usuario): entorno interactivo para que Kore
 // pueda probar los webhooks en vez de depender solo de Insomnia/Postman o el PDF estático.

@@ -64,9 +64,9 @@ test('generarExcel: una pestaña por banco, encabezado P de Ingreso y cargo/abon
   expect(wb.worksheets.map(w => w.name)).toEqual(['BBVA', 'Banamex']);
   const filas = [];
   wb.getWorksheet('BBVA').eachRow(r => filas.push(r.values.slice(1)));
-  expect(filas[0].slice(2, 8)).toEqual([1, 7, 1, 0, 'DEPOSITOS NO IDENTIFICADOS BBVA DICIEMBRE 2026', 11]);
-  expect(filas[1]).toEqual(['M1', '1102011001', '070001', 0, 500, 21, 0, 'DNI 05/12/2026 DEP EFECTIVO', 1, '']);
-  expect(filas[2]).toEqual(['M1', '2103030001', '070001', 1, 500, 0, 0, 'DNI 05/12/2026 DEP EFECTIVO', 1, '']);
+  expect(filas[0].slice(2, 8)).toEqual(['1', 7, '1', '0', 'DEPOSITOS NO IDENTIFICADOS BBVA DICIEMBRE 2026', '11']);
+  expect(filas[1]).toEqual(['M1', 1102011001, '070001', 0, 500, 21, 0, 'DNI 05/12/2026 DEP EFECTIVO', 1, '']);
+  expect(filas[2]).toEqual(['M1', 2103030001, '070001', 1, 500, 0, 0, 'DNI 05/12/2026 DEP EFECTIVO', 1, '']);
 });
 
 test('generar: folios consecutivos por banco desde el siguiente libre', async () => {
@@ -80,4 +80,49 @@ test('generar: folios consecutivos por banco desde el siguiente libre', async ()
   const r = await dni.generar({ fechaInicio: '2026-12-01', fechaFin: '2026-12-31' }, { _id: 'u1', nombre: 'Ana' });
   expect(r.poliza.bancos.map(b => [b.banco, b.folio])).toEqual([['BBVA', 5], ['Banamex', 6]]);
   expect(PolizaDni.create.mock.calls[0][0]).toMatchObject({ fecha: '2026-12-31', total: 30, movimientos: 2, generadoPor: { userId: 'u1', nombre: 'Ana' } });
+});
+
+describe('reversión (2026-12-21)', () => {
+  const dniVigente = {
+    _id: 'D1', tipo: 'dni', estado: 'vigente', fechaInicio: '2026-12-01', fechaFin: '2026-12-31',
+    bancos: [{ banco: 'BBVA', cuenta: '1102011001', folio: 5, movimientos: [
+      { movimientoId: 'a', fecha: new Date('2026-12-05T12:00:00Z'), folio: '070001', concepto: 'DEP A', deposito: 500, monto: 500 },
+      { movimientoId: 'b', fecha: new Date('2026-12-06T12:00:00Z'), folio: '070002', concepto: 'DEP B', deposito: 300, monto: 300 },
+      { movimientoId: 'c', fecha: new Date('2026-12-07T12:00:00Z'), folio: '070003', concepto: 'DEP C', deposito: 200, monto: 200 },
+      { movimientoId: 'd', fecha: new Date('2026-12-08T12:00:00Z'), folio: '070004', concepto: 'DEP D', deposito: 100, monto: 100 },
+    ] }],
+  };
+  beforeEach(() => {
+    PolizaDni.find.mockImplementation((f) => f.tipo === 'reversion'
+      ? { select: () => ({ lean: async () => [{ _id: 'R0', bancos: [{ folio: 1, movimientos: [{ movimientoId: 'd' }] }] }] }) }
+      : { lean: async () => [dniVigente] });
+    BankMovement.find.mockReturnValue({ select: () => ({ lean: async () => [
+      { _id: 'a', status: 'identificado', isActive: true, identificadoPor: [{ fechaId: new Date('2027-01-10T18:00:00Z') }] },
+      { _id: 'b', status: 'no_identificado', isActive: true },
+      { _id: 'c', status: 'identificado', isActive: true, identificadoPor: [{ fechaId: new Date('2027-02-03T18:00:00Z') }] },
+      { _id: 'd', status: 'identificado', isActive: true, identificadoPor: [{ fechaId: new Date('2027-01-05T18:00:00Z') }] },
+    ] }) });
+  });
+
+  test('candidatosReversion: solo los identificados en el periodo y no revertidos', async () => {
+    const r = await dni.candidatosReversion({ fechaInicio: '2027-01-01', fechaFin: '2027-01-31' });
+    expect(r.bancos).toHaveLength(1);
+    expect(r.bancos[0].movimientos.map(m => [m.movimientoId, m.monto, m.folioPolizaDni, m.estadoAlRevertir])).toEqual([['a', 500, 5, 'identificado']]);
+    expect(r.total).toBe(500);
+    expect(r.pendientesOtroPeriodo).toEqual({ movimientos: 1, total: 200 }); // 'c' se identificó en febrero
+  });
+
+  test('generarExcel de reversión: Diario, cargo 2103030001 y abono al banco', async () => {
+    const buffer = await dni.generarExcel({
+      tipo: 'reversion', fechaInicio: '2027-01-01', fechaFin: '2027-01-31', fecha: '2027-01-31',
+      bancos: [{ banco: 'BBVA', cuenta: '1102011001', folio: 2, movimientos: [{ fecha: new Date('2026-12-05T12:00:00Z'), folio: '070001', concepto: 'DEP A', monto: 500, folioPolizaDni: 5 }] }],
+    });
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+    const filas = [];
+    wb.getWorksheet('BBVA').eachRow(r => filas.push(r.values.slice(1)));
+    expect(filas[0].slice(2, 7)).toEqual(['3', 2, '1', '0', 'REVERSION DEPOSITOS NO IDENTIFICADOS BBVA ENERO 2027']);
+    expect(filas[1]).toEqual(['M1', 2103030001, '070001', 0, 500, 0, 0, 'REV DNI 5 05/12/2026 DEP A', 1, '']);
+    expect(filas[2]).toEqual(['M1', 1102011001, '070001', 1, 500, 21, 0, 'REV DNI 5 05/12/2026 DEP A', 1, '']);
+  });
 });

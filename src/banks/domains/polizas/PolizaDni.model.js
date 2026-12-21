@@ -16,6 +16,11 @@ const movimientoSchema = new mongoose.Schema({
   concepto:     String,
   deposito:     Number,
   monto:        Number,   // lo no identificado (depósito menos lo ya cubierto por CxC)
+  // Solo en reversiones: de qué póliza DNI sale y cuándo / cómo se identificó.
+  polizaDniId:     String,
+  folioPolizaDni:  Number,
+  identificadoEn:  Date,
+  estadoAlRevertir: String,
 }, { _id: false });
 
 const bancoSchema = new mongoose.Schema({
@@ -27,6 +32,9 @@ const bancoSchema = new mongoose.Schema({
 }, { _id: false });
 
 const polizaDniSchema = new mongoose.Schema({
+  // 'dni' = cargo banco / abono 2103030001; 'reversion' (2026-12-21) = cargo 2103030001 / abono
+  // banco de los depósitos de pólizas DNI que se identificaron dentro del periodo.
+  tipo:         { type: String, enum: ['dni', 'reversion'], default: 'dni', index: true },
   fechaInicio:  { type: String, required: true },   // YYYY-MM-DD
   fechaFin:     { type: String, required: true },
   fecha:        { type: String, required: true },   // fecha de la póliza (fin del periodo)

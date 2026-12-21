@@ -206,6 +206,25 @@ router.post('/dni/generar',
   }),
 );
 
+// GET /api/polizas/dni/reversion/candidatos?fechaInicio=&fechaFin= — depósitos de pólizas DNI identificados en el periodo
+router.get('/dni/reversion/candidatos',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.candidatosReversion({ fechaInicio: req.query.fechaInicio, fechaFin: req.query.fechaFin }));
+  }),
+);
+
+// POST /api/polizas/dni/reversion/generar  Body: { fechaInicio, fechaFin, folioInicial? } — cargo 2103030001 / abono banco
+router.post('/dni/reversion/generar',
+  authenticate,
+  permit('polizas:write'),
+  asyncHandler(async (req, res) => {
+    const { fechaInicio, fechaFin, folioInicial } = req.body ?? {};
+    res.status(201).json(await dni.generarReversion({ fechaInicio, fechaFin, folioInicial }, req.user));
+  }),
+);
+
 // GET /api/polizas/dni/:id — detalle con los depósitos
 router.get('/dni/:id',
   authenticate,

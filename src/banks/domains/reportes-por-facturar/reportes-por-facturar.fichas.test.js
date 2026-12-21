@@ -656,3 +656,16 @@ describe('_saldoDeCobrosGuardado', () => {
     expect(_saldoDeCobrosGuardado(undefined, ['CPF-1'])).toBe(false);
   });
 });
+
+test('_contraEntregaGlobalAConsignacion: CCE con global pasa a Consignación facturada con leyenda; individual y CBT no', () => {
+  const filas = [{ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 5000, consignacionFacturada: 1000 }];
+  const detalle = [
+    { serie: 'A0', dia: '2026-12-19', concepto: 'efectivoFacturado', cobro: 'CCE-261200124', factura: 'A0-261212507', esGlobal: true, importe: 3923.42 },
+    { serie: 'A0', dia: '2026-12-19', concepto: 'efectivoFacturado', cobro: 'CCE-261200110', factura: 'A0-261212260', esGlobal: false, importe: 1000 },
+    { serie: 'A0', dia: '2026-12-19', concepto: 'efectivoFacturado', cobro: 'CBT-1', factura: 'A0-261212507', esGlobal: true, importe: 76.58 },
+  ];
+  fichas._contraEntregaGlobalAConsignacion({ filas, detalle });
+  expect(detalle.map(d => d.concepto)).toEqual(['consignacionFacturada', 'efectivoFacturado', 'efectivoFacturado']);
+  expect(detalle[0].tipoVenta).toBe('PAGO CONTRA ENTREGA');
+  expect(filas[0]).toMatchObject({ efectivoFacturado: 1076.58, consignacionFacturada: 4923.42 });
+});

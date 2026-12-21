@@ -197,6 +197,66 @@ describe('parseBankFile — status \'otros\' migrado de bank_rules', () => {
   });
 });
 
+// saldoWarnings — advertencia NO bloqueante de integridad de saldo, agregada
+// tras el bug real de 7 movimientos BBVA de noviembre 2026 perdidos en import
+// sin que nada lo detectara (saldo_inicial + movimientos != saldo_final, y
+// ningún chequeo existente lo cubría). Ver computeSaldoWarnings en
+// bank.parser.js para el razonamiento de por qué es advertencia y no rechazo.
+describe('parseBankFile — saldoWarnings (integridad de saldo encadenado)', () => {
+  test('cadena de saldos consistente: no reporta ninguna advertencia', async () => {
+    const buffer = await bufferConFilasBBVA([
+      [new Date('2026-11-01T00:00:00.000Z'), 'RETIRO', 100, null, 900],
+      [new Date('2026-11-02T00:00:00.000Z'), 'DEPOSITO', null, 200, 1100],
+      [new Date('2026-11-03T00:00:00.000Z'), 'RETIRO', 50, null, 1050],
+    ]);
+    const { saldoWarnings } = await parseBankFile(buffer, 'BBVA');
+
+    expect(saldoWarnings).toEqual([]);
+  });
+
+  test('salto de saldo no explicado entre dos filas del mismo archivo: reporta advertencia con los montos reales', async () => {
+    const buffer = await bufferConFilasBBVA([
+      [new Date('2026-11-01T00:00:00.000Z'), 'RETIRO', 100, null, 900],
+      [new Date('2026-11-02T00:00:00.000Z'), 'DEPOSITO', null, 200, 1100],
+      // Debería dar 1100 - 50 = 1050, pero el archivo trae 900 → hueco de $150
+      // sin explicar (ej. filas omitidas entre estas dos, como el caso real).
+      [new Date('2026-11-03T00:00:00.000Z'), 'RETIRO', 50, null, 900],
+    ]);
+    const { saldoWarnings } = await parseBankFile(buffer, 'BBVA');
+
+    expect(saldoWarnings).toHaveLength(1);
+    expect(saldoWarnings[0]).toMatchObject({
+      banco:         'BBVA',
+      saldoAnterior: 1100,
+      saldoEsperado: 1050,
+      saldoReal:     900,
+      diferencia:    -150,
+    });
+  });
+
+  test('fila sin saldo declarado: no revienta y no genera advertencia alrededor del hueco', async () => {
+    const buffer = await bufferConFilasBBVA([
+      [new Date('2026-11-01T00:00:00.000Z'), 'RETIRO', 100, null, 900],
+      [new Date('2026-11-02T00:00:00.000Z'), 'SIN SALDO', 50, null, null],
+      [new Date('2026-11-03T00:00:00.000Z'), 'RETIRO', 50, null, 850],
+    ]);
+    const { saldoWarnings } = await parseBankFile(buffer, 'BBVA');
+
+    expect(saldoWarnings).toEqual([]);
+  });
+
+  test('no bloquea el import: movements sigue devolviendo las filas aunque haya advertencias', async () => {
+    const buffer = await bufferConFilasBBVA([
+      [new Date('2026-11-01T00:00:00.000Z'), 'RETIRO', 100, null, 900],
+      [new Date('2026-11-02T00:00:00.000Z'), 'RETIRO', 50, null, 500], // hueco deliberado
+    ]);
+    const { movements, saldoWarnings } = await parseBankFile(buffer, 'BBVA');
+
+    expect(movements).toHaveLength(2);
+    expect(saldoWarnings).toHaveLength(1);
+  });
+});
+
 // Movidos desde bank.parser.estado-cuenta-real.test.js (Fase 3, PR3a — el parser
 // Excel de estado de cuenta real se eliminó; decisión de diseño documentada en
 // Engram, topic sdd/conciliacion-bancaria-estado-cuenta-real/design, sección

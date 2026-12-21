@@ -1185,7 +1185,64 @@ async function parseBankFile(buffer, banco) {
     summaryConFecha[m.banco] = (summaryConFecha[m.banco] || 0) + 1;
   }
 
-  return { movements: validMovs, sinFecha: sinFechaMovs, sinImporte: sinImporteMovs, summary: summaryConFecha, errors };
+  const saldoWarnings = computeSaldoWarnings(validMovs);
+
+  return {
+    movements: validMovs,
+    sinFecha: sinFechaMovs,
+    sinImporte: sinImporteMovs,
+    summary: summaryConFecha,
+    errors,
+    saldoWarnings,
+  };
+}
+
+const SALDO_TOLERANCIA = 0.01;
+
+/**
+ * Validación de integridad NO bloqueante: por banco, y en el orden en que las
+ * filas aparecen en el archivo (el propio export del banco ya viene
+ * cronológico con saldo corrido por fila), verifica que cada saldo encadene
+ * con el anterior: saldo[i] === saldo[i-1] + deposito[i] - retiro[i].
+ *
+ * Un salto no explicado suele indicar filas omitidas entre dos renglones del
+ * MISMO archivo que el usuario subió (bug real confirmado: 7 movimientos BBVA
+ * de noviembre 2026 que el archivo origen nunca trajo, y que ningún chequeo
+ * existente detectó). Se reporta como advertencia — nunca bloquea el import,
+ * porque un corte de página, una cuenta distinta dentro del mismo archivo, o
+ * un movimiento sin saldo declarado son casos legítimos que no deben frenar
+ * una carga real.
+ */
+function computeSaldoWarnings(movements) {
+  const porBanco = new Map();
+  for (const m of movements) {
+    if (!porBanco.has(m.banco)) porBanco.set(m.banco, []);
+    porBanco.get(m.banco).push(m);
+  }
+
+  const warnings = [];
+  for (const [banco, movs] of porBanco) {
+    for (let i = 1; i < movs.length; i++) {
+      const prev = movs[i - 1];
+      const cur  = movs[i];
+      if (prev.saldo == null || cur.saldo == null) continue;
+
+      const saldoEsperado = prev.saldo + (cur.deposito || 0) - (cur.retiro || 0);
+      const diferencia    = cur.saldo - saldoEsperado;
+      if (Math.abs(diferencia) > SALDO_TOLERANCIA) {
+        warnings.push({
+          banco,
+          fecha:         cur.fecha,
+          concepto:      cur.concepto,
+          saldoAnterior: prev.saldo,
+          saldoEsperado,
+          saldoReal:     cur.saldo,
+          diferencia,
+        });
+      }
+    }
+  }
+  return warnings;
 }
 
 module.exports = {
@@ -1193,6 +1250,7 @@ module.exports = {
   CATEGORIAS,
   clasificar,
   makeHash,
+  computeSaldoWarnings,
   TEMPLATE_SIGNATURE_SHEET,
   TEMPLATE_SIGNATURE_VALUE,
 };

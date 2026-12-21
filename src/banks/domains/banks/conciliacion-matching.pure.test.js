@@ -28,6 +28,11 @@ const RANGO_MES = {
   $lt: new Date('2026-12-01T06:00:00.000Z'),
 };
 
+const RANGO_OCTUBRE = {
+  $gte: new Date('2026-10-01T06:00:00.000Z'),
+  $lt: new Date('2026-11-01T06:00:00.000Z'),
+};
+
 function fakeLinea(overrides = {}) {
   return {
     idx: 0,
@@ -605,6 +610,76 @@ describe('Capa 1f — no interfiere con el cascade normal (regresión)', () => {
 // 1c los deja a todos 'ambiguo' porque matchea por referencia+monto sin
 // ventana de fecha, y Capa 1f no los rescata porque agrupa por DÍA calendario).
 // Datos SINTÉTICOS: empresa y folios ficticios, no el caso real diagnosticado.
+// Bug real confirmado 2026-12 (Conciliación-No-Matcheados, auditoría Banamex): el bloque
+// "sobra" marcaba 'sobra' INCONDICIONALMENTE a todo candidato sin reclamar dentro del mes
+// exacto, sin mirar si YA estaba resuelto por la corrida de OTRO mes (vecino, vía Capa 1h).
+// Caso real: 22 folios Banamex con fecha 31/10 (SPEI de fin de semana que Banamex liquida y
+// reimprime en el PDF como "03 NOV") quedaron bien 'conciliado' por la corrida de noviembre —
+// y la corrida de octubre, ejecutada después, les pisó el estado a 'sobra' porque sus propias
+// líneas (el PDF de octubre) nunca los mencionan. Fix: el bloque "sobra" ahora respeta
+// cualquier `cand.conciliacionReal.estado` ya resuelto (conciliado/registrado/diferencia/
+// ambiguo) dejado por OTRA corrida, y no lo agrega a `movUpdates` (así que
+// conciliacion-real.service.js no lo persiste ni lo toca).
+describe('Bloque "sobra" — no sobreescribe un estado ya resuelto por la corrida de OTRO mes (bug real Banamex 31-oct/03-nov)', () => {
+  test('candidato ya "conciliado" por la corrida del mes vecino: la corrida actual no lo reclama y lo deja intacto, no lo pisa a "sobra"', () => {
+    const candResueltoPorNoviembre = fakeCand({
+      _id: 'mov-31-oct',
+      folio: '056211',
+      fecha: new Date('2026-10-31T20:00:00.000Z'), // dentro del rango exacto de octubre
+      conciliacionReal: {
+        estado: 'conciliado', conciliado: true, conciliadoEn: new Date(), runId: 'run-noviembre', capa: '1f', diferencia: 0, lineaIdx: [3],
+      },
+    });
+
+    // El PDF de octubre no trae ninguna línea para este movimiento (su contraparte real
+    // está en el PDF de noviembre) — lineas vacío reproduce eso fielmente. rangoMes debe
+    // ser el de OCTUBRE (la corrida que corre después y no debe pisarlo).
+    const { resumen, sobraIds, movUpdates } = matchear([], [candResueltoPorNoviembre], {
+      rangoMes: RANGO_OCTUBRE, banco: 'Banamex', runId: 'run-octubre',
+    });
+
+    expect(resumen.sobra).toBe(0);
+    expect(sobraIds).not.toContain('mov-31-oct');
+    expect(movUpdates.has('mov-31-oct')).toBe(false); // sin entrada: el servicio no lo toca al persistir
+  });
+
+  test('mismo caso con estado previo "registrado" o "diferencia": también se preserva (no solo "conciliado")', () => {
+    for (const estadoPrevio of ['registrado', 'diferencia', 'ambiguo']) {
+      const cand = fakeCand({
+        _id: `mov-${estadoPrevio}`,
+        folio: '056212',
+        fecha: new Date('2026-10-31T20:00:00.000Z'),
+        conciliacionReal: { estado: estadoPrevio, conciliado: false, conciliadoEn: null, runId: 'run-noviembre', capa: null, diferencia: null, lineaIdx: [] },
+      });
+
+      const { resumen, movUpdates } = matchear([], [cand], {
+        rangoMes: RANGO_OCTUBRE, banco: 'Banamex', runId: 'run-octubre',
+      });
+
+      expect(resumen.sobra).toBe(0);
+      expect(movUpdates.has(`mov-${estadoPrevio}`)).toBe(false);
+    }
+  });
+
+  test('regresión: candidato genuinamente huérfano (sin estado previo, o ya "sobra"/"falta") sigue marcándose "sobra" normalmente', () => {
+    const huerfanoSinHistorial = fakeCand({ _id: 'mov-huerfano-1', folio: '000099' });
+    const huerfanoYaSobra = fakeCand({
+      _id: 'mov-huerfano-2',
+      folio: '000098',
+      conciliacionReal: {
+        estado: 'sobra', conciliado: false, conciliadoEn: null, runId: 'run-anterior', capa: null, diferencia: null, lineaIdx: [],
+      },
+    });
+
+    const { resumen, sobraIds, movUpdates } = matchear([], [huerfanoSinHistorial, huerfanoYaSobra]);
+
+    expect(resumen.sobra).toBe(2);
+    expect(sobraIds).toEqual(expect.arrayContaining(['mov-huerfano-1', 'mov-huerfano-2']));
+    expect(movUpdates.get('mov-huerfano-1').estado).toBe('sobra');
+    expect(movUpdates.get('mov-huerfano-2').estado).toBe('sobra');
+  });
+});
+
 describe('Capa 1g — fallback "referencia numérica recurrente"', () => {
   test('2 líneas : 2 candidatos, misma referencia+tipo+monto, fechas distintas: empareja posicional por fecha ascendente', () => {
     const linea0 = fakeLinea({

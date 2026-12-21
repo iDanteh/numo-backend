@@ -1035,6 +1035,19 @@ function calcularMatching({
     if (!(cand.fecha >= rangoMesDates.$gte && cand.fecha < rangoMesDates.$lt)) continue;
     const id = String(cand._id);
     if (movUpdates.has(id)) continue;
+    // FIX bug real de sobreescritura cross-mes (confirmado con evidencia real,
+    // 22 folios Banamex 31-oct liquidados 03-nov por SPEI de fin de semana):
+    // la corrida de un mes NO reclama este candidato por sus propias líneas,
+    // pero eso no prueba que esté huérfano -- puede ser que su contraparte real
+    // esté en el PDF del mes VECINO (settlement lag de fin de semana/feriado
+    // corre la fecha del estado de cuenta oficial a otro mes mientras `cand.fecha`
+    // sigue siendo la fecha calendario original). Si OTRA corrida ya lo dejó en
+    // un estado resuelto (conciliado/registrado/diferencia/ambiguo), esta corrida
+    // no tiene autoridad para degradarlo a 'sobra' solo porque sus propias líneas
+    // no lo mencionan -- se deja intacto (no se agrega a movUpdates, así que
+    // conciliacion-real.service.js no lo toca al persistir).
+    const estadoPrevio = cand.conciliacionReal?.estado;
+    if (estadoPrevio && estadoPrevio !== 'sobra' && estadoPrevio !== 'falta') continue;
     sobraIds.push(cand._id);
     sobraCandidatos.push(cand);
     movUpdates.set(id, {

@@ -266,8 +266,17 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
     .map(c => `${_serie(c.serieFactura)}-${String(c.folioFactura ?? '').trim()}`);
   let { dias: diaGlobal, faltan } = await _diaDeGlobales(rfc, facturasCobros);
   if (faltan && dia < hoy && await asegurarRecientes()) ({ dias: diaGlobal } = await _diaDeGlobales(rfc, facturasCobros));
+  // 2026-12-21 (pedido del usuario, MUNICIPIO VILLA DE TUTUTEPEC: ABO-261220783/784 cobrados el
+  // 18-dic 21:47, factura individual A0-261212408 timbrada el 19-dic 06:46): la FACTURA INDIVIDUAL
+  // timbrada un día posterior al cobro va igual que la global — ese día el cobro es "sin factura"
+  // y suma en la ficha del día del timbrado (con el día en que se cobró).
+  const individuales = facturasCobros.filter(f => !diaGlobal.has(f));
+  const diaIndividual = individuales.length ? await _diaDeFacturas(rfc, individuales) : new Map();
+  const diaFacturaDe = f => diaGlobal.get(f) ?? diaIndividual.get(f);
   const anteriores = [];
   const avisosPrevios = [];
+  // Avisos que NO impiden guardar la ficha (2026-12-21).
+  const informativos = [];
   const globalesHoy = await _globalesDelDia(rfc, serie, dia);
   for (const g of globalesHoy) {
     const cs = await obtenerDesglosesCobroPorFactura({ rfc, serieFactura: g.serie, folioFactura: g.folio });
@@ -295,6 +304,36 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   } catch (e) {
     avisosPrevios.push(`No se pudieron consultar en Kore los cobros de otras sucursales de días anteriores en la caja ${serie} (${e.response?.status ?? e.message}); solo se toman los de fichas guardadas.`);
   }
+  // Remisiones PROPIAS cobradas en esta caja en días anteriores con FACTURA INDIVIDUAL timbrada HOY
+  // (2026-12-21, ver diaIndividual arriba): suman hoy con el día del cobro. Sin las que ya sumaron
+  // en una ficha guardada vigente (guardadas antes de esta regla: hay que ↻ Actualizar esa ficha).
+  const yaSumadosIndividual = new Set();
+  if (!previasKore.error) {
+    try {
+      const propiasPrevias = (previasKore.lista ?? []).filter(c => c.serieVenta && propias.has(_serie(c.serieVenta)) && c.serieFactura);
+      const facturas = propiasPrevias.map(c => `${_serie(c.serieFactura)}-${String(c.folioFactura ?? '').trim()}`);
+      if (facturas.length) {
+        const { dias: deGlobales } = await _diaDeGlobales(rfc, facturas);
+        const diasInd = await _diaDeFacturas(rfc, facturas.filter(f => !deGlobales.has(f)));
+        const yaEstan = new Set(anteriores.map(c => c.cuentaId).filter(Boolean));
+        const nuevas = propiasPrevias.filter((c, i) => !deGlobales.has(facturas[i]) && diasInd.get(facturas[i]) === dia && !(c.cuentaId && yaEstan.has(c.cuentaId)));
+        const cobros = nuevas.flatMap(c => (c.cobros ?? []).map(k => `${_serie(k.serieOrigen)}-${String(k.folioOrigen ?? '').trim()}`));
+        if (cobros.length) {
+          const FichaEfectivo = require('./FichaEfectivo.model');
+          const guardadas = await FichaEfectivo.find({ rfc, estado: 'vigente', 'detalle.cobro': { $in: cobros } }).select('folio detalle.cobro detalle.concepto').lean();
+          for (const g of guardadas) for (const d of g.detalle ?? []) {
+            if (cobros.includes(d.cobro) && ENTRADAS.includes(d.concepto) && !yaSumadosIndividual.has(d.cobro)) {
+              yaSumadosIndividual.add(d.cobro);
+              informativos.push(`Caja ${serie} del ${dia}: el cobro ${d.cobro} (factura individual timbrada hoy) ya sumó en la ficha ${g.folio}; no se vuelve a sumar aquí — ↻ Actualiza esa ficha para que pase a este día.`);
+            }
+          }
+        }
+        for (const c of nuevas) anteriores.push(c);
+      }
+    } catch (e) {
+      avisosPrevios.push(`No se pudieron revisar las facturas individuales de cobros de días anteriores en la caja ${serie} (${e.message}).`);
+    }
+  }
 
   // 1) Cobros en efectivo; los que dependen del tipo de venta se clasifican después.
   const pendientes = [];
@@ -311,12 +350,12 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
       // Global de un día posterior al cobro: ese día el cobro estaba sin factura.
       // También para otras sucursales (2026-11-26, pedido del usuario, fecha estricta: PROMOTORIA
       // I0-261100216 / I0-261100222 timbradas el 25 con cobros del 24 → suman el 25 en esta caja).
-      const posterior = !previos && facturaKore && diaGlobal.get(facturaKore) > dia ? facturaKore : null;
+      const posterior = !previos && facturaKore && diaFacturaDe(facturaKore) > dia ? facturaKore : null;
       // Los de días anteriores se evalúan como estaban ese día (sin factura); al sumarlos, facturados.
       const facturada = !previos && !!facturaKore && !posterior;
       const factura = facturada ? facturaKore : null;
       const extra = previos ? { cobradoEl: diaCobro }
-        : posterior ? { facturaPosterior: posterior, facturaPosteriorDia: diaGlobal.get(posterior) } : {};
+        : posterior ? { facturaPosterior: posterior, facturaPosteriorDia: diaFacturaDe(posterior) } : {};
       const origen = _serie(k.serieOrigen);
       if (origen === 'APA') continue; // aplicación de saldo a favor: no es dinero nuevo
       const fps = k.formasPago ?? [];
@@ -328,6 +367,7 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
       const conSaldoFavor = fps.some(f => _forma(f) === 'saldoFavor');
       const factor = (!conSaldoFavor && fps.length > 1 && montoReal != null && suma > montoReal + 0.05) ? montoReal / suma : 1;
       const cobro = `${origen}-${String(k.folioOrigen ?? '').trim()}`;
+      if (previos && yaSumadosIndividual.has(cobro)) continue;
       for (const fp of fps) {
         const forma = _forma(fp);
         if (!forma) continue;
@@ -400,8 +440,6 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   // "solo se debe sumar sin las BON porque eso se deposita").
   const globales = new Set([...diaGlobal.keys(), ...globalesHoy.map(g => `${g.serie}-${g.folio}`), ...globalesOtrasHoy]);
   avisos.push(...avisosPrevios);
-  // Avisos que NO impiden guardar la ficha (2026-12-21): Kore respondió pero no trae la cuenta.
-  const informativos = [];
   await _aplicarFacturado({ rfc, detalle, montos, globales, avisos, informativos, caja: `${serie} del ${dia}`, cuentas: [...cuentasDia, ...anteriores] });
 
   // 4) Cobros de otras sucursales hechos en esta caja SIN factura en días anteriores (fichas

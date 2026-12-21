@@ -4785,18 +4785,22 @@ async function exportContpaqXlsx(id, overrides = {}) {
         }
         // 2026-12-21 (decisión del usuario, igual que la ficha de efectivo desde
         // el 26-nov/17-dic): los RETIRO* de caja YA NO se restan — RETIRO DE
-        // EFECTIVO (RETEF), RETIRO POR TRASLADO AL BANCO (RTB), faltante (RPF)…
+        // EFECTIVO (RETEF), RETIRO POR TRASLADO AL BANCO (RTB)… salvo el faltante (RPF).
         // Solo informativos en el Desglose Consolidado. Caso real CEDIS 17-dic:
         // RTB $940,695.50 (el efectivo que CEDIS lleva al banco; las demás
         // sucursales lo hacen con "Salida por Transferencia", que nunca restó)
         // + RETEF $15,000 + RPF $1.89 dejaban el consolidado en −$533,913.45.
         // Mismo motivo que el RDPE del 20-nov (Ferrocarril 18-nov −$35,420.28).
-        // Sigue restando solo el RETD que devuelve un "Cobro sin factura" (abajo).
-        const retiroEfectivo = 0;
+        // Siguen restando (usuario 2026-12-21: "en pólizas solo resta retiro por
+        // faltante"): el RETIRO POR FALTANTE DE EFECTIVO (RPF) y el RETD que
+        // devuelve un "Cobro sin factura" (abajo).
+        const esFaltante = s => String(s.tipoMovimiento?.abreviatura ?? '').trim().toUpperCase() === 'RPF'
+          || (s.tipoMovimiento?.nombre || '').trim().toUpperCase().startsWith('RETIRO POR FALTANTE');
+        const retiroEfectivo = salidas.filter(esFaltante).reduce((sum, s) => sum + (Number(s.montoRetirado) || 0), 0);
         const informativos = new Map();
         for (const s of salidas) {
           const nombre = (s.tipoMovimiento?.nombre || '').trim().toUpperCase();
-          if (!nombre.startsWith('RETIRO') || nombre === RETIRO_EXCLUIDO_DOBLE_CONTEO || _esRetiroNoRestable(s)) continue;
+          if (!nombre.startsWith('RETIRO') || nombre === RETIRO_EXCLUIDO_DOBLE_CONTEO || _esRetiroNoRestable(s) || esFaltante(s)) continue;
           const etiqueta = [s.tipoMovimiento?.abreviatura, s.tipoMovimiento?.nombre].filter(Boolean).join(' ').trim();
           const monto = Number(s.montoRetirado) || 0;
           if (monto > 0) informativos.set(etiqueta, Math.round(((informativos.get(etiqueta) ?? 0) + monto) * 100) / 100);
@@ -4834,7 +4838,7 @@ async function exportContpaqXlsx(id, overrides = {}) {
             if (retiroSinRetd > 0) {
               mov._detalle.push({
                 cfdiUuid: null, serie: null, monto: -retiroSinRetd, formaPago: 'EFECTIVO',
-                nota: 'RETIRO DE EFECTIVO (salida de caja)',
+                nota: 'RETIRO POR FALTANTE DE EFECTIVO (salida de caja)',
               });
             }
             if (infoRetiro.montoRetd > 0) {

@@ -714,15 +714,17 @@ async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, caja,
   // la ficha tardaba ~110 s en CEDIS por volver a preguntar ~100 remisiones cada vez (429 de Kore).
   const globalDe = new Map(conGlobal.map(d => [_claveRem(d.remision), d.factura]));
   const { info } = await infoRemisiones({ rfc, remisiones, necesitaSaldo: (k, g) => !_movimientosAlDia(g, timbrado.get(globalDe.get(k))) });
-  let sinMovimientos = 0;
+  const sinMovimientos = [];
   const sinUbicar = [];
   for (const d of conGlobal) {
     const extras = _ajustarRenglon(d, info.get(_claveRem(d.remision))?.abonos, { montos, hasta: timbrado.get(d.factura), cuentas, sinUbicar });
-    if (extras == null) { sinMovimientos++; continue; }
+    if (extras == null) { sinMovimientos.push(`${d.remision} ${d.cobro ?? ''} $${_r2(d.importe).toFixed(2)}`.replace(/\s+/g, ' ')); continue; }
     detalle.splice(detalle.indexOf(d) + 1, 0, ...extras);
   }
   if (sinUbicar.length) avisos.push(`Caja ${caja}: saldo a favor de devoluciones aplicado a remisiones que no están en esta caja o sin factura (${sinUbicar.join(', ')}); va como informativo, no suma.`);
-  if (sinMovimientos) avisos.push(`Kore no dio los movimientos de ${sinMovimientos} cobro(s) de la caja ${caja}: van con lo cobrado como facturado; vuelve a generar la ficha.`);
+  // 2026-12-21: con la remisión y el cobro. Kore a veces no da la cuenta (pago contra entrega
+  // A0-261203440 CCE-261200126 $686.61, 19-dic): volver a generar la ficha no lo quita.
+  if (sinMovimientos.length) avisos.push(`Kore no dio los movimientos de ${sinMovimientos.length} cobro(s) de la caja ${caja} (${sinMovimientos.join(', ')}): van completos como facturados, sin descontar la BN de la global.`);
 }
 
 /** Día (México) de cada factura vigente de la lista (cualquier receptor): Map 'SERIE-FOLIO' → día. */

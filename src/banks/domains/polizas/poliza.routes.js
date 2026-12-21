@@ -174,6 +174,96 @@ router.post('/traspasos/cancelar-todas',
   }),
 );
 
+// ── Pólizas DNI (depósitos no identificados, 2026-12-21) ────────────────────────────────
+// Rutas estáticas antes de /:id. Solo registran la póliza (Bancos no cambia).
+const dni = require('./polizas-dni.service');
+
+// GET /api/polizas/dni/candidatos?fechaInicio=&fechaFin= — depósitos no identificados del periodo, por banco
+router.get('/dni/candidatos',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.candidatos({ fechaInicio: req.query.fechaInicio, fechaFin: req.query.fechaFin }));
+  }),
+);
+
+// GET /api/polizas/dni — pólizas DNI registradas, con los depósitos identificados después
+router.get('/dni',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.listar({ limit: req.query.limit }));
+  }),
+);
+
+// POST /api/polizas/dni/generar  Body: { fechaInicio, fechaFin, folioInicial? }
+router.post('/dni/generar',
+  authenticate,
+  permit('polizas:write'),
+  asyncHandler(async (req, res) => {
+    const { fechaInicio, fechaFin, folioInicial } = req.body ?? {};
+    res.status(201).json(await dni.generar({ fechaInicio, fechaFin, folioInicial }, req.user));
+  }),
+);
+
+// GET /api/polizas/dni/reversion/candidatos?fechaInicio=&fechaFin= — depósitos de pólizas DNI identificados en el periodo
+router.get('/dni/reversion/candidatos',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.candidatosReversion({ fechaInicio: req.query.fechaInicio, fechaFin: req.query.fechaFin }));
+  }),
+);
+
+// POST /api/polizas/dni/reversion/generar  Body: { fechaInicio, fechaFin, folioInicial? } — cargo 2103030001 / abono banco
+router.post('/dni/reversion/generar',
+  authenticate,
+  permit('polizas:write'),
+  asyncHandler(async (req, res) => {
+    const { fechaInicio, fechaFin, folioInicial } = req.body ?? {};
+    res.status(201).json(await dni.generarReversion({ fechaInicio, fechaFin, folioInicial }, req.user));
+  }),
+);
+
+// POST /api/polizas/dni/:id/actualizar — rehace la póliza con lo que hoy hay en Bancos para su periodo
+router.post('/dni/:id/actualizar',
+  authenticate,
+  permit('polizas:write'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.actualizar(req.params.id, req.user));
+  }),
+);
+
+// GET /api/polizas/dni/:id — detalle con los depósitos
+router.get('/dni/:id',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.detalle(req.params.id));
+  }),
+);
+
+// GET /api/polizas/dni/:id/excel — Excel CONTPAQ, una pestaña por banco
+router.get('/dni/:id/excel',
+  authenticate,
+  permit('polizas:read'),
+  asyncHandler(async (req, res) => {
+    const { buffer, nombre } = await dni.excel(req.params.id);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${nombre}"`);
+    res.send(buffer);
+  }),
+);
+
+// POST /api/polizas/dni/:id/cancelar  Body: { motivo? } — sus depósitos pueden volver a entrar en otra
+router.post('/dni/:id/cancelar',
+  authenticate,
+  permit('polizas:write'),
+  asyncHandler(async (req, res) => {
+    res.json(await dni.cancelar(req.params.id, req.user, req.body?.motivo));
+  }),
+);
+
 // POST /api/polizas/compensaciones-intereses/generar
 // Body: { rfc, fechaInicio, fechaFin } — genera y PERSISTE hasta 2 pólizas (tipo='B'
 // Compensaciones Bancarias, tipo='G' Intereses Ganados) con los BankMovement BBVA/

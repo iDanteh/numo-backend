@@ -271,7 +271,17 @@ async function construirVerdadBancaria(movimientos, rfc, fechaReferencia = null,
           ? Math.round((montoBancoReal - (m.erpLinks ?? []).reduce((s, l) => s + (typeof l.saldoPagado === 'number' ? l.saldoPagado : Number(l.total) || 0), 0)) * 100) / 100
           : null,
       };
+      // Tickets (serie-folioExterno) de este depósito ligados a este uuid — en
+      // una Global el uuid es de decenas de tickets (ver `_bancarioDelTicketCruce`).
       if (!todosPorUuid.has(uuidResuelto)) todosPorUuid.set(uuidResuelto, new Map());
+      const ticketLink = link.serie && link.folioExterno
+        ? `${String(link.serie).trim().toUpperCase()}-${String(link.folioExterno).trim()}` : null;
+      const prevDeposito = todosPorUuid.get(uuidResuelto).get(candidato._idDeposito);
+      candidato._tickets = [...new Set([...(prevDeposito?._tickets ?? []), ...(ticketLink ? [ticketLink] : [])])];
+      const actualMismoDeposito = mapa.get(uuidResuelto);
+      if (actualMismoDeposito && actualMismoDeposito._idDeposito === candidato._idDeposito) {
+        actualMismoDeposito._tickets = candidato._tickets;
+      }
       todosPorUuid.get(uuidResuelto).set(candidato._idDeposito, { ...candidato });
       const actual = mapa.get(uuidResuelto);
       if (!actual) {
@@ -2583,6 +2593,23 @@ const REGLA_COBRANZA_NO_IDENTIFICADO     = 'NI';
 const CUENTA_DEPOSITOS_NO_IDENTIFICADOS  = '2103030001';
 const ORDEN_COBRO_POR_LABEL_CONSOLIDADO = { EFECTIVO: ORDEN_COBRO.EFECTIVO, TARJETA: ORDEN_COBRO.TARJETA, SF: ORDEN_COBRO.SF, PUNTOS: ORDEN_COBRO.PUNTOS };
 
+// Cobro de otra sucursal (Cargo 'Venta' sin serieVentaTicket, concepto
+// "<cliente> / <serieVenta-folioVenta>", ver cfdi-poliza-generator): su uuid
+// suele ser la Global de la sucursal vendedora, así que `verdadBancaria` (por
+// uuid) puede traer el depósito de OTRO ticket de esa Global. Solo vale un
+// depósito ligado a ESE ticket (2026-12-21, Símbolos 18-dic póliza 615:
+// B0-261205543 tarjeta $2,789.32 salía como el depósito en efectivo Azteca
+// 066372 de $2,253.00 de B0-261205519, de Hidalgo, misma Global B0-261202358).
+function _bancarioDelTicketCruce(m, bancario) {
+  if (!bancario || (m.serieVentaTicket && m.folioVentaTicket) || m.tipoOrigen !== 'Venta') return bancario;
+  const ticket = /\/\s*([A-Z0-9]+-\d+)\s*$/i.exec(String(m.concepto ?? ''))?.[1]?.toUpperCase();
+  if (!ticket || ticket === String(m.serie ?? '').trim().toUpperCase()) return bancario;
+  const suyos = (bancario._candidatos ?? [bancario]).filter(c => (c._tickets ?? []).includes(ticket));
+  if (!suyos.length) return null;
+  const { _candidatos, ...elegido } = suyos[0];
+  return suyos.length > 1 ? { ...elegido, _candidatos: suyos } : elegido;
+}
+
 function consolidarCargos(movs, subcodigoTransferencia, detectarAnticipo = false, verdadBancaria = null, nombresClientes = null, bancoRealPorTicket = null, cuentaDepositosReal = null, netpayInfo = null) {
   const grupos = new Map();
   const gruposDetallados = new Map(); // Transferencia y Cheque: agrupan SOLO por mismo número de autorización real
@@ -2628,7 +2655,7 @@ function consolidarCargos(movs, subcodigoTransferencia, detectarAnticipo = false
       ? `${notaAjusteSinCfdi} - ${serieParaDetalle}`
       : notaAjusteSinCfdi;
     const serieColumnaDetalle = notaAjusteSinCfdi ? '' : serieParaDetalle;
-    const bancario    = verdadBancaria?.get((m.cfdiUuid || '').toUpperCase());
+    const bancario    = _bancarioDelTicketCruce(m, verdadBancaria?.get((m.cfdiUuid || '').toUpperCase()));
     // Dato POR TICKET (bancoRealPorTicket) — se calcula ANTES del gate y se
     // reutiliza más abajo (ya no se recalcula dentro del bloque de detalle).
     // Tiene prioridad sobre `bancario` (CFDI completo) para decidir si ESTA
@@ -4618,6 +4645,9 @@ async function exportContpaqXlsx(id, overrides = {}) {
   // Cobranza/Egreso arman un único bloque con tipoVenta null, así que si todos
   // sus renglones eran de CEDIS el reparto Ventas/Bonificaciones/Descuentos
   // tronaba con "Cannot read properties of undefined (reading 'push')".
+  // Antes de quitar cobros de sucursal/consolidar: centro de costo de los
+  // depósitos en efectivo ligados a factura (ver `_renglonesDepositoEfectivoFactura`).
+  const movimientosOriginales = movimientos;
   const esMovCedis = m => (m.centroCostoObj?.sucursal || '').trim().toUpperCase() === 'CEDIS';
   const esCedis = poliza.tipo === 'I' && movimientos.length > 0
     && movimientos.filter(esMovCedis).length * 2 > movimientos.length;
@@ -4863,6 +4893,11 @@ async function exportContpaqXlsx(id, overrides = {}) {
   if (cargosAnticipoSinCobro.length) {
     _inyectarDepositosAnticipo(bloques, await _renglonesDepositoAnticipos(cargosAnticipoSinCobro, nombresClientes));
   }
+  if (poliza.tipo === 'I' && poliza.depositosEfectivoNoConciliados?.length) {
+    const { renglones, contabilizados } = await _renglonesDepositoEfectivoFactura(poliza, movimientosOriginales, nombresClientes);
+    _inyectarDepositosAnticipo(bloques, renglones);
+    poliza._depositosEfectivoContabilizados = contabilizados;
+  }
   if (poliza.tipo === 'I' && filasOtrosIngresos.length) {
     const cuentaOtrosIngresos = await AccountPlan.findOne({
       where: { codigo: CUENTA_OTROS_INGRESOS_CONSOLIDADO }, attributes: ['id', 'codigo', 'nombre'], raw: true,
@@ -4947,6 +4982,8 @@ async function exportContpaqXlsx(id, overrides = {}) {
         cobrosSinFacturaPorCentro.get(clave).push(Number(m.debe));
       }
       const retirosPorCentro = new Map(); // clave → { monto, montoRetd } (para emparejar con mov.centroCosto)
+      const retirosInformativos = [];      // RETIRO* que ya no restan → Desglose Consolidado
+      poliza._retirosInformativos = retirosInformativos;
       for (const [claveCentro, serieAlmacen] of serieDeClave) {
         let salidas = [];
         try {
@@ -4960,12 +4997,31 @@ async function exportContpaqXlsx(id, overrides = {}) {
           logger.warn(`[exportContpaqXlsx] /desgloses-salidas/caja falló para ${serieAlmacen} ${fechaYMD}: ${e.message}`);
           continue;
         }
-        const retiroEfectivo = salidas
-          .filter(s => {
-            const nombre = (s.tipoMovimiento?.nombre || '').trim().toUpperCase();
-            return nombre.startsWith('RETIRO') && nombre !== RETIRO_EXCLUIDO_DOBLE_CONTEO && !_esRetiroNoRestable(s);
-          })
-          .reduce((sum, s) => sum + (Number(s.montoRetirado) || 0), 0);
+        // 2026-12-21 (decisión del usuario, igual que la ficha de efectivo desde
+        // el 26-nov/17-dic): los RETIRO* de caja YA NO se restan — RETIRO DE
+        // EFECTIVO (RETEF), RETIRO POR TRASLADO AL BANCO (RTB)… salvo el faltante (RPF).
+        // Solo informativos en el Desglose Consolidado. Caso real CEDIS 17-dic:
+        // RTB $940,695.50 (el efectivo que CEDIS lleva al banco; las demás
+        // sucursales lo hacen con "Salida por Transferencia", que nunca restó)
+        // + RETEF $15,000 + RPF $1.89 dejaban el consolidado en −$533,913.45.
+        // Mismo motivo que el RDPE del 20-nov (Ferrocarril 18-nov −$35,420.28).
+        // Siguen restando (usuario 2026-12-21: "en pólizas solo resta retiro por
+        // faltante"): el RETIRO POR FALTANTE DE EFECTIVO (RPF) y el RETD que
+        // devuelve un "Cobro sin factura" (abajo).
+        const esFaltante = s => String(s.tipoMovimiento?.abreviatura ?? '').trim().toUpperCase() === 'RPF'
+          || (s.tipoMovimiento?.nombre || '').trim().toUpperCase().startsWith('RETIRO POR FALTANTE');
+        const retiroEfectivo = salidas.filter(esFaltante).reduce((sum, s) => sum + (Number(s.montoRetirado) || 0), 0);
+        const informativos = new Map();
+        for (const s of salidas) {
+          const nombre = (s.tipoMovimiento?.nombre || '').trim().toUpperCase();
+          if (!nombre.startsWith('RETIRO') || nombre === RETIRO_EXCLUIDO_DOBLE_CONTEO || _esRetiroNoRestable(s) || esFaltante(s)) continue;
+          const etiqueta = [s.tipoMovimiento?.abreviatura, s.tipoMovimiento?.nombre].filter(Boolean).join(' ').trim();
+          const monto = Number(s.montoRetirado) || 0;
+          if (monto > 0) informativos.set(etiqueta, Math.round(((informativos.get(etiqueta) ?? 0) + monto) * 100) / 100);
+        }
+        for (const [etiqueta, monto] of informativos) {
+          retirosInformativos.push({ centroCosto: claveCentro, etiqueta, monto });
+        }
         const cobrosSinFacturaDisponibles = [...(cobrosSinFacturaPorCentro.get(claveCentro) ?? [])];
         let retiroRetd = 0;
         for (const s of salidas) {
@@ -4996,7 +5052,7 @@ async function exportContpaqXlsx(id, overrides = {}) {
             if (retiroSinRetd > 0) {
               mov._detalle.push({
                 cfdiUuid: null, serie: null, monto: -retiroSinRetd, formaPago: 'EFECTIVO',
-                nota: 'RETIRO DE EFECTIVO (salida de caja)',
+                nota: 'RETIRO POR FALTANTE DE EFECTIVO (salida de caja)',
               });
             }
             if (infoRetiro.montoRetd > 0) {
@@ -5008,6 +5064,18 @@ async function exportContpaqXlsx(id, overrides = {}) {
           }
         }
       }
+    }
+  }
+
+  // Fichas de efectivo con sus depósitos (ver `_aplicarFichasEfectivo`): después
+  // de los retiros, con el consolidado de Efectivo ya final. Si falla, el
+  // Excel sale como antes.
+  if (poliza.tipo === 'I') {
+    try {
+      await _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientosOriginales);
+    } catch (err) {
+      const { logger } = require('../../../shared/utils/logger');
+      logger.warn(`[exportContpaqXlsx] fichas de efectivo no disponibles para póliza ${poliza.id}: ${err.message}`);
     }
   }
 
@@ -5202,6 +5270,398 @@ async function _renglonesDepositoAnticipos(movimientos, nombresClientes) {
   return renglones;
 }
 
+/**
+ * "DEPOSITO EN EFECTIVO" ligado a una factura en Bancos (2026-12-21, pedido del
+ * usuario; antes, desde el 10-sep, solo informativo): el ticket que el cliente
+ * pagó depositando directo al banco (`poliza.depositosEfectivoNoConciliados`)
+ * sale como Cargo al banco del depósito, columna C el folio de Numo e importe
+ * del banco tal cual (decisión del usuario: sin ajustar los centavos contra la
+ * venta; `_unificarRenglonesPorDepositoBancario` lo lleva al depósito completo).
+ * Sin depósito en Bancos ligado a ese ticket, se queda informativo como antes.
+ * Caso real: Hidalgo 18-dic B0-261205519 $2,252.26 → Azteca 066372 $2,253.00.
+ */
+async function _renglonesDepositoEfectivoFactura(poliza, movimientos, nombresClientes) {
+  const entradas = (poliza.depositosEfectivoNoConciliados ?? [])
+    .map(d => ({ d, m: /^([A-Z0-9]+)-(\d+)$/i.exec(String(d.serie ?? '').trim()) }))
+    .filter(x => x.m);
+  if (!entradas.length) return { renglones: [], contabilizados: new Set() };
+  const depositos = await BankMovement.find(
+    { isActive: { $ne: false }, deposito: { $gt: 0 }, $or: entradas.map(({ m }) => ({ erpLinks: { $elemMatch: { serie: m[1].toUpperCase(), folioExterno: m[2] } } })) },
+    { folio: 1, banco: 1, deposito: 1, status: 1, fecha: 1, 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1, 'erpLinks.saldoPagado': 1 },
+  ).sort({ fecha: 1, folio: 1 }).lean();
+  if (!depositos.length) return { renglones: [], contabilizados: new Set() };
+  const cuentasBanco = await AccountPlan.findAll({
+    where: { codigo: { [Op.in]: Object.values(BANCO_A_CODIGO_CUENTA) } }, attributes: ['id', 'codigo', 'nombre'], raw: true,
+  });
+  const cuentaPorCodigo = new Map(cuentasBanco.map(r => [r.codigo, { id: r.id, codigo: r.codigo, nombre: r.nombre }]));
+  // Centro de costo: el de los renglones de esa factura; si no, el más común de la póliza.
+  const conteoCentros = new Map();
+  for (const m of movimientos ?? []) {
+    const c = m.centroCostoObj?.clave ?? m.centroCosto;
+    if (c) conteoCentros.set(c, (conteoCentros.get(c) ?? 0) + 1);
+  }
+  const centroComun = [...conteoCentros.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
+  const centroDe = (uuid) => {
+    const m = (movimientos ?? []).find(x => uuid && (x.cfdiUuid || '').toUpperCase() === uuid.toUpperCase() && (x.centroCostoObj?.clave ?? x.centroCosto));
+    return m ? (m.centroCostoObj?.clave ?? m.centroCosto) : centroComun;
+  };
+
+  const renglones = [];
+  const contabilizados = new Set();
+  // Un depósito que además paga tickets que NO son depósito en efectivo de esta
+  // póliza (otra factura, un anticipo OPA, otro día) sale solo por lo aplicado
+  // a esta venta, nunca completo: lo demás se contabiliza en su propia póliza
+  // (nov-dic: 057650 $75,686.22 también paga 5 facturas A0 de octubre; 061991
+  // $80,000 también es del anticipo OPA-01554).
+  const ticketsDeEstaPoliza = new Set(entradas.map(({ m }) => `${m[1].toUpperCase()}-${m[2]}`));
+  const pagaOtros = b => (b.erpLinks ?? []).some(l => !ticketsDeEstaPoliza.has(`${String(l.serie ?? '').toUpperCase()}-${String(l.folioExterno ?? '')}`));
+  for (const { d, m } of entradas) {
+    const ticket = `${m[1].toUpperCase()}-${m[2]}`;
+    const suyos = depositos.filter(b => /^\d{6}$/.test(String(b.folio ?? ''))
+      && (b.erpLinks ?? []).some(l => String(l.serie ?? '').toUpperCase() === m[1].toUpperCase() && String(l.folioExterno ?? '') === m[2]));
+    // Lo que cada depósito aplicó a ESTE ticket. Una consignación se paga en
+    // varios depósitos y solo una parte es la de esta venta (CEDIS 17-dic
+    // A0-261004646: $467.18 del 061667; el 063308 de $8,166 es otro abono):
+    // vale el depósito cuyo aplicado cuadra con la venta (±$1) o, si no, todos
+    // juntos si su suma cuadra. Sin cuadre se queda informativo.
+    const aplicadoDe = b => (b.erpLinks ?? [])
+      .filter(l => String(l.serie ?? '').toUpperCase() === m[1].toUpperCase() && String(l.folioExterno ?? '') === m[2])
+      .reduce((s, l) => s + (typeof l.saldoPagado === 'number' ? l.saldoPagado : 0), 0);
+    const candidatos = suyos.filter(b => cuentaPorCodigo.has(BANCO_A_CODIGO_CUENTA[b.banco]))
+      .map(b => ({ b, aplicado: Math.round(aplicadoDe(b) * 100) / 100 }));
+    const montoVenta = Number(d.monto) || 0;
+    const unico = candidatos
+      .filter(c => Math.abs(c.aplicado - montoVenta) <= TOLERANCIA_EFECTIVO_DEPOSITO)
+      .sort((a, b) => Math.abs(a.aplicado - montoVenta) - Math.abs(b.aplicado - montoVenta))[0];
+    const sumaTodos = candidatos.reduce((s, c) => s + c.aplicado, 0);
+    const conCuenta = unico ? [unico]
+      : (candidatos.length > 1 && Math.abs(sumaTodos - montoVenta) <= TOLERANCIA_EFECTIVO_DEPOSITO ? candidatos : []);
+    if (!conCuenta.length) continue;
+    contabilizados.add(ticket);
+    const nombre = nombresClientes?.get((d.cfdiUuid || '').toUpperCase()) || '';
+    for (const { b, aplicado } of conCuenta) {
+      const monto = conCuenta.length === 1 ? montoVenta : aplicado;
+      renglones.push({
+        cuenta: cuentaPorCodigo.get(BANCO_A_CODIGO_CUENTA[b.banco]),
+        serie: b.folio,
+        concepto: [nombre, ticket].filter(Boolean).join(' / '),
+        centroCosto: centroDe(d.cfdiUuid),
+        debe: Math.round(monto * 100) / 100, haber: 0,
+        cfdiUuid: d.cfdiUuid ?? null, _subcodigo: 21, _categoria: null,
+        _ordenCobro: ORDEN_COBRO.TRANSFERENCIA,
+        _soloAplicado: pagaOtros(b),
+        _tipoDesglose: 'Depósito',
+        _detalle: [{
+          cfdiUuid: d.cfdiUuid ?? null, serie: ticket, monto: Math.round(Number(d.monto) * 100) / 100,
+          formaPago: 'DEPOSITOS EN EFECTIVO', nota: `Depósito en efectivo ${b.banco} ${b.folio} $${Number(b.deposito).toFixed(2)}`,
+        }],
+      });
+    }
+  }
+  return { renglones, contabilizados };
+}
+
+const _r2f = n => Math.round((Number(n) || 0) * 100) / 100;
+const _claveAgregadaFicha = v => `${String(v.remision ?? '').toUpperCase()}|${v.cobro ?? ''}|${_r2f(v.importe).toFixed(2)}`;
+
+/** Depósitos de una ficha que pueden ir a la póliza: con folio de Numo y banco con cuenta contable. */
+function _depositosElegiblesFicha(resumen, cuentaPorCodigo) {
+  return (resumen?.depositos ?? [])
+    .filter(m => Number(m.deposito) > 0 && /^\d{6}$/.test(String(m.folio ?? '')) && cuentaPorCodigo.has(BANCO_A_CODIGO_CUENTA[m.banco]));
+}
+
+/**
+ * Ventas AGREGADAS a una ficha (2026-12-21, pedido del usuario): venta retirada de la ficha de su
+ * día y agregada a una ficha posterior. Su dinero va en los depósitos de la ficha que la agrega,
+ * pero la venta está en la póliza de SU día. Reparte de forma fija (igual desde cualquier póliza)
+ * qué pedazo de qué depósito le toca a cada agregada: el depósito por el total exacto de las
+ * agregadas si existe; si no, desde el ÚLTIMO depósito hacia atrás (las ventas propias del día de
+ * la ficha toman desde el primero) y sin los depósitos por el total exacto de otro apartado
+ * (cobranza, otra sucursal…). `usado` (folio → monto) es lo que la póliza del día de la ficha ya
+ * no debe tomar. Solo si la ficha cuadra con Bancos.
+ */
+function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
+  const usado = new Map();
+  const porVenta = new Map();
+  const ventas = ficha.deposito?.ventas ?? [];
+  const agregadas = ventas.filter(v => v.concepto === 'ventaAgregada' && Number(v.importe) > 0);
+  if (!agregadas.length || resumen?.cuadre !== 'cuadra') return { usado, porVenta };
+  const elegibles = _depositosElegiblesFicha(resumen, cuentaPorCodigo);
+  const total = _r2f(agregadas.reduce((s, v) => s + Number(v.importe), 0));
+  let pool;
+  const exacto = elegibles.find(d => Math.abs(Number(d.deposito) - total) <= TOLERANCIA_EFECTIVO_DEPOSITO);
+  if (exacto) pool = [exacto];
+  else {
+    const totalesOtros = new Map();
+    for (const v of ventas) {
+      if (v.concepto === 'ventaAgregada') continue;
+      totalesOtros.set(v.concepto ?? '', _r2f((totalesOtros.get(v.concepto ?? '') ?? 0) + Number(v.importe)));
+    }
+    const montosOtros = [...totalesOtros.values()].filter(x => x > 0);
+    pool = [...elegibles].reverse().filter(d => !montosOtros.some(x => Math.abs(x - Number(d.deposito)) <= TOLERANCIA_EFECTIVO_DEPOSITO));
+  }
+  let k = 0;
+  let disp = pool.length ? _r2f(pool[0].deposito) : 0;
+  for (const v of agregadas) {
+    let falta = _r2f(v.importe);
+    const partes = [];
+    while (falta > 0.005 && k < pool.length) {
+      const m = _r2f(Math.min(disp, falta));
+      if (m > 0) {
+        partes.push({ dep: pool[k], monto: m });
+        usado.set(String(pool[k].folio), _r2f((usado.get(String(pool[k].folio)) ?? 0) + m));
+      }
+      falta = _r2f(falta - m);
+      disp = _r2f(disp - m);
+      if (disp <= 0.005) { k++; disp = k < pool.length ? _r2f(pool[k].deposito) : 0; }
+    }
+    const clave = _claveAgregadaFicha(v);
+    if (!porVenta.has(clave)) porVenta.set(clave, { partes, falta });
+  }
+  return { usado, porVenta };
+}
+
+/**
+ * Fichas de efectivo con sus depósitos (2026-12-21, pedido del usuario): si la
+ * caja (serie + día) de esta póliza está en una ficha VIGENTE de Fichas de
+ * efectivo y sus depósitos en Bancos cuadran con la ficha (±$1, mismo criterio
+ * que la pestaña Depósitos), las ventas de la ficha que están en "Depósitos
+ * consolidados (Efectivo)" salen de ese consolidado y en su lugar van los
+ * depósitos: un renglón por depósito, cuenta del banco, columna C el folio de
+ * Numo, concepto "FICHA EN EFECTIVO <folio>". Los depósitos cubren SOLO esas
+ * ventas (la cobranza u otras sucursales de la ficha ya se contabilizan en su
+ * póliza); lo que los depósitos no alcancen se queda en el consolidado. En el
+ * Desglose Consolidado, apartado "FICHA EN EFECTIVO <folio>" con las ventas y
+ * los depósitos. Si no cuadra, todo sigue igual y queda un aviso.
+ * Las ventas se cruzan por factura (uuid) + importe: la ficha guarda la
+ * remisión original y la póliza el ticket de la venta (consignaciones).
+ */
+async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) {
+  const dia = new Date(fechaFinal).toISOString().slice(0, 10);
+  const clavePorCentroId = new Map();
+  const series = new Set();
+  for (const m of movimientos ?? []) {
+    const serie = m.centroCostoObj?.serieFacturacion;
+    if (serie) series.add(String(serie).trim().toUpperCase());
+    if (m.centroCostoId != null && (m.centroCostoObj?.clave ?? m.centroCosto)) clavePorCentroId.set(Number(m.centroCostoId), m.centroCostoObj?.clave ?? m.centroCosto);
+  }
+  if (!series.size) return;
+  const FichaEfectivo = require('../reportes-por-facturar/FichaEfectivo.model');
+  const VentaQuitada = require('../reportes-por-facturar/VentaQuitadaFicha.model');
+  const fichasDepositos = require('../reportes-por-facturar/reportes-por-facturar.fichas-depositos');
+  const fichas = await FichaEfectivo.find({
+    rfc: poliza.rfc, estado: 'vigente', cajas: { $in: [...series].map(s => `${s}|${dia}`) },
+  }).lean();
+  // Ventas retiradas de una ficha (botón "Ventas") de los últimos 120 días de estas series: las de
+  // esta póliza se reconocen después por factura (uuid) + importe.
+  const desde = new Date(new Date(`${dia}T00:00:00Z`).getTime() - 120 * 86400000).toISOString().slice(0, 10);
+  const retiradas = await VentaQuitada.find({
+    rfc: poliza.rfc, serie: { $in: [...series] }, dia: { $gte: desde, $lte: dia }, estado: { $in: ['quitada', 'agregada'] },
+  }).lean();
+  const idsFichas = new Set(fichas.map(f => String(f._id)));
+  const otrasIds = [...new Set(retiradas.flatMap(r => [r.fichaAgregaId, r.fichaQuitaId]).filter(Boolean).map(String))].filter(id => !idsFichas.has(id));
+  const otras = otrasIds.length ? await FichaEfectivo.find({ _id: { $in: otrasIds } }).lean() : [];
+  const fichaPorId = new Map([...fichas, ...otras].map(f => [String(f._id), f]));
+  const conDepositos = [...fichaPorId.values()].filter(f => f.estado === 'vigente'
+    && (idsFichas.has(String(f._id)) || retiradas.some(r => r.estado === 'agregada' && String(r.fichaAgregaId) === String(f._id))));
+  if (!conDepositos.length && !retiradas.length) return;
+  const movsPorFicha = conDepositos.length ? await fichasDepositos.movimientosDe(conDepositos) : new Map();
+  const cuentasBanco = await AccountPlan.findAll({
+    where: { codigo: { [Op.in]: Object.values(BANCO_A_CODIGO_CUENTA) } }, attributes: ['id', 'codigo', 'nombre'], raw: true,
+  });
+  const cuentaPorCodigo = new Map(cuentasBanco.map(r => [r.codigo, { id: r.id, codigo: r.codigo, nombre: r.nombre }]));
+  const r2 = _r2f;
+  const resumenes = new Map();
+  const planes = new Map();
+  for (const f of conDepositos) {
+    const resumen = fichasDepositos.resumir(f, movsPorFicha.get(String(f._id)) ?? []);
+    resumenes.set(String(f._id), resumen);
+    planes.set(String(f._id), _planAgregadasFicha(f, resumen, cuentaPorCodigo));
+  }
+
+  for (const ficha of fichas) {
+    const etiqueta = `FICHA EN EFECTIVO ${ficha.folio}`;
+    const clave = clavePorCentroId.get(Number(ficha.centroCostoId)) ?? null;
+    // Consolidado de Efectivo de la sucursal de la ficha.
+    let bloque = null; let idx = -1;
+    for (const b of bloques) {
+      const i = b.movs.findIndex(x => x.concepto === 'Depósitos consolidados (Efectivo)' && (clave == null || String(x.centroCosto) === String(clave)));
+      if (i !== -1) { bloque = b; idx = i; break; }
+    }
+    if (!bloque) continue;
+    const consolidado = bloque.movs[idx];
+    if (!Array.isArray(consolidado._detalle)) consolidado._detalle = [];
+    const aviso = (nota) => consolidado._detalle.push({ cfdiUuid: null, serie: null, monto: 0, formaPago: 'EFECTIVO', nota: `⚠ ${etiqueta}: ${nota}` });
+
+    const resumen = resumenes.get(String(ficha._id));
+    const usadoAgregadas = planes.get(String(ficha._id))?.usado ?? new Map();
+    if (resumen.cuadre !== 'cuadra') {
+      aviso(resumen.cuadre === 'sin'
+        ? 'sin depósitos en Bancos; su efectivo sigue en este consolidado'
+        : `sus depósitos no cuadran con la ficha (${resumen.diferencia > 0 ? 'falta' : 'sobra'} $${Math.abs(resumen.diferencia).toFixed(2)}); su efectivo sigue en este consolidado`);
+      continue;
+    }
+    const ventas = ficha.deposito?.ventas ?? [];
+    if (!ventas.length) { aviso('la ficha no tiene guardadas sus ventas (↻ Actualizar la ficha); su efectivo sigue en este consolidado'); continue; }
+
+    // Ventas de la ficha dentro del consolidado: por uuid de la factura + importe, cada renglón una vez.
+    const usados = new Set();
+    const casados = [];
+    for (const v of ventas) {
+      const uuid = String(v.facturaUuid ?? '').toUpperCase();
+      if (!uuid) continue;
+      const i = consolidado._detalle.findIndex((d, k) => !usados.has(k) && Number(d.monto) > 0
+        && String(d.cfdiUuid ?? '').toUpperCase() === uuid && Math.abs(Number(d.monto) - Number(v.importe)) < 0.015);
+      if (i === -1) continue;
+      usados.add(i);
+      casados.push({ k: i, d: consolidado._detalle[i], v });
+    }
+    const totalVentas = r2(casados.reduce((s, c) => s + Number(c.d.monto), 0));
+    if (!(totalVentas > 0)) continue;
+
+    // Depósitos de la ficha (no los cargos/cheques), en orden, hasta cubrir esas
+    // ventas. Sin los que son de lo que NO está en esta póliza: Bancos suele
+    // depositar cada apartado de la ficha por separado (ficha 12012: cobranza
+    // $113,356.90 y cobro de otra sucursal $17,002.83 en su propio depósito),
+    // así que un depósito por el total exacto de un apartado sin ventas aquí no
+    // cubre ventas.
+    const casadasSet = new Set(casados.map(c => c.v));
+    const ajenosPorConcepto = new Map();
+    for (const v of ventas) {
+      if (casadasSet.has(v) || v.concepto === 'ventaAgregada') continue; // las agregadas: ver _planAgregadasFicha
+      ajenosPorConcepto.set(v.concepto ?? '', r2((ajenosPorConcepto.get(v.concepto ?? '') ?? 0) + Number(v.importe)));
+    }
+    const conceptosConVentas = new Set(casados.map(c => c.v.concepto ?? ''));
+    const montosAjenos = [...ajenosPorConcepto.entries()].filter(([c, s]) => !conceptosConVentas.has(c) && s > 0).map(([, s]) => s);
+    const depositos = _depositosElegiblesFicha(resumen, cuentaPorCodigo)
+      .filter(m => {
+        const i = montosAjenos.findIndex(s => Math.abs(s - Number(m.deposito)) <= TOLERANCIA_EFECTIVO_DEPOSITO);
+        if (i === -1) return true;
+        montosAjenos.splice(i, 1);
+        return false;
+      });
+    let restante = totalVentas;
+    const renglones = [];
+    for (const dep of depositos) {
+      if (restante <= 0.005) break;
+      // Lo que ya va con las ventas agregadas en la póliza de su día no se vuelve a tomar.
+      const disponible = r2(Number(dep.deposito) - (usadoAgregadas.get(String(dep.folio)) ?? 0));
+      if (disponible <= 0.005) continue;
+      const monto = r2(Math.min(disponible, restante));
+      restante = r2(restante - monto);
+      renglones.push({
+        cuenta: cuentaPorCodigo.get(BANCO_A_CODIGO_CUENTA[dep.banco]),
+        serie: dep.folio, concepto: etiqueta,
+        centroCosto: consolidado.centroCosto, centroCostoObj: consolidado.centroCostoObj,
+        debe: monto, haber: 0, cfdiUuid: null,
+        _subcodigo: consolidado._subcodigo ?? 21, _esTransferencia: false, _esResto: true,
+        _ordenCobro: ORDEN_COBRO.EFECTIVO, _fichaEfectivo: true, _tipoDesglose: 'Depósito',
+        _detalle: [{
+          cfdiUuid: null, serie: null, monto,
+          formaPago: etiqueta,
+          nota: `Depósito ${dep.banco} ${dep.folio} del ${String(new Date(dep.fecha).toISOString()).slice(0, 10)} $${Number(dep.deposito).toFixed(2)}${monto < Number(dep.deposito) ? ` (aplicado a ventas $${monto.toFixed(2)}; el resto es cobranza/otros de la ficha${usadoAgregadas.has(String(dep.folio)) ? ` o ventas agregadas de otros días $${usadoAgregadas.get(String(dep.folio)).toFixed(2)}` : ''})` : ''}`,
+        }],
+      });
+    }
+    const cubierto = r2(totalVentas - restante);
+    if (!(cubierto > 0)) { aviso('sus depósitos no tienen folio de Numo o banco con cuenta; su efectivo sigue en este consolidado'); continue; }
+
+    // Las ventas casadas salen del consolidado (al apartado de la ficha). Si los
+    // depósitos no alcanzan, lo no cubierto se queda en el consolidado.
+    const ventasDesglose = casados.map(c => ({
+      cfdiUuid: c.d.cfdiUuid, serie: c.d.serie || c.v.remision || null, monto: Number(c.d.monto),
+      formaPago: etiqueta, nota: `Venta de la ficha (${c.v.remision ?? ''}${c.v.factura ? ` / ${c.v.factura}` : ''})`,
+    }));
+    renglones[0]._detalle = [...ventasDesglose, ...renglones[0]._detalle];
+    consolidado._detalle = consolidado._detalle.filter((_, k) => !casados.some(c => c.k === k));
+    if (restante > 0.005) {
+      consolidado._detalle.push({ cfdiUuid: null, serie: null, monto: restante, formaPago: 'EFECTIVO', nota: `${etiqueta}: ventas sin depósito suficiente, se quedan aquí` });
+    }
+    const neto = r2(Number(consolidado.debe) - Number(consolidado.haber || 0) - cubierto);
+    consolidado.debe = neto > 0 ? neto : 0;
+    consolidado.haber = neto < 0 ? Math.abs(neto) : 0;
+    bloque.movs.splice(idx + 1, 0, ...renglones);
+  }
+
+  _aplicarVentasRetiradasFicha({ bloques, retiradas, fichaPorId, resumenes, planes, cuentaPorCodigo });
+}
+
+/**
+ * Ventas retiradas de la ficha de su día (2026-12-21, pedido del usuario), en la póliza de su día:
+ *  - AGREGADA después a otra ficha vigente que cuadra con Bancos → sale de "Depósitos consolidados
+ *    (Efectivo)" y va con el depósito de ESA ficha (renglón "FICHA EN EFECTIVO <folio>", columna C el
+ *    folio de Numo), el pedazo que le asigna `_planAgregadasFicha` (la póliza del día de esa ficha ya
+ *    no lo toma).
+ *  - Retirada y aún no agregada (o la ficha que la agrega no cuadra) → se queda en el consolidado con
+ *    una nota en el Desglose.
+ * Se reconocen por la factura (uuid de la ficha que la retiró) + importe.
+ */
+function _aplicarVentasRetiradasFicha({ bloques, retiradas, fichaPorId, resumenes, planes, cuentaPorCodigo }) {
+  const r2 = _r2f;
+  for (const vq of retiradas ?? []) {
+    const fichaQuita = fichaPorId.get(String(vq.fichaQuitaId ?? ''));
+    const renglonQuita = (fichaQuita?.detalle ?? []).find(d => d.concepto === 'ventaQuitada'
+      && d.serie === vq.serie && d.dia === vq.dia && (d.conceptoOriginal ?? d.concepto) === vq.concepto
+      && (d.remision ?? null) === (vq.remision ?? null) && (d.cobro ?? null) === (vq.cobro ?? null));
+    const uuid = String(renglonQuita?.facturaUuid ?? '').toUpperCase();
+    if (!uuid) continue;
+    let bloque = null; let consolidado = null; let k = -1;
+    for (const b of bloques) {
+      for (const m of b.movs) {
+        if (m.concepto !== 'Depósitos consolidados (Efectivo)' || !Array.isArray(m._detalle)) continue;
+        const i = m._detalle.findIndex(d => Number(d.monto) > 0 && !d._retiradaFicha
+          && String(d.cfdiUuid ?? '').toUpperCase() === uuid && Math.abs(Number(d.monto) - Number(vq.importe)) < 0.015);
+        if (i !== -1) { bloque = b; consolidado = m; k = i; break; }
+      }
+      if (consolidado) break;
+    }
+    if (!consolidado) continue;
+    const entrada = consolidado._detalle[k];
+    const deFicha = `retirada de la ficha ${vq.fichaQuitaFolio ?? fichaQuita?.folio ?? ''} (${vq.motivo ?? 'sin motivo'})`;
+
+    const fichaAgrega = vq.estado === 'agregada' ? fichaPorId.get(String(vq.fichaAgregaId ?? '')) : null;
+    const plan = fichaAgrega ? planes.get(String(fichaAgrega._id))?.porVenta.get(_claveAgregadaFicha(vq)) : null;
+    const resumen = fichaAgrega ? resumenes.get(String(fichaAgrega._id)) : null;
+    if (!fichaAgrega || fichaAgrega.estado !== 'vigente' || !plan || resumen?.cuadre !== 'cuadra' || !plan.partes.length) {
+      const porque = !fichaAgrega ? 'pendiente de agregar a una ficha'
+        : `agregada a la ficha ${vq.fichaAgregaFolio ?? fichaAgrega.folio}, que aún no cuadra con sus depósitos en Bancos`;
+      entrada.nota = [entrada.nota, `Venta ${deFicha}; ${porque}: se queda en Efectivo`].filter(Boolean).join(' — ');
+      entrada._retiradaFicha = true;
+      continue;
+    }
+    const etiqueta = `FICHA EN EFECTIVO ${fichaAgrega.folio}`;
+    const cubierto = r2(plan.partes.reduce((s, p) => s + p.monto, 0));
+    const renglones = plan.partes.map((p, n) => ({
+      cuenta: cuentaPorCodigo.get(BANCO_A_CODIGO_CUENTA[p.dep.banco]),
+      serie: p.dep.folio, concepto: etiqueta,
+      centroCosto: consolidado.centroCosto, centroCostoObj: consolidado.centroCostoObj,
+      debe: p.monto, haber: 0, cfdiUuid: null,
+      _subcodigo: consolidado._subcodigo ?? 21, _esTransferencia: false, _esResto: true,
+      _ordenCobro: ORDEN_COBRO.EFECTIVO, _fichaEfectivo: true, _tipoDesglose: 'Depósito',
+      _detalle: [
+        ...(n === 0 ? [{
+          cfdiUuid: entrada.cfdiUuid, serie: entrada.serie || vq.remision || null, monto: Number(entrada.monto),
+          formaPago: etiqueta,
+          nota: `Venta ${deFicha} y agregada a la ficha ${fichaAgrega.folio} del ${fichaAgrega.fechaFin ?? vq.agregadaDia ?? ''} (${vq.remision ?? ''}${vq.factura ? ` / ${vq.factura}` : ''})`,
+        }] : []),
+        {
+          cfdiUuid: null, serie: null, monto: p.monto, formaPago: etiqueta,
+          nota: `Depósito ${p.dep.banco} ${p.dep.folio} del ${String(new Date(p.dep.fecha).toISOString()).slice(0, 10)} $${Number(p.dep.deposito).toFixed(2)}${p.monto < Number(p.dep.deposito) ? ` (aplicado a esta venta $${p.monto.toFixed(2)})` : ''}`,
+        },
+      ],
+    }));
+    consolidado._detalle.splice(k, 1);
+    if (plan.falta > 0.005) {
+      consolidado._detalle.push({ cfdiUuid: null, serie: null, monto: plan.falta, formaPago: 'EFECTIVO', nota: `${etiqueta}: venta agregada sin depósito suficiente, se queda aquí` });
+    }
+    const neto = r2(Number(consolidado.debe) - Number(consolidado.haber || 0) - cubierto);
+    consolidado.debe = neto > 0 ? neto : 0;
+    consolidado.haber = neto < 0 ? Math.abs(neto) : 0;
+    const idx = bloque.movs.indexOf(consolidado);
+    bloque.movs.splice(idx + 1, 0, ...renglones);
+  }
+}
+
 /** Cada renglón va al bloque donde quedaron los abonos de su anticipo. */
 function _inyectarDepositosAnticipo(bloques, renglones) {
   for (const r of renglones ?? []) {
@@ -5234,7 +5694,8 @@ function _inyectarDepositosAnticipo(bloques, renglones) {
  * aparecía el primero y los demás se quitan de su bloque.
  */
 async function _unificarRenglonesPorDepositoBancario(bloques) {
-  const esRenglonBanco = m => Number(m.debe) > 0 && !(Number(m.haber) > 0)
+  // Los depósitos de una ficha de efectivo van por lo aplicado a sus ventas, no completos.
+  const esRenglonBanco = m => !m._fichaEfectivo && !m._soloAplicado && Number(m.debe) > 0 && !(Number(m.haber) > 0)
     && /^\d{6}$/.test(m.serie || '') && String(m.cuenta?.codigo || '').startsWith('1102');
 
   const porFolio = new Map(); // folio → [{ bloque, mov }]
@@ -5460,13 +5921,29 @@ function _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, 
     }
   }
 
+  // Retiros de caja que ya no se restan del consolidado de Efectivo (2026-12-21,
+  // ver `retirosInformativos` en exportContpaqXlsx): solo informativos.
+  if (incluirMostrador) {
+    for (const r of poliza._retirosInformativos ?? []) {
+      desgloseConsolidado.push({
+        cuenta: null, centroCosto: r.centroCosto ?? '', tipo: 'Salida de caja', transferencia: 'No',
+        formaPago: 'RETIROS DE CAJA (INFORMATIVO)', cfdiSerie: '', cliente: '',
+        monto: r.monto, nota: `${r.etiqueta} — informativo, no se resta del efectivo`,
+      });
+    }
+  }
+
   // "DEPOSITO EN EFECTIVO" sin conciliar (confirmado con el usuario
   // 2026-09-10): nunca se contabilizan en la póliza (ver `_esDepositoEfectivo`,
   // cfdi-mapping.service.js) — solo aparecen aquí, en su propio apartado
   // dentro de "Desglose Consolidado" (mismo mecanismo de encabezado por
   // `formaPago` que ya separa Efectivo/Tarjeta más abajo).
+  // Los que ya tienen su depósito en Bancos salen contabilizados (ver
+  // `_renglonesDepositoEfectivoFactura`) — aquí solo los que siguen sin depósito.
   if (poliza.depositosEfectivoNoConciliados?.length > 0) {
+    const contabilizados = poliza._depositosEfectivoContabilizados ?? new Set();
     for (const d of poliza.depositosEfectivoNoConciliados) {
+      if (contabilizados.has(String(d.serie ?? '').trim().toUpperCase())) continue;
       desgloseConsolidado.push({
         cuenta:        null,
         centroCosto:   d.centroCosto ?? '',

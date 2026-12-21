@@ -400,7 +400,9 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
   // "solo se debe sumar sin las BON porque eso se deposita").
   const globales = new Set([...diaGlobal.keys(), ...globalesHoy.map(g => `${g.serie}-${g.folio}`), ...globalesOtrasHoy]);
   avisos.push(...avisosPrevios);
-  await _aplicarFacturado({ rfc, detalle, montos, globales, avisos, caja: `${serie} del ${dia}`, cuentas: [...cuentasDia, ...anteriores] });
+  // Avisos que NO impiden guardar la ficha (2026-12-21): Kore respondió pero no trae la cuenta.
+  const informativos = [];
+  await _aplicarFacturado({ rfc, detalle, montos, globales, avisos, informativos, caja: `${serie} del ${dia}`, cuentas: [...cuentasDia, ...anteriores] });
 
   // 4) Cobros de otras sucursales hechos en esta caja SIN factura en días anteriores (fichas
   // guardadas) que se facturaron HOY: suman hoy, por lo facturado (2026-11-26). Los que ya
@@ -461,7 +463,7 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
     });
   }
   for (const k of CONCEPTOS) montos[k] = _r2(montos[k]);
-  return { montos, detalle, avisos };
+  return { montos, detalle, avisos, informativos };
 }
 
 const _sinAcentos = v => String(v ?? '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -700,7 +702,7 @@ function _ajustarRenglon(d, abonos, ctx) {
  * devoluciones antes del timbrado (solo cobros amparados por una GLOBAL; lo demás se factura por
  * lo cobrado). Ajusta los montos y acumula la BN en `bonificacionGlobal` (informativo).
  */
-async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, caja, cuentas = [] }) {
+async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, informativos = avisos, caja, cuentas = [] }) {
   const filas = detalle.filter(d => ENTRADAS.includes(d.concepto));
   for (const d of filas) d.facturado = d.importe;
   // Incluye los cobros de otras sucursales (2026-11-26, pedido del usuario: "debería sumar por lo facturado").
@@ -715,16 +717,26 @@ async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, caja,
   const globalDe = new Map(conGlobal.map(d => [_claveRem(d.remision), d.factura]));
   const { info } = await infoRemisiones({ rfc, remisiones, necesitaSaldo: (k, g) => !_movimientosAlDia(g, timbrado.get(globalDe.get(k))) });
   const sinMovimientos = [];
+  const sinCuenta = [];
   const sinUbicar = [];
   for (const d of conGlobal) {
-    const extras = _ajustarRenglon(d, info.get(_claveRem(d.remision))?.abonos, { montos, hasta: timbrado.get(d.factura), cuentas, sinUbicar });
-    if (extras == null) { sinMovimientos.push(`${d.remision} ${d.cobro ?? ''} $${_r2(d.importe).toFixed(2)}`.replace(/\s+/g, ' ')); continue; }
+    const cuenta = info.get(_claveRem(d.remision));
+    const extras = _ajustarRenglon(d, cuenta?.abonos, { montos, hasta: timbrado.get(d.factura), cuentas, sinUbicar });
+    if (extras == null) {
+      // Kore SÍ respondió pero no trae esa cuenta (2026-12-21, A0-261203440 / cuenta A0-261204214,
+      // pago contra entrega cerrado con RET en vez de BON): volver a generar no lo arregla, así que
+      // no bloquea guardar la ficha. Si Kore no respondió (sin `cuenta`), sí bloquea.
+      (cuenta && cuenta.abonos == null && !cuenta.nombreTipoMovimiento ? sinCuenta : sinMovimientos)
+        .push(`${d.remision} ${d.cobro ?? ''} $${_r2(d.importe).toFixed(2)}`.replace(/\s+/g, ' '));
+      continue;
+    }
     detalle.splice(detalle.indexOf(d) + 1, 0, ...extras);
   }
   if (sinUbicar.length) avisos.push(`Caja ${caja}: saldo a favor de devoluciones aplicado a remisiones que no están en esta caja o sin factura (${sinUbicar.join(', ')}); va como informativo, no suma.`);
   // 2026-12-21: con la remisión y el cobro. Kore a veces no da la cuenta (pago contra entrega
   // A0-261203440 CCE-261200126 $686.61, 19-dic): volver a generar la ficha no lo quita.
-  if (sinMovimientos.length) avisos.push(`Kore no dio los movimientos de ${sinMovimientos.length} cobro(s) de la caja ${caja} (${sinMovimientos.join(', ')}): van completos como facturados, sin descontar la BN de la global.`);
+  if (sinMovimientos.length) avisos.push(`Kore no respondió los movimientos de ${sinMovimientos.length} cobro(s) de la caja ${caja} (${sinMovimientos.join(', ')}); vuelve a generar la ficha.`);
+  if (sinCuenta.length) informativos.push(`Kore no tiene la cuenta de ${sinCuenta.length} cobro(s) de la caja ${caja} (${sinCuenta.join(', ')}): van completos como facturados, sin descontar la BN de la global.`);
 }
 
 /** Día (México) de cada factura vigente de la lista (cualquier receptor): Map 'SERIE-FOLIO' → día. */
@@ -1226,8 +1238,9 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   for (const dia of dias) {
     for (const serie of series) {
       try {
-        const { montos, detalle: det, avisos = [] } = await _corteDeCaja({ rfc, serie, dia, seriesSucursal: series, seriesJuntas: SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [], asegurarRecientes, transferencias });
+        const { montos, detalle: det, avisos = [], informativos = [] } = await _corteDeCaja({ rfc, serie, dia, seriesSucursal: series, seriesJuntas: SUCURSALES_JUNTAS[String(sucursal ?? '').trim().toUpperCase()] ?? [], asegurarRecientes, transferencias });
         if (avisos.length) { fallidas.push(`${serie}|${dia}`); advertencias.push(...avisos); }
+        advertencias.push(...informativos);
         if (!CONCEPTOS.some(k => montos[k])) continue; // día sin movimiento de efectivo
         filas.push({ serie, dia, sucursal, ...montos, totalEntregar: _total(montos) });
         detalle = detalle.concat(det);

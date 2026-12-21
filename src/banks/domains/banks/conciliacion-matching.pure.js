@@ -213,6 +213,24 @@ function _snapshotLinea(linea, resultado, movementIds, capa, diferencia) {
 // genérico de abajo: si se evaluara después (como la excepción de BBVA), ese
 // chequeo genérico ya habría retornado false y esta rama nunca se alcanzaría.
 function _sinIdentificadorReal(linea) {
+  // Azteca (bug real confirmado 2026-12 contra Mongo real, sep-2026: 0/50
+  // movimientos con identificador comparable del lado Numo) -- el import
+  // regular (Excel, bank.parser.js#parseAzteca/AZTECA_ALIASES.autorizacion)
+  // solo captura la columna "MOVIMIENTO" (ID interno SECUENCIAL de Azteca,
+  // ej. "13330") como numeroAutorizacion -- nunca el RASTREO/REFERENCIA real
+  // de la transferencia, que solo existe en las líneas de continuación del
+  // PDF (las que SÍ lee estado-cuenta-pdf/azteca.estado-cuenta.js vía
+  // bank-ids.js#derivarIdsAzteca para esta feature). referenciaNumerica del
+  // lado Numo queda siempre null para este banco. El candidato NUNCA puede
+  // tener un identificador comparable contra la línea real del estado de
+  // cuenta, sin importar que la línea misma SÍ traiga un RASTREO/REFERENCIA
+  // válido (`tieneAuthReal` de abajo daría true para la línea y bloquearía el
+  // fallback) -- mismo principio que las excepciones de depósito en efectivo
+  // de BBVA/Banamex de abajo, generalizado acá a TODO movimiento de Azteca
+  // (depósito o retiro), no solo depósitos en efectivo, porque la causa es
+  // estructural al import de este banco, no a un tipo de transacción puntual.
+  if (linea.banco === 'Azteca') return true;
+
   if (linea.banco === 'Banamex' && DEPOSITO_BANAMEX_RE.test(linea.concepto || '')) return true;
 
   if (tieneAuthReal(linea.banco, linea.numeroAutorizacion)) return false;

@@ -340,6 +340,81 @@ describe('Capa 1f — elegibilidad: solo líneas realmente sin identificador', (
   });
 });
 
+describe('Capa 1f — Azteca: bank-wide "sin identificador comparable" (bug real confirmado 2026-12, Conciliacion-Azteca-2026-9-NoMatcheados.xlsx)', () => {
+  // Diagnóstico real: la corrida completa de septiembre 2026 dio 0 conciliados
+  // (268 líneas reales, 404 candidatos, resumen antes del fix: falta=sobra=~50
+  // en la muestra exportada). Causa raíz confirmada contra Mongo real + código:
+  // el import regular (Excel, bank.parser.js#parseAzteca/AZTECA_ALIASES) solo
+  // captura la columna "MOVIMIENTO" (ID interno secuencial, ej. "13330") como
+  // numeroAutorizacion y NUNCA puebla referenciaNumerica (siempre null) —
+  // mientras que la línea del estado de cuenta real (azteca.estado-cuenta.js)
+  // SÍ trae el RASTREO/REFERENCIA real de la transferencia. A diferencia de
+  // BBVA/Banamex (donde la excepción es por TIPO de concepto, depósito en
+  // efectivo), acá es estructural a TODO movimiento de Azteca — por eso la
+  // excepción en _sinIdentificadorReal es bank-wide, no por regex de concepto.
+  // Tras el fix, la corrida real completa de septiembre dio 0 falta/0 sobra/0
+  // ambiguo (209 conciliado + 20 registrado + 39 diferencia, 244 pares vía
+  // Capa 1f) — verificado corriendo calcularMatching contra el PDF real +
+  // Mongo real, no solo contra estos fixtures.
+  test('depósito SPEI Azteca con RASTREO+REFERENCIA reales (folio 044401, 02/09/2026): SI entra al fallback pese al numeroAutorizacion real', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 1500, retiro: null,
+      concepto: 'TRANSFERENCIA SPEI A SU FAVOR | EMISOR: BANCOPPEL | NOMBRE ORIGEN: GLORIA MARTINEZ RAMIREZ | REFERENCIA: 209260',
+      numeroAutorizacion: '50117441TRANSBPI1209580',
+      referenciaNumerica: '209260',
+    });
+    const cand = fakeCand({
+      _id: 'mov-azteca-044401', banco: 'Azteca', folio: '044401', deposito: 1500, retiro: null,
+      concepto: 'Transf. a Car Comercializadora',
+      numeroAutorizacion: '13330', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Azteca' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-azteca-044401']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('retiro (traspaso entre cuentas propias) Azteca con RASTREO real (folio 044509, 02/09/2026): SI entra al fallback', () => {
+    // Control de tipo: la excepción de Azteca aplica a RETIROS también (no solo
+    // depósitos, a diferencia de Capa 1h/1i que son solo-depósito) porque la
+    // causa es la ausencia estructural de identificador comparable, no un
+    // patrón de depósito en efectivo puntual.
+    const linea = fakeLinea({
+      idx: 0, deposito: null, retiro: 190000,
+      concepto: 'ENVIO SPEI | RECEPTOR: BBVA MEXICO | NOMBRE BENEFICIARIO: CAR COMERCIALIZADORA SA DE CV | CONCEPTO: TRASPASO ENTRE CUENTAS PROPIAS',
+      numeroAutorizacion: '2609020909394483652H',
+      referenciaNumerica: null,
+    });
+    const cand = fakeCand({
+      _id: 'mov-azteca-044509', banco: 'Azteca', folio: '044509', deposito: null, retiro: 190000,
+      concepto: 'TRASPASO ENTRE CUENTAS PROPIAS',
+      numeroAutorizacion: '13332', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Azteca' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-azteca-044509']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('control negativo: la excepción de Azteca NO se filtra a otros bancos (BBVA con el mismo numeroAutorizacion real sigue bloqueado)', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 1500, retiro: null, numeroAutorizacion: '50117441TRANSBPI1209580', referenciaNumerica: '209260',
+    });
+    const cand = fakeCand({
+      _id: 'mov-bbva-control', banco: 'BBVA', folio: '044401', deposito: 1500, retiro: null, numeroAutorizacion: '13330',
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'BBVA' });
+
+    expect(lineasFinal[0].resultado).toBe('falta');
+    expect(resumen.falta).toBe(1);
+  });
+});
+
 describe('Capa 1f — separación de bucket por día / tipo / monto, y folio no numérico', () => {
   test('mismo monto, día distinto: Capa 1f NO los agrupa (día calendario exacto), pero Capa 1h los rescata (1 día, dentro de CROSS_DATE_WINDOW_DIAS, sin referencia real de ningún lado)', () => {
     const linea = fakeLinea({

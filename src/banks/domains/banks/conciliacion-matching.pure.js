@@ -25,8 +25,9 @@
 // erp-cuadre.util.js#erpDiferencia), mismo criterio de ambigüedad.
 
 const {
-  evaluarCandidato, tieneAuthReal, authMatch, BNET_RE, DEPOSITO_EFECTIVO_RE, DEPOSITO_BANAMEX_RE, MATCH_LAYER,
-  CROSS_DATE_WINDOW_MS, nombreOrdenanteDeLinea, nombreOrdenanteDeCandidato, normalizarNombreOrdenante,
+  evaluarCandidato, tieneAuthReal, authMatch, BNET_RE, DEPOSITO_EFECTIVO_RE, DEPOSITO_BANAMEX_RE,
+  TRANSFERENCIA_ENLACE_SANTANDER_RE, MATCH_LAYER,
+  CROSS_DATE_WINDOW_MS, nombreOrdenanteDeLinea, nombresOrdenanteDeCandidato, normalizarNombreOrdenante,
 } = require('./bank-match.predicates');
 
 // Ventana máxima (en días calendario) para emparejar por fecha más cercana en
@@ -213,7 +214,33 @@ function _snapshotLinea(linea, resultado, movementIds, capa, diferencia) {
 // genérico de abajo: si se evaluara después (como la excepción de BBVA), ese
 // chequeo genérico ya habría retornado false y esta rama nunca se alcanzaría.
 function _sinIdentificadorReal(linea) {
+  // Azteca (bug real confirmado 2026-12 contra Mongo real, sep-2026: 0/50
+  // movimientos con identificador comparable del lado Numo) -- el import
+  // regular (Excel, bank.parser.js#parseAzteca/AZTECA_ALIASES.autorizacion)
+  // solo captura la columna "MOVIMIENTO" (ID interno SECUENCIAL de Azteca,
+  // ej. "13330") como numeroAutorizacion -- nunca el RASTREO/REFERENCIA real
+  // de la transferencia, que solo existe en las líneas de continuación del
+  // PDF (las que SÍ lee estado-cuenta-pdf/azteca.estado-cuenta.js vía
+  // bank-ids.js#derivarIdsAzteca para esta feature). referenciaNumerica del
+  // lado Numo queda siempre null para este banco. El candidato NUNCA puede
+  // tener un identificador comparable contra la línea real del estado de
+  // cuenta, sin importar que la línea misma SÍ traiga un RASTREO/REFERENCIA
+  // válido (`tieneAuthReal` de abajo daría true para la línea y bloquearía el
+  // fallback) -- mismo principio que las excepciones de depósito en efectivo
+  // de BBVA/Banamex de abajo, generalizado acá a TODO movimiento de Azteca
+  // (depósito o retiro), no solo depósitos en efectivo, porque la causa es
+  // estructural al import de este banco, no a un tipo de transacción puntual.
+  if (linea.banco === 'Azteca') return true;
+
   if (linea.banco === 'Banamex' && DEPOSITO_BANAMEX_RE.test(linea.concepto || '')) return true;
+
+  // Santander "TRANSFERENCIA ENLACE" (bug real confirmado 2026-12 contra Mongo
+  // real, sep-2026): ver TRANSFERENCIA_ENLACE_SANTANDER_RE en
+  // bank-match.predicates.js para el detalle completo. A diferencia de Azteca,
+  // el resto de Santander (SPEI/PAGO) SÍ tiene un identificador comparable
+  // (FOLIO) tras el fix de derivarIdsSantander — por eso la excepción se acota
+  // a este patrón de concepto, no a todo el banco.
+  if (linea.banco === 'Santander' && TRANSFERENCIA_ENLACE_SANTANDER_RE.test(linea.concepto || '')) return true;
 
   if (tieneAuthReal(linea.banco, linea.numeroAutorizacion)) return false;
   if (
@@ -553,6 +580,26 @@ function _candidatoSinReferenciaReal(cand) {
   return !cand.referenciaNumerica || cand.referenciaNumerica === '0';
 }
 
+// Disponibilidad AMPLIADA para Capa 1h (fix del "hueco de frontera de mes",
+// confirmado con 5 casos reales Banamex nov-2026: Numo registra el depósito
+// el último día de un mes, el banco lo refleja 0-7 días después ya en el mes
+// siguiente). Antes, el pool de Capa 1h se acotaba a `sobraCandidatos` (mes
+// exacto de ESTA corrida) -- un candidato así nunca entraba al pool de
+// NINGUNA corrida (ni la del mes de Numo, donde el banco todavía no lo tenía;
+// ni la del mes del banco, donde el candidato ya había quedado fuera del
+// filtro de mes exacto), aunque el dato existiera de los 2 lados. Un
+// candidato está disponible para Capa 1h si: (a) nunca fue tocado por las
+// Capas 1a-1g (no está en `movUpdates` -- pertenece a la ventana ampliada
+// ±7d de `candidatos`, fuera del mes exacto de esta corrida), o (b) sí está
+// pero sigue 'sobra' (dentro del mes exacto, sin reclamar todavía). Mismo
+// criterio que YA aplican Capa 1f/1g más abajo (reciben `candidatos`
+// completo, no uno acotado a "sobra") -- Capa 1h queda consistente con ese
+// precedente ya establecido en este mismo archivo.
+function _disponibleParaCapa1h(cand, movUpdates) {
+  const prev = movUpdates.get(String(cand._id));
+  return !prev || prev.estado === 'sobra';
+}
+
 // ── Capa 1h (fallback final "depósito en efectivo sin referencia real") ─────
 //
 // Diagnóstico real confirmado contra Mongo real (Banamex, octubre 2026): TODAS
@@ -565,13 +612,21 @@ function _candidatoSinReferenciaReal(cand) {
 // confirmada es 7 días, la MISMA que conciliacion-real.service.js ya usa para
 // ampliar la query de Mongo -- CROSS_DATE_WINDOW_MS/CROSS_DATE_WINDOW_DIAS).
 //
-// Causa raíz (por qué ni 1f ni 1g rescatan este caso): la query a Mongo SÍ
-// trae candidatos con ±7 días de margen (rangoAmpliado), pero calcularMatching
-// vuelve a acotar esos candidatos al MES EXACTO antes de agruparlos (ver
-// comentario de "Sobra" en calcularMatching), y Capa 1f agrupa por DÍA
+// Causa raíz (por qué ni 1f ni 1g rescatan este caso): Capa 1f agrupa por DÍA
 // calendario exacto (cero tolerancia) -- un depósito con 1-2 días de
 // diferencia nunca cae en el mismo bucket que 1f arma. Capa 1g tampoco aplica
 // porque exige referencia compartida, y estos depósitos no tienen ninguna.
+//
+// FIX "hueco de frontera de mes" (confirmado con 5 casos reales Banamex
+// nov-2026, gap real de 3 días cruzando de fin de mes a inicio del siguiente):
+// la query a Mongo SÍ trae candidatos con ±7 días de margen (rangoAmpliado),
+// pero el pool de ESTA capa se acotaba al MES EXACTO de la corrida (via
+// `sobraCandidatos`, ver comentario de "Sobra" en calcularMatching) -- un
+// candidato fuera de esa ventana nunca entraba al pool de ninguna corrida.
+// Resuelto: el caller ahora pasa `candidatos` completo filtrado por
+// `_disponibleParaCapa1h` en vez de `sobraCandidatos` acotado -- ver ese
+// helper para el detalle. El agrupamiento/tolerancia de esta función no
+// cambia, solo el universo de candidatos que recibe.
 //
 // Asimetría de elegibilidad (IMPORTANTE, confirmado contra datos reales antes
 // de asumir una regla simétrica): el lado LÍNEA (banco) sí trae conceptos tipo
@@ -667,9 +722,15 @@ function _aplicarFallbackDepositoEfectivoSinReferencia({
     for (const { linea: entrada, cand } of pares) {
       const { pos, linea } = entrada;
       const candId = String(cand._id);
+      // Fix "hueco de frontera de mes": un candidato de la ventana ampliada
+      // (fuera del mes exacto de esta corrida) nunca se contó en
+      // `resumen.sobra` -- solo descontar acá si SÍ estaba contado (estado
+      // 'sobra' ya seteado antes de esta capa), para no dejar el contador
+      // en negativo/incorrecto.
+      const eraSobraDeEsteMes = movUpdates.get(candId)?.estado === 'sobra';
       const { resultado, conciliado, diferencia } = _clasificarCandidato(cand);
       resumen.falta--;
-      resumen.sobra--;
+      if (eraSobraDeEsteMes) resumen.sobra--;
       resumen[resultado]++;
       lineasFinal[pos] = _snapshotLinea(linea, resultado, [cand._id], MATCH_LAYER.DEPOSITO_SIN_REFERENCIA, diferencia);
       movUpdates.set(candId, {
@@ -713,6 +774,16 @@ function _aplicarFallbackDepositoEfectivoSinReferencia({
 // Comparación EXACTA tras normalizar -- normalizarNombreOrdenante ya descarta
 // (retorna null) un nombre de menos de 4 caracteres tras normalizar, así que
 // esa clave nunca llega a formarse del lado que corresponda.
+//
+// FIX "candidato con 2 campos a la vez" (confirmado con 2 casos reales
+// Banamex nov-2026, tras ampliar Capa 1h): el concepto síntético de Numo
+// puede traer "Nombre del Emisor" Y "Referencia alfanumérica" simultáneamente,
+// con textos DISTINTOS (ej. MEZCAL BENEVA: emisor="MEZCAL BENEVA SA DE CV",
+// refAlfa="PAGO BENEVA" -- la línea del banco capturaba "PAGO BENEVA", no el
+// nombre de la empresa). El indexado de candidatos ahora usa
+// `nombresOrdenanteDeCandidato` (plural, bank-match.predicates.js) en vez de
+// la variante singular que solo probaba el campo preferido -- ver su
+// comentario de cabecera para el detalle completo.
 function _claveNombreOrdenante(nombre, deposito, retiro, fecha) {
   const normalizado = normalizarNombreOrdenante(nombre);
   if (!normalizado) return null;
@@ -743,16 +814,30 @@ function _aplicarFallbackPorNombreOrdenante({
 
   if (faltaPorClave.size === 0) return new Set();
 
+  // Indexado por TODAS las claves del candidato (nombresOrdenanteDeCandidato,
+  // plural -- fix real: un concepto puede traer "Nombre del Emisor" Y
+  // "Referencia alfanumérica" a la vez con textos DISTINTOS, y el lado línea
+  // puede coincidir con cualquiera de los 2, no solo con el preferido. Ver
+  // comentario de cabecera de nombresOrdenanteDeCandidato en
+  // bank-match.predicates.js para el diagnóstico completo con casos reales).
   const sobraPorClave = new Map(); // clave -> [cand, ...]
   for (const cand of sobraCandidatos) {
     if (!cand.fecha || !_esDeposito(cand)) continue;
-    const nombre = nombreOrdenanteDeCandidato(cand);
-    if (!nombre) continue;
-    const key = _claveNombreOrdenante(nombre, cand.deposito, cand.retiro, cand.fecha);
-    if (!key) continue;
-    if (!faltaPorClave.has(key)) continue; // nadie espera esta clave
-    if (!sobraPorClave.has(key)) sobraPorClave.set(key, []);
-    sobraPorClave.get(key).push(cand);
+    // Guard (fix real, caso PEDRO,GOMEZ/LUNA vs PEDRO GOMEZ LUNA): 2 nombres
+    // RAW distintos del mismo candidato pueden normalizar a la MISMA clave
+    // (normalizarNombreOrdenante quita comas/slashes/pipes) -- sin este guard,
+    // el candidato se empujaba 2 VECES al mismo bucket, rompiendo la
+    // cardinalidad 1:1 que espera _emparejarPorNivelesDeDistancia (lo volvía
+    // "ambiguo" sin razón real, regresión real detectada por los tests).
+    const keysYaIndexadas = new Set();
+    for (const nombre of nombresOrdenanteDeCandidato(cand)) {
+      const key = _claveNombreOrdenante(nombre, cand.deposito, cand.retiro, cand.fecha);
+      if (!key || keysYaIndexadas.has(key)) continue;
+      keysYaIndexadas.add(key);
+      if (!faltaPorClave.has(key)) continue; // nadie espera esta clave
+      if (!sobraPorClave.has(key)) sobraPorClave.set(key, []);
+      sobraPorClave.get(key).push(cand);
+    }
   }
 
   const consumidos = new Set(); // candId consumidos -- el caller los saca de sobraIds
@@ -773,6 +858,11 @@ function _aplicarFallbackPorNombreOrdenante({
     for (const { linea: entrada, cand } of pares) {
       const { pos, linea } = entrada;
       const candId = String(cand._id);
+      // Guard (fix del indexado plural de arriba): un mismo candidato puede
+      // aparecer en 2 `key` distintas (una por cada nombre que trae su
+      // concepto) -- si ya se resolvió por la primera, no reconsiderarlo bajo
+      // la segunda (evitaría pisar su propio match con uno distinto/bogus).
+      if (consumidos.has(candId)) continue;
       const { resultado, conciliado, diferencia } = _clasificarCandidato(cand);
       resumen.falta--;
       resumen.sobra--;
@@ -945,6 +1035,19 @@ function calcularMatching({
     if (!(cand.fecha >= rangoMesDates.$gte && cand.fecha < rangoMesDates.$lt)) continue;
     const id = String(cand._id);
     if (movUpdates.has(id)) continue;
+    // FIX bug real de sobreescritura cross-mes (confirmado con evidencia real,
+    // 22 folios Banamex 31-oct liquidados 03-nov por SPEI de fin de semana):
+    // la corrida de un mes NO reclama este candidato por sus propias líneas,
+    // pero eso no prueba que esté huérfano -- puede ser que su contraparte real
+    // esté en el PDF del mes VECINO (settlement lag de fin de semana/feriado
+    // corre la fecha del estado de cuenta oficial a otro mes mientras `cand.fecha`
+    // sigue siendo la fecha calendario original). Si OTRA corrida ya lo dejó en
+    // un estado resuelto (conciliado/registrado/diferencia/ambiguo), esta corrida
+    // no tiene autoridad para degradarlo a 'sobra' solo porque sus propias líneas
+    // no lo mencionan -- se deja intacto (no se agrega a movUpdates, así que
+    // conciliacion-real.service.js no lo toca al persistir).
+    const estadoPrevio = cand.conciliacionReal?.estado;
+    if (estadoPrevio && estadoPrevio !== 'sobra' && estadoPrevio !== 'falta') continue;
     sobraIds.push(cand._id);
     sobraCandidatos.push(cand);
     movUpdates.set(id, {
@@ -959,8 +1062,18 @@ function calcularMatching({
   // 'falta'/'sobra' restantes por (tipo, monto) exacto + fecha más cercana
   // dentro de CROSS_DATE_WINDOW_DIAS. Los candidatos que resuelve se sacan de
   // `sobraIds` (ya quedaron con su propio estado/capa en movUpdates).
+  //
+  // FIX "hueco de frontera de mes": el pool ya NO se acota a `sobraCandidatos`
+  // (mes exacto) -- se amplía a TODO `candidatos` (incluye la ventana ±7d)
+  // filtrado por `_disponibleParaCapa1h`, mismo precedente que ya usan Capa
+  // 1f/1g más arriba (reciben `candidatos` completo). `sobraIds`/
+  // `resumen.sobra` (acotados al mes exacto a propósito, para no duplicar el
+  // mismo pendiente en 2 corridas de meses distintos) NO cambian su cómputo —
+  // la función descuenta `resumen.sobra` solo cuando corresponde (ver su
+  // comentario interno).
+  const candidatosDisponiblesCapa1h = candidatos.filter((cand) => _disponibleParaCapa1h(cand, movUpdates));
   const consumidosPorCapa1h = _aplicarFallbackDepositoEfectivoSinReferencia({
-    lineasProcesadas, lineasFinal, sobraCandidatos, movUpdates, resumen, runId, now,
+    lineasProcesadas, lineasFinal, sobraCandidatos: candidatosDisponiblesCapa1h, movUpdates, resumen, runId, now,
   });
   if (consumidosPorCapa1h.size > 0) {
     sobraIds = sobraIds.filter((id) => !consumidosPorCapa1h.has(String(id)));

@@ -9,7 +9,9 @@
 // duplicar lógica. Cero cambio de comportamiento — ver bank.parser.test.js
 // para la paridad end-to-end vía parseBankFile.
 
-const { derivarIdsBBVA, derivarIdsBanamex, normalizeAuthNum } = require('./bank-ids');
+const {
+  derivarIdsBBVA, derivarIdsBanamex, derivarIdsSantander, normalizeAuthNum,
+} = require('./bank-ids');
 
 describe('derivarIdsBBVA', () => {
   test('extrae numeroAutorizacion del primer token numérico tras el "/"', () => {
@@ -174,5 +176,39 @@ describe('derivarIdsBanamex', () => {
     const { numeroAutorizacion, referenciaNumerica } = derivarIdsBanamex('INTERESES GANADOS');
     expect(numeroAutorizacion).toBeNull();
     expect(referenciaNumerica).toBeNull();
+  });
+});
+
+// Regresión (bug real confirmado 2026-12 contra Mongo real, sep-2026): con la
+// prioridad invertida (CLAVE DE RASTREO antes que FOLIO), 65/90 líneas "Solo
+// banco" no matcheaban porque el import legado siempre guarda el FOLIO como
+// numeroAutorizacion, nunca la CLAVE DE RASTREO. Ver comentario de cabecera
+// de derivarIdsSantander (bank-ids.js) para el detalle completo.
+describe('derivarIdsSantander', () => {
+  test('FOLIO gana sobre CLAVE DE RASTREO cuando ambos están presentes (caso real SPEI)', () => {
+    const { numeroAutorizacion } = derivarIdsSantander(
+      'FOLIO:6976118 | ABONO TRANSFERENCIA SPEI HORA 12:24:27 | RECIBIDO DE BANORTE | '
+      + 'CLAVE DE RASTREO 38432P04202609025726504084 | REF 0260902',
+    );
+    expect(numeroAutorizacion).toBe('6976118');
+  });
+
+  test('FOLIO con ceros a la izquierda normaliza igual que el valor guardado en Numo', () => {
+    const { numeroAutorizacion } = derivarIdsSantander(
+      'FOLIO:0257159 | ABONO TRANSFERENCIA SPEI HORA 15:48:55 | CLAVE DE RASTREO 085900787770324564 | REF 20926',
+    );
+    expect(numeroAutorizacion).toBe('257159');
+  });
+
+  test('sin CLAVE DE RASTREO (transferencia ENLACE): usa el FOLIO igual', () => {
+    const { numeroAutorizacion } = derivarIdsSantander('FOLIO:5958470 | ABONO TRANSFERENCIA ENLACE 67542');
+    expect(numeroAutorizacion).toBe('5958470');
+  });
+
+  test('FOLIO todo-ceros normaliza a null, cae a CLAVE DE RASTREO si existe', () => {
+    const { numeroAutorizacion } = derivarIdsSantander(
+      'FOLIO:0000000 | ABONO TRANSFERENCIA SPEI | CLAVE DE RASTREO 7875APR1202608035611089563 | REF 20926',
+    );
+    expect(numeroAutorizacion).toBe('7875APR1202608035611089563');
   });
 });

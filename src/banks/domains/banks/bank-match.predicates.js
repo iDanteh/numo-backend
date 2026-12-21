@@ -170,6 +170,22 @@ const DEPOSITO_EFECTIVO_RE = /\bDEPOSITO EN EFECTIVO\b/i;
 // (97%) de los conceptos no-matcheados empiezan con "DEPOSITO".
 const DEPOSITO_BANAMEX_RE = /^DEPOSITO\b/i;
 
+// Santander "ABONO TRANSFERENCIA ENLACE" (bug real confirmado 2026-12 contra
+// Mongo real, sep-2026: 25/90 líneas "Solo banco" no matcheadas): a diferencia
+// del resto de Santander (SPEI/PAGO), donde numeroAutorizacion = FOLIO impreso
+// en el PDF coincide EXACTO con lo que el import legado guardó en Mongo (ver
+// derivarIdsSantander, bank-ids.js), el "Aut. Bancaria" que el import legado
+// capturó para movimientos ENLACE es un número de 9-10 dígitos que NO puede
+// reconstruirse desde el texto del PDF: contiene el FOLIO como substring en
+// 25/25 casos reales confirmados (ej. FOLIO:5958470 ↔ Numo "2959584709"), pero
+// con prefijo/sufijo variables (no es un patrón fijo de padding) — el PDF de
+// Santander nunca imprime ese número completo para transferencias ENLACE, solo
+// su propio FOLIO (columna embebida por santander.estado-cuenta.js). Mismo
+// principio que DEPOSITO_BANAMEX_RE arriba: numeroAutorizacion de la línea SÍ
+// pasa tieneAuthReal() (el FOLIO es un número real, no placeholder), así que
+// esta excepción debe evaluarse ANTES del chequeo genérico.
+const TRANSFERENCIA_ENLACE_SANTANDER_RE = /\bTRANSFERENCIA\s+ENLACE\b/i;
+
 // ── Capa 1i: nombre del ordenante (abonos interbancarios Banamex) ───────────
 //
 // Diagnóstico real (Banamex, octubre 2026, ver cabecera de
@@ -224,9 +240,39 @@ function nombreOrdenanteDeLinea(linea) {
 function nombreOrdenanteDeCandidato(cand) {
   const concepto = cand.concepto || '';
   const emisor = concepto.match(/Nombre del Emisor:\s*([^|]+)/i);
-  if (emisor) return emisor[1];
+  if (emisor) return emisor[1].trim();
   const refAlfa = concepto.match(/Referencia alfanumérica:\s*([^|]+)/i);
-  return refAlfa ? refAlfa[1] : null;
+  return refAlfa ? refAlfa[1].trim() : null;
+}
+
+// Variante PLURAL de nombreOrdenanteDeCandidato, usada SOLO por Capa 1i
+// (_aplicarFallbackPorNombreOrdenante en conciliacion-matching.pure.js) para
+// indexar un candidato bajo TODAS sus claves posibles, no solo la preferida.
+//
+// Hallazgo real (Banamex nov-2026, 2 casos confirmados tras ampliar Capa 1h):
+// el concepto síntético de Numo puede traer "Nombre del Emisor" Y "Referencia
+// alfanumérica" A LA VEZ, con textos DISTINTOS entre sí (ej. "Nombre del
+// Emisor: MEZCAL BENEVA SA DE CV" + "Referencia alfanumérica: PAGO BENEVA").
+// El lado LÍNEA (nombreOrdenanteDeLinea) extrae lo que haya entre REF.<dígitos>
+// y "| CAJA" en el concepto del banco -- en estos 2 casos, ese texto coincidía
+// exacto con "Referencia alfanumérica", NO con "Nombre del Emisor" (que
+// también estaba poblado). `nombreOrdenanteDeCandidato` (singular, arriba, con
+// sus propios tests, sin tocar) SIEMPRE prefiere "Nombre del Emisor" cuando
+// existe -- antes de este fix, eso descartaba la otra clave sin intentarla,
+// dejando la línea 'falta' aunque el dato correlacionara perfecto del lado
+// correcto. Devuelve un array (puede estar vacío, nunca con duplicados) con
+// los nombres que el concepto trae -- el caller prueba con TODOS.
+function nombresOrdenanteDeCandidato(cand) {
+  const concepto = cand.concepto || '';
+  const nombres = [];
+  const emisor = concepto.match(/Nombre del Emisor:\s*([^|]+)/i);
+  if (emisor) nombres.push(emisor[1].trim());
+  const refAlfa = concepto.match(/Referencia alfanumérica:\s*([^|]+)/i);
+  if (refAlfa) {
+    const valor = refAlfa[1].trim();
+    if (!nombres.includes(valor)) nombres.push(valor);
+  }
+  return nombres;
 }
 
 // Normaliza un nombre de ordenante para comparar AMBOS lados: mayúsculas, sin
@@ -534,9 +580,11 @@ module.exports = {
   BNET_RE,
   DEPOSITO_EFECTIVO_RE,
   DEPOSITO_BANAMEX_RE,
+  TRANSFERENCIA_ENLACE_SANTANDER_RE,
   NOMBRE_ORDENANTE_BANAMEX_RE,
   nombreOrdenanteDeLinea,
   nombreOrdenanteDeCandidato,
+  nombresOrdenanteDeCandidato,
   normalizarNombreOrdenante,
   CROSS_DATE_WINDOW_MS,
   AMOUNT_TOLERANCE,

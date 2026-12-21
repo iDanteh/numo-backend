@@ -28,6 +28,11 @@ const RANGO_MES = {
   $lt: new Date('2026-12-01T06:00:00.000Z'),
 };
 
+const RANGO_OCTUBRE = {
+  $gte: new Date('2026-10-01T06:00:00.000Z'),
+  $lt: new Date('2026-11-01T06:00:00.000Z'),
+};
+
 function fakeLinea(overrides = {}) {
   return {
     idx: 0,
@@ -340,6 +345,153 @@ describe('Capa 1f — elegibilidad: solo líneas realmente sin identificador', (
   });
 });
 
+describe('Capa 1f — Azteca: bank-wide "sin identificador comparable" (bug real confirmado 2026-12, Conciliacion-Azteca-2026-9-NoMatcheados.xlsx)', () => {
+  // Diagnóstico real: la corrida completa de septiembre 2026 dio 0 conciliados
+  // (268 líneas reales, 404 candidatos, resumen antes del fix: falta=sobra=~50
+  // en la muestra exportada). Causa raíz confirmada contra Mongo real + código:
+  // el import regular (Excel, bank.parser.js#parseAzteca/AZTECA_ALIASES) solo
+  // captura la columna "MOVIMIENTO" (ID interno secuencial, ej. "13330") como
+  // numeroAutorizacion y NUNCA puebla referenciaNumerica (siempre null) —
+  // mientras que la línea del estado de cuenta real (azteca.estado-cuenta.js)
+  // SÍ trae el RASTREO/REFERENCIA real de la transferencia. A diferencia de
+  // BBVA/Banamex (donde la excepción es por TIPO de concepto, depósito en
+  // efectivo), acá es estructural a TODO movimiento de Azteca — por eso la
+  // excepción en _sinIdentificadorReal es bank-wide, no por regex de concepto.
+  // Tras el fix, la corrida real completa de septiembre dio 0 falta/0 sobra/0
+  // ambiguo (209 conciliado + 20 registrado + 39 diferencia, 244 pares vía
+  // Capa 1f) — verificado corriendo calcularMatching contra el PDF real +
+  // Mongo real, no solo contra estos fixtures.
+  test('depósito SPEI Azteca con RASTREO+REFERENCIA reales (folio 044401, 02/09/2026): SI entra al fallback pese al numeroAutorizacion real', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 1500, retiro: null,
+      concepto: 'TRANSFERENCIA SPEI A SU FAVOR | EMISOR: BANCOPPEL | NOMBRE ORIGEN: GLORIA MARTINEZ RAMIREZ | REFERENCIA: 209260',
+      numeroAutorizacion: '50117441TRANSBPI1209580',
+      referenciaNumerica: '209260',
+    });
+    const cand = fakeCand({
+      _id: 'mov-azteca-044401', banco: 'Azteca', folio: '044401', deposito: 1500, retiro: null,
+      concepto: 'Transf. a Car Comercializadora',
+      numeroAutorizacion: '13330', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Azteca' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-azteca-044401']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('retiro (traspaso entre cuentas propias) Azteca con RASTREO real (folio 044509, 02/09/2026): SI entra al fallback', () => {
+    // Control de tipo: la excepción de Azteca aplica a RETIROS también (no solo
+    // depósitos, a diferencia de Capa 1h/1i que son solo-depósito) porque la
+    // causa es la ausencia estructural de identificador comparable, no un
+    // patrón de depósito en efectivo puntual.
+    const linea = fakeLinea({
+      idx: 0, deposito: null, retiro: 190000,
+      concepto: 'ENVIO SPEI | RECEPTOR: BBVA MEXICO | NOMBRE BENEFICIARIO: CAR COMERCIALIZADORA SA DE CV | CONCEPTO: TRASPASO ENTRE CUENTAS PROPIAS',
+      numeroAutorizacion: '2609020909394483652H',
+      referenciaNumerica: null,
+    });
+    const cand = fakeCand({
+      _id: 'mov-azteca-044509', banco: 'Azteca', folio: '044509', deposito: null, retiro: 190000,
+      concepto: 'TRASPASO ENTRE CUENTAS PROPIAS',
+      numeroAutorizacion: '13332', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Azteca' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-azteca-044509']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('control negativo: la excepción de Azteca NO se filtra a otros bancos (BBVA con el mismo numeroAutorizacion real sigue bloqueado)', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 1500, retiro: null, numeroAutorizacion: '50117441TRANSBPI1209580', referenciaNumerica: '209260',
+    });
+    const cand = fakeCand({
+      _id: 'mov-bbva-control', banco: 'BBVA', folio: '044401', deposito: 1500, retiro: null, numeroAutorizacion: '13330',
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'BBVA' });
+
+    expect(lineasFinal[0].resultado).toBe('falta');
+    expect(resumen.falta).toBe(1);
+  });
+});
+
+describe('Santander — fix prioridad FOLIO + excepción ENLACE (bug real confirmado 2026-12, Conciliacion-Santander-2026-9-NoMatcheados.xlsx)', () => {
+  // Diagnóstico real: 90/91 líneas "Solo banco"/"Solo Numo" de septiembre 2026
+  // cruzaban por fecha+monto+saldo pero no por identificador. 65/90 eran SPEI/
+  // PAGO (derivarIdsSantander priorizaba la CLAVE DE RASTREO, que el import
+  // legado nunca guarda — el FOLIO sí coincide exacto). Las 25/90 restantes
+  // eran "ABONO TRANSFERENCIA ENLACE": el import legado guardó un
+  // numeroAutorizacion de 9-10 dígitos que NO es el FOLIO (lo contiene como
+  // substring en 25/25 casos reales, con prefijo/sufijo variables — no
+  // reconstruible desde el PDF). Tras ambos fixes, la corrida real completa de
+  // septiembre dio falta=0/ambiguo=0/sobra=4 (los 4 "sobra" son movimientos del
+  // 1/oct que entran a la ventana ampliada ±7 días pero pertenecen a la corrida
+  // de octubre, no un bug) — verificado contra el PDF real + Mongo real.
+  test('SPEI con CLAVE DE RASTREO: matchea EXACTO por FOLIO (Capa 1b), no necesita el fallback', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 6027.82, retiro: null,
+      concepto: 'FOLIO:6976118 | ABONO TRANSFERENCIA SPEI HORA 12:24:27 | RECIBIDO DE BANORTE | '
+        + 'CLAVE DE RASTREO 38432P04202609025726504084 | REF 0260902',
+      numeroAutorizacion: '6976118',
+      referenciaNumerica: '260902',
+    });
+    const cand = fakeCand({
+      _id: 'mov-santander-044514', banco: 'Santander', folio: '044514', deposito: 6027.82, retiro: null,
+      concepto: 'ABONO TRANSFERENCIA SPEI | pago',
+      numeroAutorizacion: '6976118', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Santander' });
+
+    expect(lineasFinal[0].capa).toBe('1b');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-santander-044514']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('ABONO TRANSFERENCIA ENLACE: numeroAutorizacion de Numo no reconstruible desde el PDF, pero SI entra al fallback (Capa 1f)', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 4127.62, retiro: null,
+      concepto: 'FOLIO:5958470 | ABONO TRANSFERENCIA ENLACE 67542',
+      numeroAutorizacion: '5958470',
+      referenciaNumerica: null,
+    });
+    const cand = fakeCand({
+      _id: 'mov-santander-044513', banco: 'Santander', folio: '044513', deposito: 4127.62, retiro: null,
+      concepto: 'ABONO TRANSFERENCIA ENLACE | 67542',
+      numeroAutorizacion: '2959584709', referenciaNumerica: null,
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'Santander' });
+
+    expect(lineasFinal[0].capa).toBe('1f');
+    expect(lineasFinal[0].movementIds).toEqual(['mov-santander-044513']);
+    expect(resumen.falta).toBe(0);
+  });
+
+  test('control negativo: la excepción ENLACE no se filtra a otros bancos', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 4127.62, retiro: null,
+      concepto: 'ABONO TRANSFERENCIA ENLACE 67542',
+      numeroAutorizacion: '5958470',
+      referenciaNumerica: null,
+    });
+    const cand = fakeCand({
+      _id: 'mov-bbva-control-enlace', banco: 'BBVA', folio: '044513', deposito: 4127.62, retiro: null,
+      numeroAutorizacion: '2959584709',
+    });
+
+    const { lineasFinal, resumen } = matchear([linea], [cand], { banco: 'BBVA' });
+
+    expect(lineasFinal[0].resultado).toBe('falta');
+    expect(resumen.falta).toBe(1);
+  });
+});
+
 describe('Capa 1f — separación de bucket por día / tipo / monto, y folio no numérico', () => {
   test('mismo monto, día distinto: Capa 1f NO los agrupa (día calendario exacto), pero Capa 1h los rescata (1 día, dentro de CROSS_DATE_WINDOW_DIAS, sin referencia real de ningún lado)', () => {
     const linea = fakeLinea({
@@ -458,6 +610,76 @@ describe('Capa 1f — no interfiere con el cascade normal (regresión)', () => {
 // 1c los deja a todos 'ambiguo' porque matchea por referencia+monto sin
 // ventana de fecha, y Capa 1f no los rescata porque agrupa por DÍA calendario).
 // Datos SINTÉTICOS: empresa y folios ficticios, no el caso real diagnosticado.
+// Bug real confirmado 2026-12 (Conciliación-No-Matcheados, auditoría Banamex): el bloque
+// "sobra" marcaba 'sobra' INCONDICIONALMENTE a todo candidato sin reclamar dentro del mes
+// exacto, sin mirar si YA estaba resuelto por la corrida de OTRO mes (vecino, vía Capa 1h).
+// Caso real: 22 folios Banamex con fecha 31/10 (SPEI de fin de semana que Banamex liquida y
+// reimprime en el PDF como "03 NOV") quedaron bien 'conciliado' por la corrida de noviembre —
+// y la corrida de octubre, ejecutada después, les pisó el estado a 'sobra' porque sus propias
+// líneas (el PDF de octubre) nunca los mencionan. Fix: el bloque "sobra" ahora respeta
+// cualquier `cand.conciliacionReal.estado` ya resuelto (conciliado/registrado/diferencia/
+// ambiguo) dejado por OTRA corrida, y no lo agrega a `movUpdates` (así que
+// conciliacion-real.service.js no lo persiste ni lo toca).
+describe('Bloque "sobra" — no sobreescribe un estado ya resuelto por la corrida de OTRO mes (bug real Banamex 31-oct/03-nov)', () => {
+  test('candidato ya "conciliado" por la corrida del mes vecino: la corrida actual no lo reclama y lo deja intacto, no lo pisa a "sobra"', () => {
+    const candResueltoPorNoviembre = fakeCand({
+      _id: 'mov-31-oct',
+      folio: '056211',
+      fecha: new Date('2026-10-31T20:00:00.000Z'), // dentro del rango exacto de octubre
+      conciliacionReal: {
+        estado: 'conciliado', conciliado: true, conciliadoEn: new Date(), runId: 'run-noviembre', capa: '1f', diferencia: 0, lineaIdx: [3],
+      },
+    });
+
+    // El PDF de octubre no trae ninguna línea para este movimiento (su contraparte real
+    // está en el PDF de noviembre) — lineas vacío reproduce eso fielmente. rangoMes debe
+    // ser el de OCTUBRE (la corrida que corre después y no debe pisarlo).
+    const { resumen, sobraIds, movUpdates } = matchear([], [candResueltoPorNoviembre], {
+      rangoMes: RANGO_OCTUBRE, banco: 'Banamex', runId: 'run-octubre',
+    });
+
+    expect(resumen.sobra).toBe(0);
+    expect(sobraIds).not.toContain('mov-31-oct');
+    expect(movUpdates.has('mov-31-oct')).toBe(false); // sin entrada: el servicio no lo toca al persistir
+  });
+
+  test('mismo caso con estado previo "registrado" o "diferencia": también se preserva (no solo "conciliado")', () => {
+    for (const estadoPrevio of ['registrado', 'diferencia', 'ambiguo']) {
+      const cand = fakeCand({
+        _id: `mov-${estadoPrevio}`,
+        folio: '056212',
+        fecha: new Date('2026-10-31T20:00:00.000Z'),
+        conciliacionReal: { estado: estadoPrevio, conciliado: false, conciliadoEn: null, runId: 'run-noviembre', capa: null, diferencia: null, lineaIdx: [] },
+      });
+
+      const { resumen, movUpdates } = matchear([], [cand], {
+        rangoMes: RANGO_OCTUBRE, banco: 'Banamex', runId: 'run-octubre',
+      });
+
+      expect(resumen.sobra).toBe(0);
+      expect(movUpdates.has(`mov-${estadoPrevio}`)).toBe(false);
+    }
+  });
+
+  test('regresión: candidato genuinamente huérfano (sin estado previo, o ya "sobra"/"falta") sigue marcándose "sobra" normalmente', () => {
+    const huerfanoSinHistorial = fakeCand({ _id: 'mov-huerfano-1', folio: '000099' });
+    const huerfanoYaSobra = fakeCand({
+      _id: 'mov-huerfano-2',
+      folio: '000098',
+      conciliacionReal: {
+        estado: 'sobra', conciliado: false, conciliadoEn: null, runId: 'run-anterior', capa: null, diferencia: null, lineaIdx: [],
+      },
+    });
+
+    const { resumen, sobraIds, movUpdates } = matchear([], [huerfanoSinHistorial, huerfanoYaSobra]);
+
+    expect(resumen.sobra).toBe(2);
+    expect(sobraIds).toEqual(expect.arrayContaining(['mov-huerfano-1', 'mov-huerfano-2']));
+    expect(movUpdates.get('mov-huerfano-1').estado).toBe('sobra');
+    expect(movUpdates.get('mov-huerfano-2').estado).toBe('sobra');
+  });
+});
+
 describe('Capa 1g — fallback "referencia numérica recurrente"', () => {
   test('2 líneas : 2 candidatos, misma referencia+tipo+monto, fechas distintas: empareja posicional por fecha ascendente', () => {
     const linea0 = fakeLinea({
@@ -877,6 +1099,54 @@ describe('Capa 1h — fallback final "depósito en efectivo sin referencia real"
     expect(resumen.falta).toBe(n);
     expect(resumen.conciliado).toBe(0);
   });
+
+  // FIX "hueco de frontera de mes" (confirmado con 5 casos reales Banamex
+  // nov-2026, gap real de 3 días): antes, el pool de esta capa se acotaba al
+  // mes exacto de la corrida (`sobraCandidatos`) -- un candidato de la
+  // ventana ampliada ±7d (ej. fin del mes anterior) nunca entraba al pool de
+  // NINGUNA corrida mensual, aunque el dato existiera de los 2 lados.
+  test('REGRESIÓN fix hueco de frontera de mes: candidato fuera del mes exacto (ventana ampliada ±7d) SÍ resuelve por Capa 1h, sin contarse en resumen.sobra', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 1200, retiro: null, fecha: new Date('2026-11-03T12:00:00.000Z'),
+      concepto: 'DEPOSITO EN EFECTIVO | Ref. 150002', referenciaNumerica: '150002',
+    });
+    // Candidato con fecha en el mes ANTERIOR (fuera de RANGO_MES, pero dentro
+    // de CROSS_DATE_WINDOW_DIAS=7 de su frontera).
+    const cand = fakeCand({
+      _id: 'mov-dep-frontera-mes', folio: '000002', deposito: 1200, retiro: null,
+      concepto: 'DEPOSITO EN EFECTIVO SUC 60', referenciaNumerica: null,
+      fecha: new Date('2026-10-31T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 1200, erpLinks: [{ folioFiscal: 'FAC-DEP-FRONTERA' }],
+    });
+
+    const { lineasFinal, resumen, movUpdates } = matchear([linea], [cand]);
+
+    expect(lineasFinal[0].resultado).toBe('conciliado');
+    expect(lineasFinal[0].capa).toBe('1h');
+    // `resumen.sobra` NO se cuenta: el candidato nunca perteneció al "sobra"
+    // de ESTA corrida (es de otro mes) -- decrementarlo igual lo dejaría
+    // negativo/incorrecto.
+    expect(resumen).toMatchObject({ conciliado: 1, falta: 0, sobra: 0 });
+    expect(movUpdates.get('mov-dep-frontera-mes')).toMatchObject({ estado: 'conciliado', capa: '1h' });
+  });
+
+  test('regresión (no romper el acotado existente): candidato fuera del mes exacto que NO matchea ninguna línea no se le asigna ningún estado ni se cuenta en sobra', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 999, retiro: null, fecha: new Date('2026-11-03T12:00:00.000Z'),
+      concepto: 'DEPOSITO EN EFECTIVO | Ref. 150003', referenciaNumerica: '150003',
+    });
+    const candFueraDeMesSinMatch = fakeCand({
+      _id: 'mov-dep-otro-mes-sin-match', folio: '000003', deposito: 555, retiro: null, // monto distinto: no matchea
+      concepto: 'DEPOSITO EN EFECTIVO SUC 70', referenciaNumerica: null,
+      fecha: new Date('2026-10-30T12:00:00.000Z'),
+    });
+
+    const { resumen, movUpdates } = matchear([linea], [candFueraDeMesSinMatch]);
+
+    expect(resumen.falta).toBe(1);
+    expect(resumen.sobra).toBe(0);
+    expect(movUpdates.has('mov-dep-otro-mes-sin-match')).toBe(false);
+  });
 });
 
 // Capa 1i (ver comentario de cabecera de _aplicarFallbackPorNombreOrdenante,
@@ -997,6 +1267,82 @@ describe('Capa 1i — fallback final "nombre del ordenante" (abonos interbancari
     expect(resumen.falta).toBe(1);
     expect(movUpdates.get('mov-ordenante-ambiguo-a')).toMatchObject({ estado: 'sobra' });
     expect(movUpdates.get('mov-ordenante-ambiguo-b')).toMatchObject({ estado: 'sobra' });
+  });
+
+  // FIX "candidato con 2 campos a la vez" (confirmado con 2 casos reales
+  // Banamex nov-2026, tras ampliar Capa 1h): el concepto síntético de Numo
+  // puede traer "Nombre del Emisor" Y "Referencia alfanumérica" a la vez, con
+  // textos DISTINTOS -- la línea del banco puede coincidir con cualquiera de
+  // los 2, no solo con el preferido ("Nombre del Emisor"). Strings EXACTOS de
+  // producción (no sintéticos), ver memoria Engram del diagnóstico.
+  test('REGRESIÓN real (MEZCAL BENEVA): la línea coincide con "Referencia alfanumérica", el candidato también trae "Nombre del Emisor" distinto -- igual resuelve', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 8868.34, retiro: null, fecha: new Date('2026-11-23T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE MEZCAL BENEVA | SA DE CV SU REF.0000222697 | PAGO BENEVA | CAJA 0062 AUT 00000000',
+      referenciaNumerica: '222697',
+    });
+    const cand = fakeCand({
+      _id: 'mov-mezcal-beneva', folio: '059999', banco: 'Banamex', deposito: 8868.34, retiro: null,
+      concepto: 'Abono Interbancario | Sucursal: 870 | Referencia Numérica: 1 | Referencia alfanumérica: PAGO BENEVA | Nombre del Emisor: MEZCAL BENEVA SA DE CV',
+      referenciaNumerica: '1',
+      fecha: new Date('2026-11-23T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 8868.34, erpLinks: [{ folioFiscal: 'FAC-1I-MEZCAL' }],
+    });
+
+    const { lineasFinal, resumen, movUpdates } = matchear([linea], [cand], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].resultado).toBe('conciliado');
+    expect(lineasFinal[0].capa).toBe('1i');
+    expect(resumen).toMatchObject({ conciliado: 1, falta: 0, sobra: 0 });
+    expect(movUpdates.get('mov-mezcal-beneva')).toMatchObject({ estado: 'conciliado', capa: '1i' });
+  });
+
+  test('REGRESIÓN real (VICTOR MANUEL,HERNANDEZ/SANTIA): mismo caso, con los 2 campos en el orden inverso en el concepto', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 5995.50, retiro: null, fecha: new Date('2026-11-20T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE VICTOR | MANUEL,HERNANDEZ/SANTIA SU | REF.0000830263 CCO011113663 | CAJA 0062 AUT 00000000',
+      referenciaNumerica: '830263',
+    });
+    const cand = fakeCand({
+      _id: 'mov-victor-manuel', folio: '059998', banco: 'Banamex', deposito: 5995.50, retiro: null,
+      concepto: 'Abono Interbancario | Sucursal: 519 | Referencia Numérica: 3919 | Referencia alfanumérica: CCO011113663 | Nombre del Emisor: VICTOR MANUEL,HERNANDEZ/SANTIA',
+      referenciaNumerica: '3919',
+      fecha: new Date('2026-11-20T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 5995.50, erpLinks: [{ folioFiscal: 'FAC-1I-VICTOR' }],
+    });
+
+    const { lineasFinal, resumen, movUpdates } = matchear([linea], [cand], { banco: 'Banamex' });
+
+    expect(lineasFinal[0].resultado).toBe('conciliado');
+    expect(lineasFinal[0].capa).toBe('1i');
+    expect(resumen).toMatchObject({ conciliado: 1, falta: 0, sobra: 0 });
+    expect(movUpdates.get('mov-victor-manuel')).toMatchObject({ estado: 'conciliado', capa: '1i' });
+  });
+
+  test('guard anti-doble-consumo: un candidato cuyos 2 nombres (emisor/refAlfa) matchean 2 líneas DISTINTAS -- solo resuelve la primera, la 2da queda sin candidato (nunca 2 líneas comparten 1 candidato)', () => {
+    const lineaA = fakeLinea({
+      idx: 0, deposito: 300, retiro: null, fecha: new Date('2026-11-18T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE | ALFA SU | REF.0000001111 ALFA NOMBRE | CAJA 0001 AUT 00000000',
+      referenciaNumerica: '1111',
+    });
+    const lineaB = fakeLinea({
+      idx: 1, deposito: 300, retiro: null, fecha: new Date('2026-11-18T12:00:00.000Z'),
+      concepto: 'PAGO RECIBIDO DE | BETA SU | REF.0000002222 ALFA REFALFA | CAJA 0001 AUT 00000000',
+      referenciaNumerica: '2222',
+    });
+    const cand = fakeCand({
+      _id: 'mov-doble-clave', folio: '059997', banco: 'Banamex', deposito: 300, retiro: null,
+      concepto: 'Abono Interbancario | Referencia alfanumérica: ALFA REFALFA | Nombre del Emisor: ALFA NOMBRE',
+      referenciaNumerica: null,
+      fecha: new Date('2026-11-18T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 300, erpLinks: [{ folioFiscal: 'FAC-1I-DOBLE' }],
+    });
+
+    const { lineasFinal, resumen } = matchear([lineaA, lineaB], [cand], { banco: 'Banamex' });
+
+    const resueltas = lineasFinal.filter((l) => l.resultado !== 'falta');
+    expect(resueltas).toHaveLength(1); // el candidato solo puede resolver UNA línea, no las 2
+    expect(resumen.falta).toBe(1);
   });
 });
 

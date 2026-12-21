@@ -4982,6 +4982,8 @@ async function exportContpaqXlsx(id, overrides = {}) {
         cobrosSinFacturaPorCentro.get(clave).push(Number(m.debe));
       }
       const retirosPorCentro = new Map(); // clave → { monto, montoRetd } (para emparejar con mov.centroCosto)
+      const retirosInformativos = [];      // RETIRO* que ya no restan → Desglose Consolidado
+      poliza._retirosInformativos = retirosInformativos;
       for (const [claveCentro, serieAlmacen] of serieDeClave) {
         let salidas = [];
         try {
@@ -4995,12 +4997,27 @@ async function exportContpaqXlsx(id, overrides = {}) {
           logger.warn(`[exportContpaqXlsx] /desgloses-salidas/caja falló para ${serieAlmacen} ${fechaYMD}: ${e.message}`);
           continue;
         }
-        const retiroEfectivo = salidas
-          .filter(s => {
-            const nombre = (s.tipoMovimiento?.nombre || '').trim().toUpperCase();
-            return nombre.startsWith('RETIRO') && nombre !== RETIRO_EXCLUIDO_DOBLE_CONTEO && !_esRetiroNoRestable(s);
-          })
-          .reduce((sum, s) => sum + (Number(s.montoRetirado) || 0), 0);
+        // 2026-12-21 (decisión del usuario, igual que la ficha de efectivo desde
+        // el 26-nov/17-dic): los RETIRO* de caja YA NO se restan — RETIRO DE
+        // EFECTIVO (RETEF), RETIRO POR TRASLADO AL BANCO (RTB), faltante (RPF)…
+        // Solo informativos en el Desglose Consolidado. Caso real CEDIS 17-dic:
+        // RTB $940,695.50 (el efectivo que CEDIS lleva al banco; las demás
+        // sucursales lo hacen con "Salida por Transferencia", que nunca restó)
+        // + RETEF $15,000 + RPF $1.89 dejaban el consolidado en −$533,913.45.
+        // Mismo motivo que el RDPE del 20-nov (Ferrocarril 18-nov −$35,420.28).
+        // Sigue restando solo el RETD que devuelve un "Cobro sin factura" (abajo).
+        const retiroEfectivo = 0;
+        const informativos = new Map();
+        for (const s of salidas) {
+          const nombre = (s.tipoMovimiento?.nombre || '').trim().toUpperCase();
+          if (!nombre.startsWith('RETIRO') || nombre === RETIRO_EXCLUIDO_DOBLE_CONTEO || _esRetiroNoRestable(s)) continue;
+          const etiqueta = [s.tipoMovimiento?.abreviatura, s.tipoMovimiento?.nombre].filter(Boolean).join(' ').trim();
+          const monto = Number(s.montoRetirado) || 0;
+          if (monto > 0) informativos.set(etiqueta, Math.round(((informativos.get(etiqueta) ?? 0) + monto) * 100) / 100);
+        }
+        for (const [etiqueta, monto] of informativos) {
+          retirosInformativos.push({ centroCosto: claveCentro, etiqueta, monto });
+        }
         const cobrosSinFacturaDisponibles = [...(cobrosSinFacturaPorCentro.get(claveCentro) ?? [])];
         let retiroRetd = 0;
         for (const s of salidas) {
@@ -5736,6 +5753,18 @@ function _construirWorkbookPoliza(poliza, bloques, fechaFinal, nombresClientes, 
 
     for (const uuid of uuidsOrdenados) {
       sheet.addRow(['AD', uuid]);
+    }
+  }
+
+  // Retiros de caja que ya no se restan del consolidado de Efectivo (2026-12-21,
+  // ver `retirosInformativos` en exportContpaqXlsx): solo informativos.
+  if (incluirMostrador) {
+    for (const r of poliza._retirosInformativos ?? []) {
+      desgloseConsolidado.push({
+        cuenta: null, centroCosto: r.centroCosto ?? '', tipo: 'Salida de caja', transferencia: 'No',
+        formaPago: 'RETIROS DE CAJA (INFORMATIVO)', cfdiSerie: '', cliente: '',
+        monto: r.monto, nota: `${r.etiqueta} — informativo, no se resta del efectivo`,
+      });
     }
   }
 

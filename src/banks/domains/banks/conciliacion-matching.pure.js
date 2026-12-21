@@ -553,6 +553,26 @@ function _candidatoSinReferenciaReal(cand) {
   return !cand.referenciaNumerica || cand.referenciaNumerica === '0';
 }
 
+// Disponibilidad AMPLIADA para Capa 1h (fix del "hueco de frontera de mes",
+// confirmado con 5 casos reales Banamex nov-2026: Numo registra el depósito
+// el último día de un mes, el banco lo refleja 0-7 días después ya en el mes
+// siguiente). Antes, el pool de Capa 1h se acotaba a `sobraCandidatos` (mes
+// exacto de ESTA corrida) -- un candidato así nunca entraba al pool de
+// NINGUNA corrida (ni la del mes de Numo, donde el banco todavía no lo tenía;
+// ni la del mes del banco, donde el candidato ya había quedado fuera del
+// filtro de mes exacto), aunque el dato existiera de los 2 lados. Un
+// candidato está disponible para Capa 1h si: (a) nunca fue tocado por las
+// Capas 1a-1g (no está en `movUpdates` -- pertenece a la ventana ampliada
+// ±7d de `candidatos`, fuera del mes exacto de esta corrida), o (b) sí está
+// pero sigue 'sobra' (dentro del mes exacto, sin reclamar todavía). Mismo
+// criterio que YA aplican Capa 1f/1g más abajo (reciben `candidatos`
+// completo, no uno acotado a "sobra") -- Capa 1h queda consistente con ese
+// precedente ya establecido en este mismo archivo.
+function _disponibleParaCapa1h(cand, movUpdates) {
+  const prev = movUpdates.get(String(cand._id));
+  return !prev || prev.estado === 'sobra';
+}
+
 // ── Capa 1h (fallback final "depósito en efectivo sin referencia real") ─────
 //
 // Diagnóstico real confirmado contra Mongo real (Banamex, octubre 2026): TODAS
@@ -565,13 +585,21 @@ function _candidatoSinReferenciaReal(cand) {
 // confirmada es 7 días, la MISMA que conciliacion-real.service.js ya usa para
 // ampliar la query de Mongo -- CROSS_DATE_WINDOW_MS/CROSS_DATE_WINDOW_DIAS).
 //
-// Causa raíz (por qué ni 1f ni 1g rescatan este caso): la query a Mongo SÍ
-// trae candidatos con ±7 días de margen (rangoAmpliado), pero calcularMatching
-// vuelve a acotar esos candidatos al MES EXACTO antes de agruparlos (ver
-// comentario de "Sobra" en calcularMatching), y Capa 1f agrupa por DÍA
+// Causa raíz (por qué ni 1f ni 1g rescatan este caso): Capa 1f agrupa por DÍA
 // calendario exacto (cero tolerancia) -- un depósito con 1-2 días de
 // diferencia nunca cae en el mismo bucket que 1f arma. Capa 1g tampoco aplica
 // porque exige referencia compartida, y estos depósitos no tienen ninguna.
+//
+// FIX "hueco de frontera de mes" (confirmado con 5 casos reales Banamex
+// nov-2026, gap real de 3 días cruzando de fin de mes a inicio del siguiente):
+// la query a Mongo SÍ trae candidatos con ±7 días de margen (rangoAmpliado),
+// pero el pool de ESTA capa se acotaba al MES EXACTO de la corrida (via
+// `sobraCandidatos`, ver comentario de "Sobra" en calcularMatching) -- un
+// candidato fuera de esa ventana nunca entraba al pool de ninguna corrida.
+// Resuelto: el caller ahora pasa `candidatos` completo filtrado por
+// `_disponibleParaCapa1h` en vez de `sobraCandidatos` acotado -- ver ese
+// helper para el detalle. El agrupamiento/tolerancia de esta función no
+// cambia, solo el universo de candidatos que recibe.
 //
 // Asimetría de elegibilidad (IMPORTANTE, confirmado contra datos reales antes
 // de asumir una regla simétrica): el lado LÍNEA (banco) sí trae conceptos tipo
@@ -667,9 +695,15 @@ function _aplicarFallbackDepositoEfectivoSinReferencia({
     for (const { linea: entrada, cand } of pares) {
       const { pos, linea } = entrada;
       const candId = String(cand._id);
+      // Fix "hueco de frontera de mes": un candidato de la ventana ampliada
+      // (fuera del mes exacto de esta corrida) nunca se contó en
+      // `resumen.sobra` -- solo descontar acá si SÍ estaba contado (estado
+      // 'sobra' ya seteado antes de esta capa), para no dejar el contador
+      // en negativo/incorrecto.
+      const eraSobraDeEsteMes = movUpdates.get(candId)?.estado === 'sobra';
       const { resultado, conciliado, diferencia } = _clasificarCandidato(cand);
       resumen.falta--;
-      resumen.sobra--;
+      if (eraSobraDeEsteMes) resumen.sobra--;
       resumen[resultado]++;
       lineasFinal[pos] = _snapshotLinea(linea, resultado, [cand._id], MATCH_LAYER.DEPOSITO_SIN_REFERENCIA, diferencia);
       movUpdates.set(candId, {
@@ -988,8 +1022,18 @@ function calcularMatching({
   // 'falta'/'sobra' restantes por (tipo, monto) exacto + fecha más cercana
   // dentro de CROSS_DATE_WINDOW_DIAS. Los candidatos que resuelve se sacan de
   // `sobraIds` (ya quedaron con su propio estado/capa en movUpdates).
+  //
+  // FIX "hueco de frontera de mes": el pool ya NO se acota a `sobraCandidatos`
+  // (mes exacto) -- se amplía a TODO `candidatos` (incluye la ventana ±7d)
+  // filtrado por `_disponibleParaCapa1h`, mismo precedente que ya usan Capa
+  // 1f/1g más arriba (reciben `candidatos` completo). `sobraIds`/
+  // `resumen.sobra` (acotados al mes exacto a propósito, para no duplicar el
+  // mismo pendiente en 2 corridas de meses distintos) NO cambian su cómputo —
+  // la función descuenta `resumen.sobra` solo cuando corresponde (ver su
+  // comentario interno).
+  const candidatosDisponiblesCapa1h = candidatos.filter((cand) => _disponibleParaCapa1h(cand, movUpdates));
   const consumidosPorCapa1h = _aplicarFallbackDepositoEfectivoSinReferencia({
-    lineasProcesadas, lineasFinal, sobraCandidatos, movUpdates, resumen, runId, now,
+    lineasProcesadas, lineasFinal, sobraCandidatos: candidatosDisponiblesCapa1h, movUpdates, resumen, runId, now,
   });
   if (consumidosPorCapa1h.size > 0) {
     sobraIds = sobraIds.filter((id) => !consumidosPorCapa1h.has(String(id)));

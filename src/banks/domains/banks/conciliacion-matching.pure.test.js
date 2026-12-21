@@ -877,6 +877,54 @@ describe('Capa 1h — fallback final "depósito en efectivo sin referencia real"
     expect(resumen.falta).toBe(n);
     expect(resumen.conciliado).toBe(0);
   });
+
+  // FIX "hueco de frontera de mes" (confirmado con 5 casos reales Banamex
+  // nov-2026, gap real de 3 días): antes, el pool de esta capa se acotaba al
+  // mes exacto de la corrida (`sobraCandidatos`) -- un candidato de la
+  // ventana ampliada ±7d (ej. fin del mes anterior) nunca entraba al pool de
+  // NINGUNA corrida mensual, aunque el dato existiera de los 2 lados.
+  test('REGRESIÓN fix hueco de frontera de mes: candidato fuera del mes exacto (ventana ampliada ±7d) SÍ resuelve por Capa 1h, sin contarse en resumen.sobra', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 1200, retiro: null, fecha: new Date('2026-11-03T12:00:00.000Z'),
+      concepto: 'DEPOSITO EN EFECTIVO | Ref. 150002', referenciaNumerica: '150002',
+    });
+    // Candidato con fecha en el mes ANTERIOR (fuera de RANGO_MES, pero dentro
+    // de CROSS_DATE_WINDOW_DIAS=7 de su frontera).
+    const cand = fakeCand({
+      _id: 'mov-dep-frontera-mes', folio: '000002', deposito: 1200, retiro: null,
+      concepto: 'DEPOSITO EN EFECTIVO SUC 60', referenciaNumerica: null,
+      fecha: new Date('2026-10-31T12:00:00.000Z'),
+      status: 'identificado', saldoErp: 1200, erpLinks: [{ folioFiscal: 'FAC-DEP-FRONTERA' }],
+    });
+
+    const { lineasFinal, resumen, movUpdates } = matchear([linea], [cand]);
+
+    expect(lineasFinal[0].resultado).toBe('conciliado');
+    expect(lineasFinal[0].capa).toBe('1h');
+    // `resumen.sobra` NO se cuenta: el candidato nunca perteneció al "sobra"
+    // de ESTA corrida (es de otro mes) -- decrementarlo igual lo dejaría
+    // negativo/incorrecto.
+    expect(resumen).toMatchObject({ conciliado: 1, falta: 0, sobra: 0 });
+    expect(movUpdates.get('mov-dep-frontera-mes')).toMatchObject({ estado: 'conciliado', capa: '1h' });
+  });
+
+  test('regresión (no romper el acotado existente): candidato fuera del mes exacto que NO matchea ninguna línea no se le asigna ningún estado ni se cuenta en sobra', () => {
+    const linea = fakeLinea({
+      idx: 0, deposito: 999, retiro: null, fecha: new Date('2026-11-03T12:00:00.000Z'),
+      concepto: 'DEPOSITO EN EFECTIVO | Ref. 150003', referenciaNumerica: '150003',
+    });
+    const candFueraDeMesSinMatch = fakeCand({
+      _id: 'mov-dep-otro-mes-sin-match', folio: '000003', deposito: 555, retiro: null, // monto distinto: no matchea
+      concepto: 'DEPOSITO EN EFECTIVO SUC 70', referenciaNumerica: null,
+      fecha: new Date('2026-10-30T12:00:00.000Z'),
+    });
+
+    const { resumen, movUpdates } = matchear([linea], [candFueraDeMesSinMatch]);
+
+    expect(resumen.falta).toBe(1);
+    expect(resumen.sobra).toBe(0);
+    expect(movUpdates.has('mov-dep-otro-mes-sin-match')).toBe(false);
+  });
 });
 
 // Capa 1i (ver comentario de cabecera de _aplicarFallbackPorNombreOrdenante,

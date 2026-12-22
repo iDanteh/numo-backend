@@ -272,6 +272,8 @@ const PERMISSIONS = Object.freeze({
   // Fuera de plazo (2026-12-17, pedido del usuario): ver la sección "Fuera de plazo" y autorizar (desbloquear)
   // las ventas retiradas que vencieron el periodo de Alertas de efectivo. También solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_FUERA_PLAZO: 'reportes:fichas-efectivo:fuera-plazo',
+  // Mover ventas de categoría en la ficha (2026-12-22, pedido del usuario): solo lo asigna el administrador.
+  REPORTES_FICHAS_EFECTIVO_MOVER: 'reportes:fichas-efectivo:mover',
   // Depósitos de cada ficha (2026-12-18, pedido del usuario): pestaña "Depósitos" con las fichas que tienen
   // movimientos de Bancos relacionados (folio en el campo Ficha o ligados) y cuánto cubren. Solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_DEPOSITOS: 'reportes:fichas-efectivo:depositos',

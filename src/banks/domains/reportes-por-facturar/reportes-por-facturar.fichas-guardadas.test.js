@@ -6,7 +6,7 @@ jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn(), create: jest.fn(), 
 jest.mock('./VentaQuitadaFicha.model', () => ({ find: jest.fn(() => ({ lean: async () => [], sort: () => ({ lean: async () => [] }) })), insertMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({})), deleteMany: jest.fn(async () => ({})) }));
 jest.mock('../../shared/models/Counter', () => ({ nextSeq: jest.fn(async () => ({ seq: 1 })) }));
 jest.mock('../users/permisos-solo-admin', () => ({ esAdmin: jest.fn() }));
-jest.mock('./reportes-por-facturar.fichas', () => ({ calcularFicha: jest.fn(), listarBancos: jest.fn(), ENTRADAS: ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectivo', 'abonosEfectivo', 'miscelaneaEfectivo', 'cobroOtraSucursal', 'ventaAgregada'] }));
+jest.mock('./reportes-por-facturar.fichas', () => ({ calcularFicha: jest.fn(), listarBancos: jest.fn(), ENTRADAS: ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectivo', 'abonosEfectivo', 'miscelaneaEfectivo', 'cobroOtraSucursal', 'ventaAgregada'], CATEGORIAS_MOVIBLES: ['efectivoFacturado', 'consignacionFacturada', 'cobranzaEfectivo', 'abonosEfectivo', 'miscelaneaEfectivo', 'cobroOtraSucursal'] }));
 jest.mock('./reportes-por-facturar.fichas-alertas', () => ({ obtenerConfig: jest.fn(async () => ({ diasAgregar: 0, correos: [] })), diaMinimoAgregar: jest.fn(() => null), notificarAjustes: jest.fn(async () => false), notificarCancelacion: jest.fn(async () => false) }));
 
 const FichaEfectivo = require('./FichaEfectivo.model');
@@ -137,7 +137,7 @@ test('actualizar: solo admin, recalcula con el mismo folio y guarda quién y el 
   fichas.calcularFicha.mockResolvedValue(fichaCalc({ yaEnFicha: [{ caja: 'C0|2026-10-31', folio: 12010, id: 'x' }] }));
   FichaEfectivo.findOneAndUpdate.mockImplementation((f, u) => lean({ ...actual, ...u.$set, actualizaciones: [u.$push.actualizaciones] }));
   const r = await svc.actualizar({ rfc: 'R', id: 'x' }, { dbId: '7', nombre: 'Lenin' });
-  expect(fichas.calcularFicha).toHaveBeenCalledWith({ rfc: 'R', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', ajustes: { fichaId: 'x' } });
+  expect(fichas.calcularFicha).toHaveBeenCalledWith({ rfc: 'R', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', ajustes: { fichaId: 'x', movidas: [] } });
   expect(r).toMatchObject({ folio: 12010, id: 'x', actualizadaPor: { id: '7', nombre: 'Lenin' }, totales: { totalEntregar: 1520.39 }, cajas: ['C0|2026-10-31'] });
   expect(r.actualizaciones[0]).toMatchObject({ por: { nombre: 'Lenin' }, totalAntes: 1000, totalDespues: 1520.39 });
 });
@@ -181,5 +181,30 @@ describe('guardar con el cálculo ya hecho', () => {
     FichaEfectivo.create.mockImplementation(async d => ({ ...d, _id: 'n', toObject() { return d; } }));
     await svc.guardar({ rfc: 'R', centroCostoId: 3, fechaInicio: '2026-10-31', fechaFin: '2026-10-31', calculoId: 'viejo' }, { dbId: '7' });
     expect(fichas.calcularFicha).toHaveBeenCalled();
+  });
+});
+
+describe('mover ventas de categoría (2026-12-22)', () => {
+  const q = { serie: 'C0', dia: '2026-10-31', concepto: 'consignacionFacturada', remision: 'C0-2', cobro: 'ABO-1', a: 'efectivoFacturado' };
+
+  test('pide motivo y una categoría válida y distinta', async () => {
+    await expect(svc.guardar({ ...base, mover: [q] }, {})).rejects.toThrow(/por qué se mueven/);
+    await expect(svc.guardar({ ...base, mover: [{ ...q, a: 'totalEntregar' }], motivoMover: 'motivo' }, {})).rejects.toThrow(/categoría/);
+    await expect(svc.guardar({ ...base, mover: [{ ...q, a: q.concepto }], motivoMover: 'motivo' }, {})).rejects.toThrow(/categoría/);
+    expect(FichaEfectivo.create).not.toHaveBeenCalled();
+  });
+
+  test('guarda lo movido con quién lo movió y no manda correo de retirar / agregar', async () => {
+    fichas.calcularFicha.mockResolvedValue(fichaCalc({ _ajustes: { quitados: [], agregados: [], movidas: [{ remision: 'C0-2' }] } }));
+    const r = await svc.guardar({ ...base, mover: [q], motivoMover: 'factura individual' }, { dbId: '5', nombre: 'Ana' });
+    expect(fichas.calcularFicha.mock.calls[0][0].ajustes).toMatchObject({ mover: [q], motivoMover: 'factura individual', movidoPor: { id: '5', nombre: 'Ana' } });
+    expect(r.movidas).toEqual([{ remision: 'C0-2' }]);
+    expect(require('./reportes-por-facturar.fichas-alertas').notificarAjustes).not.toHaveBeenCalled();
+  });
+
+  test('Bancos y pólizas siguen viendo la categoría original', () => {
+    const r = svc.ventasDeposito([{ concepto: 'efectivoFacturado', conceptoMovidoDe: 'consignacionFacturada', importe: 10 }], 10);
+    expect(r.ventas[0].concepto).toBe('consignacionFacturada');
+    expect(r.cuadra).toBe(true);
   });
 });

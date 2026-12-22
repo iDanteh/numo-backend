@@ -406,7 +406,7 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
       const i = info.get(_claveRem(p.remision));
       if (!i?.nombreTipoMovimiento) return false;
       if (_esConsignacion(i)) return !p.facturada;
-      return !(p.facturada && _esPpd(i));
+      return !(p.facturada && (_esPpd(i) || _esContraEntrega(i)));
     }).map(p => _claveRem(p.remision)));
     if (conSaldo.size) {
       // 2026-12-17: no se vuelve a pedir si la memoria ya trae el movimiento de cada cobro,
@@ -765,7 +765,7 @@ async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, infor
     const extras = _ajustarRenglon(d, cuenta?.abonos, { montos, hasta: timbrado.get(d.factura), cuentas, sinUbicar });
     if (extras == null) {
       // Kore SÍ respondió pero no trae esa cuenta (2026-12-21, A0-261203440 / cuenta A0-261204214,
-      // pago contra entrega cerrado con RET en vez de BON): volver a generar no lo arregla, así que
+      // pago contra entrega que /cuentas-pendientes omite aunque existe): volver a generar no lo arregla, así que
       // no bloquea guardar la ficha. Si Kore no respondió (sin `cuenta`), sí bloquea.
       (cuenta && cuenta.abonos == null && !cuenta.nombreTipoMovimiento ? sinCuenta : sinMovimientos)
         .push(`${d.remision} ${d.cobro ?? ''} $${_r2(d.importe).toFixed(2)}`.replace(/\s+/g, ' '));
@@ -933,6 +933,7 @@ async function _globalesDelDia(rfc, serie, dia) {
 
 const _claveRem = remision => String(remision ?? '').replace('-', '|');
 const _esConsignacion = i => /CONSIGNACI/i.test(String(i?.nombreTipoMovimiento ?? ''));
+const _esContraEntrega = i => /CONTRA\s*ENTREGA/i.test(String(i?.nombreTipoMovimiento ?? ''));
 const _esPpd = i => String(i?.tipoPago ?? '').toUpperCase().includes('PPD');
 
 function _sumar(montos, detalle, mov) {
@@ -1007,6 +1008,11 @@ function _clasificar({ facturada, cobro, info }) {
     return { concepto: 'efectivoPorFacturar', tipoVenta, saldoDespues: _saldoDespuesDe(info, cobro) };
   }
   if (facturada && _esPpd(info)) return { concepto: 'cobranzaEfectivo', tipoVenta, saldoDespues: null };
+  // Pago contra entrega facturado cobrado como abono (ABO) y no como CCE (2026-12-22, pedido del usuario:
+  // PEDRO JAIME CRUZ, A0-261203562 / A0-261203554, ficha CEDIS 21-dic): Kore bonificó el 4% 11 min después
+  // del cobro y salía en Abonos en efectivo. Igual que un CCE: con global pasa a Consignación facturada
+  // (`_contraEntregaGlobalAConsignacion`), con individual se queda en Efectivo facturado.
+  if (facturada && _esContraEntrega(info)) return { concepto: 'efectivoFacturado', tipoVenta: 'PAGO CONTRA ENTREGA', saldoDespues: null };
   const saldoDespues = _saldoDespuesDe(info, cobro);
   if (saldoDespues != null && saldoDespues >= 0.01) return { concepto: 'abonosEfectivo', tipoVenta, saldoDespues };
   return { concepto: facturada ? 'efectivoFacturado' : 'efectivoPorFacturar', tipoVenta, saldoDespues };
@@ -1207,10 +1213,11 @@ function _juntaPpdACobranza({ filas, detalle }) {
  */
 function _contraEntregaGlobalAConsignacion({ filas, detalle }) {
   for (const d of detalle) {
-    if (d.concepto !== 'efectivoFacturado' || d.esGlobal !== true || !/^CCE-/i.test(String(d.cobro ?? ''))) continue;
+    if (d.concepto !== 'efectivoFacturado' || d.esGlobal !== true 
+      || !(/^CCE-/i.test(String(d.cobro ?? '')) || d.tipoVenta === 'PAGO CONTRA ENTREGA')) continue;
     const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
     if (!f) continue;
-    const imp = Number(d.importe) || 0;
+    const imp = Number(d.facturado ?? d.importe) || 0; // lo que sumó (sin BN)
     f.efectivoFacturado = _r2((f.efectivoFacturado || 0) - imp);
     f.consignacionFacturada = _r2((f.consignacionFacturada || 0) + imp);
     d.concepto = 'consignacionFacturada';

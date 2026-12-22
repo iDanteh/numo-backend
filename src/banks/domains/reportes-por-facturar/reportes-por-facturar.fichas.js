@@ -1218,6 +1218,25 @@ function _contraEntregaGlobalAConsignacion({ filas, detalle }) {
   }
 }
 
+/**
+ * Consignación con factura INDIVIDUAL PUE (contado) → "Efectivo facturado" (2026-12-22, pedido del
+ * usuario: MUNICIPIO VILLA DE TUTUTEPEC, A0-261212408, ficha CEDIS 19-dic). Kore la da como
+ * consignación por la remisión, pero no va en ninguna global: es contado facturado, como las demás
+ * facturas individuales. Con global, PPD o factura que NUMO no conoce (esGlobal null) no cambia.
+ * Solo cambia el renglón; el total a entregar es el mismo.
+ */
+function _consignacionIndividualAEfectivo({ filas, detalle }) {
+  for (const d of detalle) {
+    if (d.concepto !== 'consignacionFacturada' || d.esGlobal !== false || d._facturaPpd) continue;
+    const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
+    if (!f) continue;
+    const imp = Number(d.facturado ?? d.importe) || 0;
+    f.consignacionFacturada = _r2((f.consignacionFacturada || 0) - imp);
+    f.efectivoFacturado = _r2((f.efectivoFacturado || 0) + imp);
+    d.concepto = 'efectivoFacturado';
+  }
+}
+
 function _contadoFacturado({ filas, detalle }) {
   for (const f of filas) f.contadoFacturadoEfectivo = 0;
   for (const d of detalle) {
@@ -1352,6 +1371,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   }));
   _juntaPpdACobranza({ filas, detalle });
   _contraEntregaGlobalAConsignacion({ filas, detalle });
+  _consignacionIndividualAEfectivo({ filas, detalle });
   _contadoFacturado({ filas, detalle });
   const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
   _ordenarDetalle(detalle);
@@ -1547,4 +1567,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

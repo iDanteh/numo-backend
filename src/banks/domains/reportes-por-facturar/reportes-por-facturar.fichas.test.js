@@ -683,3 +683,17 @@ test('_aplicarAjustes: Recibí efectivo resta la cobranza retirada y suma la agr
   expect(detalle[0].recibi).toBeUndefined();
   expect(detalle[1]).toMatchObject({ concepto: 'ventaAgregada', recibi: 'recibidoCobranza', importe: 500 });
 });
+
+test('_consignacionIndividualAEfectivo: consignación con factura individual PUE pasa a Efectivo facturado; global, PPD y desconocida no', () => {
+  const filas = [{ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 100, consignacionFacturada: 10000, totalEntregar: 10100 }];
+  const base = { serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', tipoVenta: 'PPD CONSIGNACION' };
+  const detalle = [
+    { ...base, cobro: 'CPF-1', factura: 'A0-1', esGlobal: false, importe: 3000, facturado: 2900, cobradoEl: '2026-12-14' },
+    { ...base, cobro: 'ABO-2', factura: 'A0-G', esGlobal: true, importe: 500 },
+    { ...base, cobro: 'ABO-3', factura: 'A0-3', esGlobal: false, _facturaPpd: true, importe: 600 },
+    { ...base, cobro: 'ABO-4', factura: 'A0-4', esGlobal: null, importe: 700 },
+  ];
+  fichas._consignacionIndividualAEfectivo({ filas, detalle });
+  expect(detalle.map(d => d.concepto)).toEqual(['efectivoFacturado', 'consignacionFacturada', 'consignacionFacturada', 'consignacionFacturada']);
+  expect(filas[0]).toEqual({ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 3000, consignacionFacturada: 7100, totalEntregar: 10100 });
+});

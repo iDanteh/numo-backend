@@ -386,8 +386,8 @@ router.get('/auditoria/eventos-seguridad', authenticate, permit(PERMISSIONS.LOYA
 // persisten (ver loyalty-kore-congelamiento-auditoria.service.js). Mismo permiso LOYALTY_AUDITORIA
 // que el resto de esta pantalla — igual de sensible (expone cardId/puntos movidos por tarjeta).
 router.get('/auditoria/congelamiento-kore', authenticate, permit(PERMISSIONS.LOYALTY_AUDITORIA), asyncHandler(async (req, res) => {
-  const { desde, hasta, limit, offset } = req.query ?? {};
-  res.json(await congelamientoAuditoriaService.listarAuditoriaCongelamientoKore({ desde, hasta, limit, offset }));
+  const { desde, hasta, limit, offset, search } = req.query ?? {};
+  res.json(await congelamientoAuditoriaService.listarAuditoriaCongelamientoKore({ desde, hasta, limit, offset, search }));
 }));
 
 // Reporte "Anomalías" (2026-12-21, pedido explícito del usuario) — a diferencia del resto de

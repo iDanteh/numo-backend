@@ -21,7 +21,7 @@
  */
 
 const { Op } = require('sequelize');
-const { LoyaltyCardAuditLog, LoyaltyPointsLedger } = require('../../../shared/models/postgres');
+const { LoyaltyCardAuditLog, LoyaltyPointsLedger, LoyaltyCard } = require('../../../shared/models/postgres');
 const { BadRequestError } = require('../../../shared/errors/AppError');
 
 const LIMITE_DEFAULT = 100;
@@ -51,6 +51,11 @@ function _mapDesactivacion(fila) {
   return {
     tipoEvento:     'desactivacion_tarjeta',
     cardId:         plano.cardId,
+    // Teléfono/nombre (2026-12-22, pedido explícito del usuario: la columna "Tarjeta" mostraba el
+    // UUID crudo) — vienen del join con LoyaltyCard, nunca de una columna nueva acá. Null si la
+    // tarjeta ya no existe (no debería pasar, cardId no es borrable, pero no se asume).
+    telefono:       plano.card?.telefono ?? null,
+    nombreCliente:  plano.card?.nombre ?? null,
     fecha:          plano.fecha,
     usuarioId:      plano.usuarioId,
     usuarioNombre:  plano.usuarioNombre,
@@ -63,6 +68,8 @@ function _mapCancelacion(fila) {
   return {
     tipoEvento:       'cancelacion_puntos',
     cardId:           plano.cardId,
+    telefono:         plano.card?.telefono ?? null,
+    nombreCliente:    plano.card?.nombre ?? null,
     fecha:            plano.createdAt,
     usuarioId:        plano.usuarioId,
     usuarioNombre:    plano.usuarioNombre,
@@ -77,10 +84,14 @@ function _mapCancelacion(fila) {
  * Lista el historial combinado de los 2 eventos del webhook de congelamiento, más reciente
  * primero. Todos los filtros son opcionales.
  *
- * @param {{desde?: string, hasta?: string, limit?: number, offset?: number}} filtros
+ * `search` (2026-12-22, pedido explícito del usuario): mismo criterio EXACTO que
+ * `loyalty-card.service.js#listar` — prefijo de teléfono O ILIKE sobre nombre — pero acá filtra
+ * sobre la tarjeta asociada (join), no sobre una tabla de tarjetas directa.
+ *
+ * @param {{desde?: string, hasta?: string, limit?: number, offset?: number, search?: string}} filtros
  */
 async function listarAuditoriaCongelamientoKore({
-  desde, hasta, limit, offset,
+  desde, hasta, limit, offset, search,
 } = {}) {
   const desdeFecha = _parseFecha(desde, 'desde');
   const hastaFecha = _parseFecha(hasta, 'hasta');
@@ -106,9 +117,29 @@ async function listarAuditoriaCongelamientoKore({
     }
   }
 
+  // Join de solo-lectura contra LoyaltyCard (asociación ya existente, `belongsTo` por cardId, ver
+  // shared/models/postgres/index.js) — nunca una columna/migración nueva. Sin `search`, LEFT JOIN
+  // (required:false) para no perder eventos si por lo que sea el join no matchea; con `search`,
+  // Sequelize vuelve el include `required:true` automáticamente al traer un `where` propio (INNER
+  // JOIN), que es lo que se necesita para FILTRAR eventos por tarjeta.
+  const cardWhere = {};
+  if (search) {
+    const s = String(search).trim();
+    cardWhere[Op.or] = [
+      { telefono: { [Op.like]: `${s}%` } },
+      { nombre:   { [Op.iLike]: `%${s}%` } },
+    ];
+  }
+  const includeCard = {
+    model: LoyaltyCard,
+    as: 'card',
+    attributes: ['telefono', 'nombre'],
+    ...(search ? { where: cardWhere } : {}),
+  };
+
   const [totalDesactivaciones, totalCancelaciones] = await Promise.all([
-    LoyaltyCardAuditLog.count({ where: whereDesactivaciones }),
-    LoyaltyPointsLedger.count({ where: whereCancelaciones }),
+    LoyaltyCardAuditLog.count({ where: whereDesactivaciones, include: [includeCard] }),
+    LoyaltyPointsLedger.count({ where: whereCancelaciones, include: [includeCard] }),
   ]);
   const total = totalDesactivaciones + totalCancelaciones;
 
@@ -123,11 +154,13 @@ async function listarAuditoriaCongelamientoKore({
   const [desactivaciones, cancelaciones] = await Promise.all([
     LoyaltyCardAuditLog.findAll({
       where: whereDesactivaciones,
+      include: [includeCard],
       order: [['fecha', 'DESC']],
       limit: candidatosPorFuente,
     }),
     LoyaltyPointsLedger.findAll({
       where: whereCancelaciones,
+      include: [includeCard],
       order: [['createdAt', 'DESC']],
       limit: candidatosPorFuente,
     }),

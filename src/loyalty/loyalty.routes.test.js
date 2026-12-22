@@ -890,4 +890,17 @@ describe('GET /auditoria/congelamiento-kore (2026-12-22, Opción C de la investi
       desde: '2026-12-01', hasta: '2026-12-22', limit: '10', offset: '0',
     }));
   });
+
+  // 2026-12-22, pedido explícito del usuario: buscador por teléfono/nombre en esta pestaña.
+  test('pasa `search` al service tal cual', async () => {
+    congelamientoAuditoriaService.listarAuditoriaCongelamientoKore.mockResolvedValue({ total: 0, eventos: [] });
+
+    await request(app).get('/auditoria/congelamiento-kore')
+      .query({ search: '9511771923' })
+      .set(perms(PERMISSIONS.LOYALTY_AUDITORIA));
+
+    expect(congelamientoAuditoriaService.listarAuditoriaCongelamientoKore).toHaveBeenCalledWith(expect.objectContaining({
+      search: '9511771923',
+    }));
+  });
 });

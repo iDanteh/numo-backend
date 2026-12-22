@@ -9,6 +9,9 @@
 jest.mock('../../../shared/models/postgres', () => ({
   LoyaltyCardAuditLog: { findAll: jest.fn(), count: jest.fn() },
   LoyaltyPointsLedger: { findAll: jest.fn(), count: jest.fn() },
+  // Referencia real de modelo (ver shared/models/postgres/index.js#belongsTo) — acá solo hace
+  // falta que exista como identidad para el `model: LoyaltyCard` del include, nunca se llama.
+  LoyaltyCard: { name: 'LoyaltyCard' },
 }));
 
 const { Op } = require('sequelize');
@@ -25,6 +28,7 @@ function desactivacion(overrides = {}) {
     usuarioNombre: null,
     cambios: { activa: { antes: true, despues: false } },
     fecha: new Date('2026-12-20T10:00:00Z'),
+    card: { telefono: '9511771923', nombre: 'Juan Pérez' },
     ...overrides,
   };
 }
@@ -41,6 +45,7 @@ function cancelacion(overrides = {}) {
     usuarioId: null,
     usuarioNombre: null,
     createdAt: new Date('2026-12-21T10:00:00Z'),
+    card: { telefono: '9512345678', nombre: 'Ana López' },
     ...overrides,
   };
 }
@@ -149,5 +154,71 @@ describe('listarAuditoriaCongelamientoKore', () => {
     const resultado = await listarAuditoriaCongelamientoKore();
 
     expect(resultado.eventos[0]).toEqual(expect.objectContaining({ tipoEvento: 'desactivacion_tarjeta', cardId: 'card-1' }));
+  });
+
+  // 2026-12-22, pedido explícito del usuario: la columna "Tarjeta" mostraba el UUID crudo —
+  // ahora cada evento trae teléfono/nombre de la tarjeta asociada (join de solo lectura).
+  describe('teléfono/nombreCliente (join con LoyaltyCard)', () => {
+    test('cada evento incluye telefono y nombreCliente de la tarjeta asociada', async () => {
+      LoyaltyCardAuditLog.findAll.mockResolvedValue([desactivacion()]);
+      LoyaltyPointsLedger.findAll.mockResolvedValue([cancelacion()]);
+
+      const { eventos } = await listarAuditoriaCongelamientoKore();
+
+      expect(eventos).toEqual(expect.arrayContaining([
+        expect.objectContaining({ cardId: 'card-1', telefono: '9511771923', nombreCliente: 'Juan Pérez' }),
+        expect.objectContaining({ cardId: 'card-2', telefono: '9512345678', nombreCliente: 'Ana López' }),
+      ]));
+    });
+
+    test('sin tarjeta asociada (no debería pasar, pero no se asume), telefono/nombreCliente quedan null', async () => {
+      LoyaltyCardAuditLog.findAll.mockResolvedValue([desactivacion({ card: undefined })]);
+
+      const { eventos } = await listarAuditoriaCongelamientoKore();
+
+      expect(eventos[0]).toEqual(expect.objectContaining({ telefono: null, nombreCliente: null }));
+    });
+
+    test('sin `search`, el include de LoyaltyCard es LEFT JOIN (sin where, no required)', async () => {
+      await listarAuditoriaCongelamientoKore();
+
+      const [{ include }] = LoyaltyCardAuditLog.findAll.mock.calls[0];
+      expect(include).toEqual([expect.objectContaining({ as: 'card', attributes: ['telefono', 'nombre'] })]);
+      expect(include[0].where).toBeUndefined();
+    });
+  });
+
+  // 2026-12-22, pedido explícito del usuario: buscador por teléfono/nombre del cliente.
+  describe('search (buscador por teléfono/nombre, mismo criterio que loyalty-card.service.js#listar)', () => {
+    test('arma un `where` de prefijo de teléfono O ILIKE nombre, sobre el include de LoyaltyCard', async () => {
+      await listarAuditoriaCongelamientoKore({ search: '951' });
+
+      const [{ include: includeDesact }] = LoyaltyCardAuditLog.findAll.mock.calls[0];
+      const [{ include: includeCancel }] = LoyaltyPointsLedger.findAll.mock.calls[0];
+      const whereEsperado = {
+        [Op.or]: [
+          { telefono: { [Op.like]: '951%' } },
+          { nombre:   { [Op.iLike]: '%951%' } },
+        ],
+      };
+      expect(includeDesact[0].where).toEqual(whereEsperado);
+      expect(includeCancel[0].where).toEqual(whereEsperado);
+    });
+
+    test('también se aplica al `count` de ambas fuentes (el total tiene que reflejar el filtro)', async () => {
+      await listarAuditoriaCongelamientoKore({ search: 'Juan' });
+
+      const [{ include: includeDesact }] = LoyaltyCardAuditLog.count.mock.calls[0];
+      const [{ include: includeCancel }] = LoyaltyPointsLedger.count.mock.calls[0];
+      expect(includeDesact[0].where).toBeDefined();
+      expect(includeCancel[0].where).toBeDefined();
+    });
+
+    test('sin search, no agrega `where` al include (LEFT JOIN de solo lectura)', async () => {
+      await listarAuditoriaCongelamientoKore({});
+
+      const [{ include }] = LoyaltyCardAuditLog.findAll.mock.calls[0];
+      expect(include[0].where).toBeUndefined();
+    });
   });
 });

@@ -761,3 +761,16 @@ describe('pago contra entrega cobrado como ABO', () => {
     expect(filas[0]).toMatchObject({ efectivoFacturado: 500, consignacionFacturada: 1000 });
   });
 });
+
+// 2026-12-22: ↻ Actualizar la ficha 12015 quitaba las individuales de días anteriores por estar en ella misma.
+test('_yaSumadosEnOtroDia: la propia ficha (mismo día y caja) no cuenta; otro día u otra caja sí', () => {
+  const g = [
+    { folio: 12015, detalle: [{ serie: 'A0', dia: '2026-12-19', cobro: 'CPF-1', concepto: 'efectivoFacturado' }] },
+    { folio: 12014, detalle: [
+      { serie: 'A0', dia: '2026-12-18', cobro: 'ABO-2', concepto: 'cobranzaEfectivo' },
+      { serie: 'A0', dia: '2026-12-18', cobro: 'CPF-1', concepto: 'efectivoPorFacturar' }] },
+    { folio: 5, detalle: [{ serie: 'B0', dia: '2026-12-19', cobro: 'ABO-3', concepto: 'efectivoFacturado' }] },
+  ];
+  expect(fichas._yaSumadosEnOtroDia(g, ['CPF-1', 'ABO-2', 'ABO-3'], { serie: 'A0', dia: '2026-12-19' })
+    .map(x => [x.ficha.folio, x.cobro])).toEqual([[12014, 'ABO-2'], [5, 'ABO-3']]);
+});

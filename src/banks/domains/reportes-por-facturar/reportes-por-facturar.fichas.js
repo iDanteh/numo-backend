@@ -323,11 +323,11 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
         const cobros = nuevas.flatMap(c => (c.cobros ?? []).map(k => `${_serie(k.serieOrigen)}-${String(k.folioOrigen ?? '').trim()}`));
         if (cobros.length) {
           const FichaEfectivo = require('./FichaEfectivo.model');
-          const guardadas = await FichaEfectivo.find({ rfc, estado: 'vigente', 'detalle.cobro': { $in: cobros } }).select('folio detalle.cobro detalle.concepto').lean();
-          for (const g of guardadas) for (const d of g.detalle ?? []) {
-            if (cobros.includes(d.cobro) && ENTRADAS.includes(d.concepto) && !yaSumadosIndividual.has(d.cobro)) {
-              yaSumadosIndividual.add(d.cobro);
-              informativos.push(`Caja ${serie} del ${dia}: el cobro ${d.cobro} (factura individual timbrada hoy) ya sumó en la ficha ${g.folio}; no se vuelve a sumar aquí — ↻ Actualiza esa ficha para que pase a este día.`);
+          const guardadas = await FichaEfectivo.find({ rfc, estado: 'vigente', 'detalle.cobro': { $in: cobros } }).select('folio detalle.cobro detalle.concepto detalle.serie detalle.dia').lean();
+          for (const { ficha: g, cobro } of _yaSumadosEnOtroDia(guardadas, cobros, { serie, dia })) {
+            if (!yaSumadosIndividual.has(cobro)) {
+              yaSumadosIndividual.add(cobro);
+              informativos.push(`Caja ${serie} del ${dia}: el cobro ${cobro} (factura individual timbrada hoy) ya sumó en la ficha ${g.folio}; no se vuelve a sumar aquí — ↻ Actualiza esa ficha para que pase a este día.`);
             }
           }
         }
@@ -778,6 +778,18 @@ async function _aplicarFacturado({ rfc, detalle, montos, globales, avisos, infor
   // A0-261203440 CCE-261200126 $686.61, 19-dic): volver a generar la ficha no lo quita.
   if (sinMovimientos.length) avisos.push(`Kore no respondió los movimientos de ${sinMovimientos.length} cobro(s) de la caja ${caja} (${sinMovimientos.join(', ')}); vuelve a generar la ficha.`);
   if (sinCuenta.length) informativos.push(`Kore no tiene la cuenta de ${sinCuenta.length} cobro(s) de la caja ${caja} (${sinCuenta.join(', ')}): van completos como facturados, sin descontar la BN de la global.`);
+}
+
+/**
+ * Cobros de la lista que ya suman en una ficha guardada en OTRO día o caja. El renglón de este mismo día y
+ * caja no cuenta (2026-12-22): es la propia ficha — al ↻ Actualizar la 12015 (CEDIS 19-dic) se quitaban las
+ * 3 de MUNICIPIO VILLA DE TUTUTEPEC, $9,139.82, por estar en ella misma.
+ */
+function _yaSumadosEnOtroDia(guardadas, cobros, { serie, dia }) {
+  const buscados = new Set(cobros);
+  return (guardadas ?? []).flatMap(ficha => (ficha.detalle ?? [])
+    .filter(d => buscados.has(d.cobro) && ENTRADAS.includes(d.concepto) && !(d.dia === dia && _serie(d.serie) === serie))
+    .map(d => ({ ficha, cobro: d.cobro })));
 }
 
 /** Día (México) de cada factura vigente de la lista (cualquier receptor): Map 'SERIE-FOLIO' → día. */
@@ -1622,4 +1634,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

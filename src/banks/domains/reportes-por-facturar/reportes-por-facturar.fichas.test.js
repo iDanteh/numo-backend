@@ -482,7 +482,8 @@ test('_mostradorKoreEfectivo: saldo a favor de devolución antes de timbrar, pag
 
 // 2026-11-30 (pedido del usuario, CEDIS 21-nov): hoja CONTADO FACTURADO = efectivo del día con factura
 // individual; ni globales, ni PPD (cobranza), ni otras sucursales, ni cobrado días anteriores.
-test('_contadoFacturado: solo efectivo del día con factura individual', () => {
+// 2026-12-22 (pedido del usuario): la individual cobrada un día anterior sí cuenta, en el día que se timbró.
+test('_contadoFacturado: efectivo con factura individual, también cobrado días anteriores', () => {
   const filas = [{ serie: 'A0', dia: '2026-11-21' }, { serie: 'A0', dia: '2026-11-22' }];
   const detalle = [
     { serie: 'A0', dia: '2026-11-21', concepto: 'efectivoFacturado', factura: 'A0-1', esGlobal: false, importe: 476.69 },
@@ -492,11 +493,12 @@ test('_contadoFacturado: solo efectivo del día con factura individual', () => {
     { serie: 'A0', dia: '2026-11-21', concepto: 'cobroOtraSucursal', factura: 'B0-4', esGlobal: false, importe: 70 },
     { serie: 'A0', dia: '2026-11-21', concepto: 'efectivoFacturado', factura: 'A0-5', esGlobal: null, importe: 80 },
     { serie: 'A0', dia: '2026-11-22', concepto: 'efectivoFacturado', factura: 'A0-6', esGlobal: false, importe: 10, cobradoEl: '2026-11-21' },
+    { serie: 'A0', dia: '2026-11-22', concepto: 'consignacionFacturada', factura: 'A0-G2', esGlobal: true, importe: 33, cobradoEl: '2026-11-21' },
   ];
   fichas._contadoFacturado({ filas, detalle });
-  expect(filas.map(f => f.contadoFacturadoEfectivo)).toEqual([14276.76, 0]);
+  expect(filas.map(f => f.contadoFacturadoEfectivo)).toEqual([14276.76, 10]);
   // 2026-12-01: cada renglón que suma queda marcado para el desglose de "Recibí efectivo".
-  expect(detalle.filter(d => d.recibi === 'contadoFacturadoEfectivo').map(d => d.factura)).toEqual(['A0-1', 'A0-2']);
+  expect(detalle.filter(d => d.recibi === 'contadoFacturadoEfectivo').map(d => d.factura)).toEqual(['A0-1', 'A0-2', 'A0-6']);
 });
 
 // 2026-12-02 (pedido del usuario, CEDIS 1-dic): remisión de PROMOTORIA (I0, junta de CEDIS) cobrada en
@@ -682,4 +684,56 @@ test('_aplicarAjustes: Recibí efectivo resta la cobranza retirada y suma la agr
   expect(detalle[0]).toMatchObject({ concepto: 'ventaQuitada', recibiOriginal: 'recibidoCobranza' });
   expect(detalle[0].recibi).toBeUndefined();
   expect(detalle[1]).toMatchObject({ concepto: 'ventaAgregada', recibi: 'recibidoCobranza', importe: 500 });
+});
+
+test('_consignacionIndividualAEfectivo: consignación con factura individual PUE pasa a Efectivo facturado; global, PPD y desconocida no', () => {
+  const filas = [{ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 100, consignacionFacturada: 10000, totalEntregar: 10100 }];
+  const base = { serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', tipoVenta: 'PPD CONSIGNACION' };
+  const detalle = [
+    { ...base, cobro: 'CPF-1', factura: 'A0-1', esGlobal: false, importe: 3000, facturado: 2900, cobradoEl: '2026-12-14' },
+    { ...base, cobro: 'ABO-2', factura: 'A0-G', esGlobal: true, importe: 500 },
+    { ...base, cobro: 'ABO-3', factura: 'A0-3', esGlobal: false, _facturaPpd: true, importe: 600 },
+    { ...base, cobro: 'ABO-4', factura: 'A0-4', esGlobal: null, importe: 700 },
+  ];
+  fichas._consignacionIndividualAEfectivo({ filas, detalle });
+  expect(detalle.map(d => d.concepto)).toEqual(['efectivoFacturado', 'consignacionFacturada', 'consignacionFacturada', 'consignacionFacturada']);
+  expect(filas[0]).toEqual({ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 3000, consignacionFacturada: 7100, totalEntregar: 10100 });
+});
+
+describe('_moverVentas: mover ventas de categoría (2026-12-22)', () => {
+  const armar = () => ({
+    filas: [{ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 100, consignacionFacturada: 5000, cobranzaEfectivo: 0, recibidoCobranza: 7, totalEntregar: 5100 }],
+    detalle: [
+      { serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', remision: 'A0-1', cobro: 'ABO-1', importe: 3000, facturado: 2900 },
+      { serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', remision: 'A0-2', cobro: 'ABO-2', importe: 500, facturado: 500 },
+      { serie: 'A0', dia: '2026-12-19', concepto: 'ventaQuitada', conceptoOriginal: 'consignacionFacturada', remision: 'A0-3', cobro: 'ABO-3', importe: 50 },
+    ],
+  });
+  const pedir = (remision, cobro, a) => ({ serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', remision, cobro, a });
+  const por = { id: '5', nombre: 'Ana' };
+
+  test('cambia el renglón por lo facturado, deja rastro y no toca el total ni Recibí', () => {
+    const x = armar();
+    const r = fichas._moverVentas({ ...x, ajustes: { mover: [pedir('A0-1', 'ABO-1', 'cobranzaEfectivo')], motivoMover: 'es cobranza', movidoPor: por } });
+    expect(x.filas[0]).toMatchObject({ consignacionFacturada: 2100, cobranzaEfectivo: 2900, efectivoFacturado: 100, recibidoCobranza: 7, totalEntregar: 5100 });
+    expect(x.detalle[0]).toMatchObject({ concepto: 'cobranzaEfectivo', conceptoMovidoDe: 'consignacionFacturada', motivoMover: 'es cobranza', movidaPor: 'Ana' });
+    expect(x.detalle[1].concepto).toBe('consignacionFacturada');
+    expect(r.movidas).toEqual([expect.objectContaining({ remision: 'A0-1', importe: 2900, de: 'consignacionFacturada', a: 'cobranzaEfectivo', motivo: 'es cobranza', por })]);
+  });
+
+  test('una venta retirada o que ya no está no se puede mover', () => {
+    expect(() => fichas._moverVentas({ ...armar(), ajustes: { mover: [pedir('A0-3', 'ABO-3', 'cobranzaEfectivo')] } })).toThrow(/ya no está/);
+    expect(() => fichas._moverVentas({ ...armar(), ajustes: { mover: [pedir('A0-9', 'ABO-9', 'cobranzaEfectivo')] } })).toThrow(/ya no está/);
+  });
+
+  test('↻ Actualizar las vuelve a aplicar con su autor; si una regla ya la clasifica ahí no se mueve; las perdidas se avisan', () => {
+    const x = armar();
+    const en = new Date('2026-12-22T18:00:00Z');
+    const g = (remision, cobro, a) => ({ ...pedir(remision, cobro, a), motivo: 'm', por, en });
+    const r = fichas._moverVentas({ ...x, ajustes: { movidas: [g('A0-1', 'ABO-1', 'efectivoFacturado'), g('A0-2', 'ABO-2', 'consignacionFacturada'), g('A0-9', 'ABO-9', 'abonosEfectivo')] } });
+    expect(x.filas[0]).toMatchObject({ consignacionFacturada: 2100, efectivoFacturado: 3000, totalEntregar: 5100 });
+    expect(r.movidas).toHaveLength(1);
+    expect(r.movidas[0]).toMatchObject({ remision: 'A0-1', en, por });
+    expect(r.perdidas.map(v => v.remision)).toEqual(['A0-9']);
+  });
 });

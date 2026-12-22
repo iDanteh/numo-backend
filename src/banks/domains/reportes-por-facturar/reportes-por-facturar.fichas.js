@@ -1218,10 +1218,32 @@ function _contraEntregaGlobalAConsignacion({ filas, detalle }) {
   }
 }
 
+/**
+ * Consignación con factura INDIVIDUAL PUE (contado) → "Efectivo facturado" (2026-12-22, pedido del
+ * usuario: MUNICIPIO VILLA DE TUTUTEPEC, A0-261212408, ficha CEDIS 19-dic). Kore la da como
+ * consignación por la remisión, pero no va en ninguna global: es contado facturado, como las demás
+ * facturas individuales. Con global, PPD o factura que NUMO no conoce (esGlobal null) no cambia.
+ * Solo cambia el renglón; el total a entregar es el mismo.
+ */
+function _consignacionIndividualAEfectivo({ filas, detalle }) {
+  for (const d of detalle) {
+    if (d.concepto !== 'consignacionFacturada' || d.esGlobal !== false || d._facturaPpd) continue;
+    const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
+    if (!f) continue;
+    const imp = Number(d.facturado ?? d.importe) || 0;
+    f.consignacionFacturada = _r2((f.consignacionFacturada || 0) - imp);
+    f.efectivoFacturado = _r2((f.efectivoFacturado || 0) + imp);
+    d.concepto = 'efectivoFacturado';
+  }
+}
+
+// 2026-12-22 (pedido del usuario: MUNICIPIO VILLA DE TUTUTEPEC, $9,139.82, CEDIS 19-dic): también lo cobrado
+// en días anteriores cuya factura individual se timbró este día — suma en el total de esta ficha y no va en
+// ninguna global ni contó el día del cobro (ahí iba sin factura).
 function _contadoFacturado({ filas, detalle }) {
   for (const f of filas) f.contadoFacturadoEfectivo = 0;
   for (const d of detalle) {
-    if (d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false) continue;
+    if (d.saldoFavorDe || !d.factura || d.esGlobal !== false) continue;
     if (!CONCEPTOS_CONTADO.has(d.concepto) && !_esJuntaMostrador(d)) continue;
     const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
     if (f) { f.contadoFacturadoEfectivo = _r2(f.contadoFacturadoEfectivo + (Number(d.importe) || 0)); d.recibi = 'contadoFacturadoEfectivo'; }
@@ -1352,6 +1374,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   }));
   _juntaPpdACobranza({ filas, detalle });
   _contraEntregaGlobalAConsignacion({ filas, detalle });
+  _consignacionIndividualAEfectivo({ filas, detalle });
   _contadoFacturado({ filas, detalle });
   const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
   _ordenarDetalle(detalle);
@@ -1408,6 +1431,50 @@ async function aplicarAjustesACalculo({ rfc, ficha, ajustes = null }) {
 
 // Renglones de "Recibí efectivo" que se ajustan al retirar una venta (el mostrador sale de las globales).
 const RECIBI_AJUSTABLE = new Set(['recibidoCobranza', 'recibidoOtrasSucursales', 'contadoFacturadoEfectivo']);
+// Categorías entre las que se puede mover una venta (2026-12-22): los renglones que suman, menos las agregadas.
+const CATEGORIAS_MOVIBLES = ENTRADAS.filter(k => k !== 'ventaAgregada');
+const _claveMovida = d => [d.serie, d.dia, d.remision ?? '', d.cobro ?? ''].join('|');
+/**
+ * Mover ventas de categoría (2026-12-22, pedido del usuario; permiso reportes:fichas-efectivo:mover).
+ * Solo cambia el renglón donde suman: el total a depositar y "Recibí efectivo" quedan igual.
+ * `ajustes.mover` = las que se piden ahora (con `motivoMover`); `ajustes.movidas` = las que ya tenía la
+ * ficha (al Actualizar): se buscan sin el concepto, porque una regla nueva pudo cambiarlo.
+ * @returns {{ movidas: object[], perdidas: object[] }} lo que la ficha debe guardar y lo que ya no se encontró
+ */
+function _moverVentas({ filas, detalle, ajustes }) {
+  const movidas = [];
+  const perdidas = [];
+  const mover = (d, a, info) => {
+    const fila = filas.find(f => f.serie === d.serie && f.dia === d.dia);
+    if (!fila) return false;
+    const importe = _r2(d.facturado ?? d.importe);
+    const de = d.concepto;
+    fila[de] = _r2((fila[de] || 0) - importe);
+    fila[a] = _r2((fila[a] || 0) + importe);
+    Object.assign(d, { concepto: a, conceptoMovidoDe: de, motivoMover: info.motivo, movidaPor: info.por?.nombre ?? null, movidaEn: info.en });
+    movidas.push({
+      serie: d.serie, dia: d.dia, remision: d.remision ?? null, cobro: d.cobro ?? null, factura: d.factura ?? null,
+      cliente: d.cliente ?? null, importe, de, a, motivo: info.motivo, por: info.por ?? null, en: info.en,
+    });
+    return true;
+  };
+  for (const r of ajustes?.movidas ?? []) {
+    const renglones = detalle.filter(d => !d.conceptoMovidoDe && CATEGORIAS_MOVIBLES.includes(d.concepto) && _claveMovida(d) === _claveMovida(r));
+    if (!renglones.length) { perdidas.push(r); continue; }
+    // Si ya está en su destino (una regla la clasifica ahí), no hay nada que mover.
+    for (const d of renglones) if (d.concepto !== r.a) mover(d, r.a, r);
+  }
+  const pedidas = new Map((ajustes?.mover ?? []).map(q => [_claveVenta(q), q.a]));
+  const info = { motivo: ajustes?.motivoMover ?? null, por: ajustes?.movidoPor ?? null, en: new Date() };
+  const hechas = new Set();
+  for (const d of detalle) {
+    const k = _claveVenta(d);
+    if (d.conceptoMovidoDe || !pedidas.has(k) || !CATEGORIAS_MOVIBLES.includes(d.concepto)) continue;
+    if (mover(d, pedidas.get(k), info)) hechas.add(k);
+  }
+  if (hechas.size !== pedidas.size) throw new BadRequestError('Alguna venta a mover ya no está en la ficha o también se está retirando; vuelve a generarla.');
+  return { movidas, perdidas };
+}
 const _claveVenta = d => [d.serie, d.dia, d.concepto, d.remision ?? '', d.cobro ?? ''].join('|');
 /**
  * Botón "Ventas" de la ficha (2026-12-17, pedido del usuario). Quita de la ficha los renglones que suman
@@ -1451,6 +1518,7 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     if (nueva) { quitados.push({ ...d, concepto: d.conceptoOriginal, importe }); nuevas.delete(k); }
   }
   if (nuevas.size) throw new BadRequestError('Alguna venta a retirar ya no está en la ficha; vuelve a generarla.');
+  const { movidas, perdidas } = _moverVentas({ filas, detalle, ajustes });
 
   const ids = (ajustes?.agregar ?? []).map(String);
   const filtros = [];
@@ -1482,7 +1550,7 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     });
   }
   if (!ajustes) return null;
-  return { quitados, agregados: ids, serieAgregada: series[0], motivoAgregar: ajustes.motivoAgregar || null };
+  return { quitados, agregados: ids, serieAgregada: series[0], motivoAgregar: ajustes.motivoAgregar || null, movidas, movidasPerdidas: perdidas };
 }
 
 /**
@@ -1547,4 +1615,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

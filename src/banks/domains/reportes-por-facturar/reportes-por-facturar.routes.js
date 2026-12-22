@@ -81,6 +81,9 @@ const _puedeAnexo = req => rbacStore.hasPermission(req.user?.role, PERM_ANEXO, r
 // Botón "Ventas" (2026-12-17, pedido del usuario): permiso propio para quitar / agregar ventas.
 const PERM_VENTAS = 'reportes:fichas-efectivo:ventas';
 const _puedeVentas = req => rbacStore.hasPermission(req.user?.role, PERM_VENTAS, req.user?.extraPermissions);
+// Mover ventas de categoría (2026-12-22, pedido del usuario): permiso propio.
+const PERM_MOVER = 'reportes:fichas-efectivo:mover';
+const _puedeMover = req => rbacStore.hasPermission(req.user?.role, PERM_MOVER, req.user?.extraPermissions);
 // Fuera de plazo (2026-12-17, pedido del usuario): ver y autorizar ventas retiradas que vencieron el plazo.
 const PERM_FUERA_PLAZO = 'reportes:fichas-efectivo:fuera-plazo';
 const _puedeFueraPlazo = req => rbacStore.hasPermission(req.user?.role, PERM_FUERA_PLAZO, req.user?.extraPermissions);
@@ -110,8 +113,8 @@ async function _exigirSucursal(req, centroCostoId) {
 /** Quita el anexo (detalle / coincidencias) si el usuario no puede verlo. */
 async function _sinAnexoSiNoPuede(req, data) {
   // Quien usa el botón "Ventas" necesita las ventas de la ficha (la pantalla no le muestra el anexo).
-  if (await _puedeAnexo(req) || await _puedeVentas(req)) return data;
-  const quitar = d => (d && typeof d === 'object') ? (({ detalle, coincidencias, ...resto }) => resto)(d) : d;
+  if (await _puedeAnexo(req) || await _puedeVentas(req) || await _puedeMover(req)) return data;
+  const quitar = d => (d && typeof d === 'object') ? (({ detalle, coincidencias, movidas, ...resto }) => resto)(d) : d;
   return Array.isArray(data) ? data.map(quitar) : quitar(data);
 }
 
@@ -152,6 +155,7 @@ router.post('/fichas/guardar', authenticate, permit(PERM_FICHAS), asyncHandler(a
   if (((req.body?.quitar ?? []).length || agregarNormales.length) && !(await _puedeVentas(req))) {
     throw new ForbiddenError('No tienes acceso para retirar o agregar ventas de la ficha');
   }
+  if ((req.body?.mover ?? []).length && !(await _puedeMover(req))) throw new ForbiddenError('No tienes permiso para mover ventas de categoría');
   res.status(201).json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.guardar(req.body ?? {}, req.user)));
 }));
 

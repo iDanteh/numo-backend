@@ -24,6 +24,7 @@ const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
 const configService = require('./domains/config/loyalty-config.service');
 const securityEventService = require('./domains/security/loyalty-security-event.service');
+const congelamientoAuditoriaService = require('./domains/ledger/loyalty-kore-congelamiento-auditoria.service');
 const anomaliasService = require('./domains/reportes/loyalty-anomalias.service');
 
 const router = express.Router();
@@ -377,6 +378,16 @@ router.put('/config/otp-whatsapp', authenticate, permit(PERMISSIONS.LOYALTY_CONF
 router.get('/auditoria/eventos-seguridad', authenticate, permit(PERMISSIONS.LOYALTY_AUDITORIA), asyncHandler(async (req, res) => {
   const { telefono, tipo, resultado, desde, hasta, limit, offset } = req.query ?? {};
   res.json(await securityEventService.listarEventosSeguridad({ telefono, tipo, resultado, desde, hasta, limit, offset }));
+}));
+
+// Auditoría del webhook de congelamiento por inactividad de Kore (2026-12-22, Opción C de la
+// investigación cerrada con el usuario) — combina, SIN migración ni modelo nuevo, lo que
+// `desactivacion_tarjeta` (LoyaltyCardAuditLog) y `cancelacion_puntos` (LoyaltyPointsLedger) ya
+// persisten (ver loyalty-kore-congelamiento-auditoria.service.js). Mismo permiso LOYALTY_AUDITORIA
+// que el resto de esta pantalla — igual de sensible (expone cardId/puntos movidos por tarjeta).
+router.get('/auditoria/congelamiento-kore', authenticate, permit(PERMISSIONS.LOYALTY_AUDITORIA), asyncHandler(async (req, res) => {
+  const { desde, hasta, limit, offset } = req.query ?? {};
+  res.json(await congelamientoAuditoriaService.listarAuditoriaCongelamientoKore({ desde, hasta, limit, offset }));
 }));
 
 // Reporte "Anomalías" (2026-12-21, pedido explícito del usuario) — a diferencia del resto de

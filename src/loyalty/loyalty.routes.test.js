@@ -87,6 +87,9 @@ jest.mock('./domains/config/loyalty-config.service', () => ({
 jest.mock('./domains/security/loyalty-security-event.service', () => ({
   listarEventosSeguridad: jest.fn(),
 }));
+jest.mock('./domains/ledger/loyalty-kore-congelamiento-auditoria.service', () => ({
+  listarAuditoriaCongelamientoKore: jest.fn(),
+}));
 
 const express = require('express');
 const request = require('supertest');
@@ -96,6 +99,7 @@ const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
 const configService = require('./domains/config/loyalty-config.service');
 const securityEventService = require('./domains/security/loyalty-security-event.service');
+const congelamientoAuditoriaService = require('./domains/ledger/loyalty-kore-congelamiento-auditoria.service');
 const { PERMISSIONS } = require('../shared/config/rbac');
 
 function perms(...list) {
@@ -180,6 +184,7 @@ describe('matriz de permisos — independencia (specs/loyalty-permissions)', () 
     { metodo: 'post',  ruta: '/config/niveles-kore/sync',      permiso: PERMISSIONS.LOYALTY_CONFIG },
     { metodo: 'patch', ruta: '/config/niveles-kore/1',         permiso: PERMISSIONS.LOYALTY_CONFIG, body: { esInicial: true } },
     { metodo: 'get',   ruta: '/auditoria/eventos-seguridad',   permiso: PERMISSIONS.LOYALTY_AUDITORIA },
+    { metodo: 'get',   ruta: '/auditoria/congelamiento-kore',  permiso: PERMISSIONS.LOYALTY_AUDITORIA },
   ];
 
   const TODOS = Object.values(PERMISSIONS).filter((p) => p.startsWith('loyalty:'));
@@ -848,6 +853,41 @@ describe('GET /auditoria/eventos-seguridad (2026-11-13, pedido explícito del us
     expect(res.body).toEqual({ total: 2, eventos: [{ id: 1 }, { id: 2 }] });
     expect(securityEventService.listarEventosSeguridad).toHaveBeenCalledWith(expect.objectContaining({
       telefono: '5512345678', tipo: 'solicitud_codigo_canje', resultado: 'fallo', limit: '10',
+    }));
+  });
+});
+
+describe('GET /auditoria/congelamiento-kore (2026-12-22, Opción C de la investigación cerrada con el usuario)', () => {
+  test('exige loyalty:auditoria, no loyalty:config ni loyalty:read', async () => {
+    congelamientoAuditoriaService.listarAuditoriaCongelamientoKore.mockResolvedValue({ total: 0, eventos: [] });
+
+    const sinPermiso = await request(app).get('/auditoria/congelamiento-kore').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(sinPermiso.status).toBe(403);
+
+    const conConfigNoAlcanza = await request(app).get('/auditoria/congelamiento-kore').set(perms(PERMISSIONS.LOYALTY_CONFIG));
+    expect(conConfigNoAlcanza.status).toBe(403);
+
+    const res = await request(app).get('/auditoria/congelamiento-kore').set(perms(PERMISSIONS.LOYALTY_AUDITORIA));
+    expect(res.status).toBe(200);
+  });
+
+  test('pasa los filtros de querystring tal cual al service', async () => {
+    congelamientoAuditoriaService.listarAuditoriaCongelamientoKore.mockResolvedValue({
+      total: 2,
+      eventos: [{ tipoEvento: 'desactivacion_tarjeta' }, { tipoEvento: 'cancelacion_puntos' }],
+    });
+
+    const res = await request(app).get('/auditoria/congelamiento-kore')
+      .query({ desde: '2026-12-01', hasta: '2026-12-22', limit: '10', offset: '0' })
+      .set(perms(PERMISSIONS.LOYALTY_AUDITORIA));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      total: 2,
+      eventos: [{ tipoEvento: 'desactivacion_tarjeta' }, { tipoEvento: 'cancelacion_puntos' }],
+    });
+    expect(congelamientoAuditoriaService.listarAuditoriaCongelamientoKore).toHaveBeenCalledWith(expect.objectContaining({
+      desde: '2026-12-01', hasta: '2026-12-22', limit: '10', offset: '0',
     }));
   });
 });

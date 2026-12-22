@@ -482,7 +482,8 @@ test('_mostradorKoreEfectivo: saldo a favor de devolución antes de timbrar, pag
 
 // 2026-11-30 (pedido del usuario, CEDIS 21-nov): hoja CONTADO FACTURADO = efectivo del día con factura
 // individual; ni globales, ni PPD (cobranza), ni otras sucursales, ni cobrado días anteriores.
-test('_contadoFacturado: solo efectivo del día con factura individual', () => {
+// 2026-12-22 (pedido del usuario): la individual cobrada un día anterior sí cuenta, en el día que se timbró.
+test('_contadoFacturado: efectivo con factura individual, también cobrado días anteriores', () => {
   const filas = [{ serie: 'A0', dia: '2026-11-21' }, { serie: 'A0', dia: '2026-11-22' }];
   const detalle = [
     { serie: 'A0', dia: '2026-11-21', concepto: 'efectivoFacturado', factura: 'A0-1', esGlobal: false, importe: 476.69 },
@@ -492,11 +493,12 @@ test('_contadoFacturado: solo efectivo del día con factura individual', () => {
     { serie: 'A0', dia: '2026-11-21', concepto: 'cobroOtraSucursal', factura: 'B0-4', esGlobal: false, importe: 70 },
     { serie: 'A0', dia: '2026-11-21', concepto: 'efectivoFacturado', factura: 'A0-5', esGlobal: null, importe: 80 },
     { serie: 'A0', dia: '2026-11-22', concepto: 'efectivoFacturado', factura: 'A0-6', esGlobal: false, importe: 10, cobradoEl: '2026-11-21' },
+    { serie: 'A0', dia: '2026-11-22', concepto: 'consignacionFacturada', factura: 'A0-G2', esGlobal: true, importe: 33, cobradoEl: '2026-11-21' },
   ];
   fichas._contadoFacturado({ filas, detalle });
-  expect(filas.map(f => f.contadoFacturadoEfectivo)).toEqual([14276.76, 0]);
+  expect(filas.map(f => f.contadoFacturadoEfectivo)).toEqual([14276.76, 10]);
   // 2026-12-01: cada renglón que suma queda marcado para el desglose de "Recibí efectivo".
-  expect(detalle.filter(d => d.recibi === 'contadoFacturadoEfectivo').map(d => d.factura)).toEqual(['A0-1', 'A0-2']);
+  expect(detalle.filter(d => d.recibi === 'contadoFacturadoEfectivo').map(d => d.factura)).toEqual(['A0-1', 'A0-2', 'A0-6']);
 });
 
 // 2026-12-02 (pedido del usuario, CEDIS 1-dic): remisión de PROMOTORIA (I0, junta de CEDIS) cobrada en

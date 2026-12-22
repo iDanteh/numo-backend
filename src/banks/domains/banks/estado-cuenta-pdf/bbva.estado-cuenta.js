@@ -96,6 +96,36 @@ const RE_FECHA_TOKEN = /^(\d{2})\/([A-ZÑ]{3})$/i;
 // ("01/OCT" solo). Este patrón matchea el PREFIJO de ese token fundido.
 const RE_FECHA_PREFIJO = /^(\d{2})\/([A-ZÑ]{3})\b/i;
 const RE_PIE_BANCO = /^BBVA\s+MEXICO\b/i;
+// Aviso transitorio de cambio de formato (verificación empírica 2026-12-22,
+// estado BBVA 10/2026, caso real Ref. "C19 INTERESES GANADOS"): un párrafo de
+// 5 líneas ("Estimado Cliente, / Su Estado de Cuenta ha sido modificado... /
+// También le informamos... / el cual puede consultarlo... / Con BBVA
+// adelante.") se intercala en medio de la sección DETALLE, con X dentro de la
+// banda de descripción -- ninguno de los filtros existentes lo atrapaba, así
+// que se absorbía como "cuerpo" del movimiento que estuviera abierto en ese
+// momento. Solo apareció 1 vez en todo el documento (244 páginas) -- parece
+// un aviso de una sola vez, no repetido por página -- pero se filtra por
+// contenido (no por posición) para no depender de que vuelva a aparecer
+// exactamente ahí. Nunca se asume que viene solo: se descarta todo lo que
+// quede ENTRE el inicio y el fin (inclusive), sin importar cuántas líneas
+// tenga esa vez.
+const RE_AVISO_INICIO = /^Estimado\s+Cliente,?\s*$/i;
+const RE_AVISO_FIN = /^Con\s+BBVA\s+adelante\.?\s*$/i;
+// Encabezado repetido de página (verificación empírica 2026-12-22, mismo caso
+// real): además del encabezado de columnas (ya filtrado arriba por
+// _esEncabezadoColumnas/_formanEncabezadoPartido), CADA página del documento
+// (244/244, confirmado) repite ANTES de eso un bloque de 5 líneas -- título
+// "Estado de Cuenta", alias de la cuenta (texto libre, varía por cliente,
+// imposible de matchear por contenido), "PAGINA n / m", "No. Cuenta ..." y
+// "No. Cliente ..." -- con X fuera de la banda de descarte por banda-X
+// (columna derecha de la página). Como un movimiento puede seguir "abierto"
+// a través de un salto de página (diseño original, continuaciones reales lo
+// requieren), ese bloque se absorbía entero como si fuera parte del concepto
+// del movimiento que cruzó el salto. Al no poder matchear el alias de cuenta
+// por contenido, se detecta ESTRUCTURALMENTE: todo lo que aparece en una
+// página nueva ANTES de que se vuelva a ver el encabezado de columnas (o,
+// como salvaguarda, antes del inicio de un movimiento real) se descarta sin
+// tocar movimientoAbierto.
 const RE_FIN_SECCION = /\bTOTAL\s+DE\s+MOVIMIENTOS\b/i;
 const RE_MONTO = /^\d{1,3}(,\d{3})*\.\d{2}$/;
 const RE_REF = /\bRef\.\s*(\S+)/i;
@@ -288,6 +318,12 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
   let movimientoAbierto = null;
   let totalesDeclarados = null;
 
+  // Ver RE_AVISO_INICIO/RE_AVISO_FIN y el comentario de "Encabezado repetido
+  // de página" en la cabecera del archivo.
+  let dentroDeAvisoModificacion = false;
+  let paginaVista = null;
+  let encabezadoVistoEnPagina = true; // la página 1 ya lo ve en PREAMBULO
+
   const movimientos = [];
   let siguienteIdx = 1;
 
@@ -370,6 +406,24 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
     }
 
     if (estado === 'DETALLE') {
+      // Salto de página: todo lo anterior a volver a ver el encabezado de
+      // columnas (o, como salvaguarda, el inicio de un movimiento real) es el
+      // bloque de encabezado repetido -- ver comentario de cabecera.
+      if (linea.page !== paginaVista) {
+        paginaVista = linea.page;
+        encabezadoVistoEnPagina = false;
+      }
+
+      // Aviso transitorio de cambio de formato (ver RE_AVISO_INICIO/
+      // RE_AVISO_FIN en la cabecera del archivo): se descarta TODO lo que
+      // quede entre el inicio y el fin, inclusive, sin tocar
+      // movimientoAbierto -- nunca es continuación real de un movimiento.
+      if (dentroDeAvisoModificacion) {
+        if (RE_AVISO_FIN.test(texto)) dentroDeAvisoModificacion = false;
+        continue;
+      }
+      if (RE_AVISO_INICIO.test(texto)) { dentroDeAvisoModificacion = true; continue; }
+
       if (RE_FIN_SECCION.test(texto)) {
         cerrarSiHayAbierto();
         const totalesMatch = texto.match(RE_TOTALES);
@@ -384,8 +438,9 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
         continue;
       }
       if (RE_PIE_BANCO.test(texto)) continue; // pie de página repetido
-      if (_esEncabezadoColumnas(linea)) continue; // encabezado repetido por página (1 línea)
+      if (_esEncabezadoColumnas(linea)) { encabezadoVistoEnPagina = true; continue; } // encabezado repetido por página (1 línea)
       if (_formanEncabezadoPartido(linea, siguienteLinea)) {
+        encabezadoVistoEnPagina = true;
         i += 1; // encabezado repetido por página, repartido en 2 líneas (real)
         continue;
       }
@@ -400,6 +455,7 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
       // la heurística de banda-X, que solo debe aplicar a lo que NO matcheó
       // como inicio de movimiento.
       if (_esInicioMovimiento(linea)) {
+        encabezadoVistoEnPagina = true; // salvaguarda: un movimiento real nunca debe perderse
         cerrarSiHayAbierto();
 
         const [t1, t2, ...tokensDesdeTercero] = linea.tokens;
@@ -472,6 +528,13 @@ function parseEstadoCuentaBBVA(lineasVisuales) {
         };
         continue;
       }
+
+      // Bloque de encabezado repetido de página (título/alias de cuenta/No.
+      // de página/No. Cuenta/No. Cliente -- ver comentario "Encabezado
+      // repetido de página" en la cabecera del archivo): se evalúa DESPUÉS de
+      // _esInicioMovimiento (mismo motivo que el filtro de banda-X de abajo),
+      // nunca antes.
+      if (!encabezadoVistoEnPagina) continue;
 
       // Filtro de banda-X (aviso de página 1 u otro texto fuera de la banda
       // de descripción): se evalúa DESPUÉS de _esInicioMovimiento (ver nota

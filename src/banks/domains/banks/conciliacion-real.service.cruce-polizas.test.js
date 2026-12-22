@@ -130,7 +130,7 @@ describe('obtenerCruceConPolizas', () => {
             justificacionManualNombre: null,
             justificacionManualAt: null,
             cxcs: [{
-              serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
+              erpId: null, serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
               polizas: [{ polizaId: 348, polizaNumero: 802, folioContpaq: { folio: 802, tipo: 'contado' } }],
             }],
           },
@@ -149,7 +149,7 @@ describe('obtenerCruceConPolizas', () => {
             justificacionManualNombre: null,
             justificacionManualAt: null,
             cxcs: [{
-              serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
+              erpId: null, serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
               polizas: [{ polizaId: 348, polizaNumero: 802, folioContpaq: { folio: 802, tipo: 'contado' } }],
             }],
           },
@@ -163,7 +163,7 @@ describe('obtenerCruceConPolizas', () => {
             justificacionManualNombre: null,
             justificacionManualAt: null,
             cxcs: [{
-              serie: 'B0', folioExterno: '260801108', folioFiscal: null,
+              erpId: null, serie: 'B0', folioExterno: '260801108', folioFiscal: null,
               polizas: [],
             }],
           },
@@ -202,7 +202,7 @@ describe('obtenerCruceConPolizas', () => {
       movementId: 'mov-1',
       folioNumo: '056252',
       ficha: null,
-      fichaEfectivoLinks: [{ folio: 1234, anio: 2026, sucursal: 'CEDIS', importe: 5667.46 }],
+      fichaEfectivoLinks: [{ fichaEfectivoId: 'fe-1', folio: 1234, anio: 2026, sucursal: 'CEDIS', importe: 5667.46 }],
       saldoErp: 5667.46,
       justificacionManual: null,
       justificacionManualNombre: null,
@@ -252,6 +252,30 @@ describe('obtenerCruceConPolizas', () => {
       justificacionManualAt: AT,
       cxcs: [],
     });
+  });
+
+  test('cxcs[].erpId y fichaEfectivoLinks[].fichaEfectivoId se mapean (pedido explícito del usuario, 2026-12-22: ' +
+       'vincular/desvincular desde Conciliación Manual necesita el id real, no solo serie/folio)', async () => {
+    const run = fakeRun({
+      lineas: [{
+        idx: 0, resultado: 'registrado', fecha: new Date('2026-12-01'), concepto: 'PAGO E0', deposito: 100, retiro: null, diferencia: null,
+        movementIds: ['mov-1'],
+      }],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+    BankMovement.find.mockReturnValue({
+      lean: jest.fn().mockResolvedValue([{
+        _id: 'mov-1', folio: 'NM-1', ficha: null, saldoErp: null,
+        erpLinks: [{ erpId: 'CXC-real-123', serie: 'E0', folioExterno: '1', folioFiscal: null }],
+        fichaEfectivoLinks: [{ fichaEfectivoId: 'FE-real-456', folio: 1, anio: 2026, sucursal: null, importe: null }],
+      }]),
+    });
+    buscarPolizaPorCxcs.mockResolvedValue(new Map());
+
+    const resultado = await obtenerCruceConPolizas('run-1');
+
+    expect(resultado.lineas[0].movimientos[0].cxcs[0].erpId).toBe('CXC-real-123');
+    expect(resultado.lineas[0].movimientos[0].fichaEfectivoLinks[0].fichaEfectivoId).toBe('FE-real-456');
   });
 
   test('dedup: un mismo CxC (misma Serie-Folio) repetido en 2 movimientos de la corrida solo se consulta UNA VEZ contra Fase B', async () => {

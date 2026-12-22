@@ -782,6 +782,26 @@ router.patch('/movements/:id/erp-ids',
   }),
 );
 
+// POST /api/banks/movements/:id/erp-ids/vincular  (alta de UNA sola CxC, quirúrgico)
+// Pedido explícito del usuario (2026-12-22): "vincular/desvincular CxC desde Conciliación
+// Manual", sin reusar erp-modal.component.ts (demasiado pesado/acoplado para esa vista) ni
+// el PUT de arriba (reemplaza erpLinks completo -- inseguro desde una vista que solo tiene
+// la proyección trimmed de conciliacion-real.service.js, ver comentario de
+// vincularCxcPorSerieFolio en bank.service.js). Mismo criterio de permiso que el alta de
+// setErpIds: 'banks:erp:link' O 'banks:cobro' (bug 2026-07-31) habilitan un alta.
+router.post('/movements/:id/erp-ids/vincular',
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const puedeVincular =
+      (await rbacStore.hasPermission(req.user?.role, 'banks:erp:link', req.user?.extraPermissions)) ||
+      (await rbacStore.hasPermission(req.user?.role, 'banks:cobro', req.user?.extraPermissions));
+    if (!puedeVincular) {
+      return res.status(403).json({ error: 'No tienes permiso para vincular una CxC a este movimiento.' });
+    }
+    res.json(await service.vincularCxcPorSerieFolio(req.params.id, req.body.erpCxc, req.user));
+  }),
+);
+
 // PUT /api/banks/movements/:id/erp-ids  (replace full array)
 // Sin permit() propio a propósito: este PUT puede representar un alta (vincular —
 // 'banks:erp:link' O 'banks:cobro', ver bug 2026-07-31 en setErpIds()) y/o una baja

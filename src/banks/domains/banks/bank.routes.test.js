@@ -1939,6 +1939,57 @@ describe('GET /auxiliar/movimientos', () => {
   });
 });
 
+// POST /movements/:id/erp-ids/vincular (2026-12-22) — alta quirúrgica de UNA CxC desde el
+// modal simplificado de Conciliación Manual. Permiso resuelto inline (OR de
+// banks:erp:link/banks:cobro, mismo criterio que setErpIds), no vía permit().
+describe('POST /movements/:id/erp-ids/vincular', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    service.vincularCxcPorSerieFolio = jest.fn();
+    app = express();
+    app.use(express.json());
+    app.use('/', router);
+  });
+
+  test('responde 403 sin banks:erp:link ni banks:cobro', async () => {
+    rbacStore.hasPermission.mockResolvedValue(false);
+
+    const res = await request(app)
+      .post('/movements/mov-1/erp-ids/vincular')
+      .send({ erpCxc: { erpId: 'CXC-1' } });
+
+    expect(res.status).toBe(403);
+    expect(service.vincularCxcPorSerieFolio).not.toHaveBeenCalled();
+  });
+
+  test('con banks:erp:link, delega en service.vincularCxcPorSerieFolio con el id y el erpCxc del body', async () => {
+    rbacStore.hasPermission.mockImplementation(async (_role, perm) => perm === 'banks:erp:link');
+    service.vincularCxcPorSerieFolio.mockResolvedValue({ _id: 'mov-1', erpIds: ['CXC-1'] });
+
+    const res = await request(app)
+      .post('/movements/mov-1/erp-ids/vincular')
+      .send({ erpCxc: { erpId: 'CXC-1', serie: 'E0', folioExterno: '1' } });
+
+    expect(res.status).toBe(200);
+    expect(res.body.erpIds).toEqual(['CXC-1']);
+    expect(service.vincularCxcPorSerieFolio.mock.calls[0][0]).toBe('mov-1');
+    expect(service.vincularCxcPorSerieFolio.mock.calls[0][1]).toEqual({ erpId: 'CXC-1', serie: 'E0', folioExterno: '1' });
+  });
+
+  test('con solo banks:cobro (sin banks:erp:link), igual permite el alta (bug 2026-07-31)', async () => {
+    rbacStore.hasPermission.mockImplementation(async (_role, perm) => perm === 'banks:cobro');
+    service.vincularCxcPorSerieFolio.mockResolvedValue({ _id: 'mov-1' });
+
+    const res = await request(app)
+      .post('/movements/mov-1/erp-ids/vincular')
+      .send({ erpCxc: { erpId: 'CXC-1' } });
+
+    expect(res.status).toBe(200);
+  });
+});
+
 // PATCH /movements/:id/justificacion-manual (2026-12-22) — nota de auditoría para un retiro
 // ya 'conciliado' en Fase A sin CxC/ficha que lo respalde. Mismo permiso que ficha.
 describe('PATCH /movements/:id/justificacion-manual', () => {

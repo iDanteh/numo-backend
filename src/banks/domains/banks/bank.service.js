@@ -1759,6 +1759,86 @@ async function updateErpIds(id, action, erpId, user) {
   return updated;
 }
 
+// Vincular UNA sola CxC resuelta por serie+folio (pedido explícito del usuario,
+// 2026-12-22: "vincular/desvincular desde Conciliación Manual" sin reusar erp-modal.
+// component.ts -- demasiado pesado/riesgoso para esa vista). A propósito NO reusa
+// setErpIds: ese endpoint REEMPLAZA erpLinks completo confiando en el arreglo que manda
+// el cliente -- funciona en erp-modal porque ahí el cliente tiene el BankMovement
+// COMPLETO en memoria, pero la vista de Conciliación Manual solo tiene la proyección de
+// solo lectura (conciliacion-real.service.js#obtenerCruceConPolizas), que no trae
+// saldoActual/total/tipoPago/desglosePorFormaPago/etc. de las CxC YA vinculadas --
+// reconstruir el arreglo completo desde ahí y llamar setErpIds borraría esos campos en
+// silencio para las demás CxC del movimiento. Esta función es quirúrgica, igual que
+// updateErpIds('remove') ya lo es: relee el movimiento fresco y solo hace un push() de
+// UN link nuevo, sin tocar ni un byte de los que ya existían.
+// `erpCxc` es el mismo shape que ya devuelve GET /erp/cuenta-por-serie-folio (resuelto en
+// vivo contra Kore por el frontend justo antes de confirmar, mismo patrón que erp-modal
+// usa para CFDIs) -- acá solo se toman los campos relevantes para un alta simple, sin
+// cobro parcial (saldoPagado/desglosePorFormaPago/aporteFuente quedan vacíos a propósito,
+// ninguno aplica fuera de un flujo de cobro).
+async function vincularCxcPorSerieFolio(id, erpCxc, user) {
+  const erpId = String(erpCxc?.erpId || '').trim();
+  if (!erpId) throw new BadRequestError('erpId inválido o vacío');
+
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  if ((mov.erpLinks || []).some(l => l.erpId === erpId)) {
+    throw new ConflictError('Esta CxC ya está vinculada a este movimiento.');
+  }
+
+  const nuevoLink = {
+    erpId,
+    saldoActual:      erpCxc.saldoActual != null ? Number(erpCxc.saldoActual) : null,
+    saldoPagado:      null,
+    saldoPagadoTotal: null,
+    folioFiscal:  erpCxc.folioFiscal ? String(erpCxc.folioFiscal).trim().toUpperCase() : null,
+    total:        erpCxc.total != null ? Number(erpCxc.total) : null,
+    serie:        erpCxc.serie ? String(erpCxc.serie).trim() : null,
+    folioExterno: erpCxc.folioExterno ? String(erpCxc.folioExterno).trim() : null,
+    tipoPago:     erpCxc.tipoPago ? String(erpCxc.tipoPago).trim().toUpperCase() : null,
+    origen:       erpCxc.origen ? String(erpCxc.origen).trim() : null,
+    desglosePorFormaPago: [],
+    aporteFuente: null,
+    saldoErpAportado: null,
+    abonosSeleccionadosKore: [],
+  };
+
+  mov.erpLinks = [...(mov.erpLinks || []), nuevoLink];
+  mov.erpIds   = [...(mov.erpIds   || []), erpId];
+  mov.identificadoPor = [
+    ...(mov.identificadoPor || []).filter(e => e.userId !== 'erp-auto'),
+    { userId: user?._id ?? null, nombre: user?.nombre || user?.email || null, fechaId: new Date(), erpId },
+  ];
+  mov.historialVinculacion = [...(mov.historialVinculacion || []), {
+    at: new Date(), accion: 'vinculado', erpId, origen: 'manual',
+    userId: user?._id ?? null, userNombre: user?.nombre || user?.email || null, snapshot: nuevoLink,
+  }];
+
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
+  mov.saldoErp = saldoErp;
+  mov.uuidXML  = uuidXML;
+  mov.status   = status;
+  const primeraId = resolvePrimeraIdentificacion(
+    mov.status,
+    { primeraIdentificacionAt: mov.primeraIdentificacionAt, primeraIdentificacionPor: mov.primeraIdentificacionPor },
+    user,
+  );
+  mov.primeraIdentificacionAt  = primeraId.primeraIdentificacionAt;
+  mov.primeraIdentificacionPor = primeraId.primeraIdentificacionPor;
+
+  await mov.save();
+
+  const updated = {
+    _id: mov._id, banco: mov.banco, erpIds: mov.erpIds, erpLinks: mov.erpLinks,
+    historialVinculacion: mov.historialVinculacion,
+    saldoErp: mov.saldoErp, uuidXML: mov.uuidXML, status: mov.status, identificadoPor: mov.identificadoPor,
+  };
+  emitToBanco(mov.banco, 'bank:movement:updated', updated);
+
+  return updated;
+}
+
 // opts.session (multi-bank-movement, D5 — sdd/collection-request-multi-bank-movement):
 // cuando el caller (identificar(), N x setErpIds dentro de conTransaccion) pasa una
 // sesión Mongo real, el guardado NO es definitivo hasta que la transacción completa
@@ -3869,7 +3949,7 @@ async function revertirConciliacion(runId, userId) {
 
 module.exports = {
   getCards, listMovements, getSummary, getStatusStats, getAvailableYears,
-  importFile, updateStatus, updateErpIds, setErpIds,
+  importFile, updateStatus, updateErpIds, setErpIds, vincularCxcPorSerieFolio,
   updateFichaEfectivoIds, setFichaEfectivoIds,
   setFicha, deleteFicha, adjuntarImagenFicha,
   setJustificacionManual, deleteJustificacionManual,

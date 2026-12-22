@@ -463,9 +463,9 @@ async function listarCorridas({ banco, year, month }) {
  * @returns {Promise<{runId:string, banco:string, year:number, month:number,
  *   lineas:Array<{idx:number, resultado:string, fecha:?Date, concepto:?string,
  *   deposito:?number, movimientos:Array<{movementId:string, ficha:?string,
- *   fichaEfectivoLinks:Array<{folio:?number, anio:?number, sucursal:?string, importe:?number}>,
+ *   fichaEfectivoLinks:Array<{fichaEfectivoId:string, folio:?number, anio:?number, sucursal:?string, importe:?number}>,
  *   justificacionManual:?string, justificacionManualNombre:?string, justificacionManualAt:?Date,
- *   cxcs:Array<{serie:?string, folioExterno:?string, folioFiscal:?string,
+ *   cxcs:Array<{erpId:string, serie:?string, folioExterno:?string, folioFiscal:?string,
  *   polizas:Array<{polizaId:number, polizaNumero:number, folioContpaq:?number}>}>}>}>}>}
  */
 async function obtenerCruceConPolizas(runId) {
@@ -507,6 +507,11 @@ async function obtenerCruceConPolizas(runId) {
       const cxcs = (mov?.erpLinks || []).map((link) => {
         const serieFolio = construirSerieFolio(link);
         return {
+          // Pedido explícito del usuario (2026-12-22, "vincular/desvincular CxC desde
+          // Conciliación Manual"): sin esto, el frontend no tiene con qué llamar a
+          // removeErpId(movementId, erpId) -- antes esta proyección era deliberadamente
+          // de solo lectura y nunca necesitó exponer el id real de la CxC.
+          erpId: link.erpId ?? null,
           serie: link.serie ?? null,
           folioExterno: link.folioExterno ?? null,
           folioFiscal: link.folioFiscal ?? null,
@@ -526,6 +531,9 @@ async function obtenerCruceConPolizas(runId) {
         // solo que por esta vía en vez de ficha legacy o CxC (caso real 2026-12-22,
         // Ref. 301314).
         fichaEfectivoLinks: (mov?.fichaEfectivoLinks || []).map((l) => ({
+          // Mismo motivo que `erpId` en cxcs arriba: hace falta para
+          // removeFichaEfectivoId(movementId, fichaEfectivoId) desde el modal simplificado.
+          fichaEfectivoId: l.fichaEfectivoId ? String(l.fichaEfectivoId) : null,
           folio: l.folio ?? null, anio: l.anio ?? null, sucursal: l.sucursal ?? null, importe: l.importe ?? null,
         })),
         saldoErp: mov?.saldoErp ?? null,

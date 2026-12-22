@@ -3025,6 +3025,94 @@ async function deleteFicha(id, user) {
 }
 
 /**
+ * Justificación manual (pedido explícito del usuario, 2026-12-22): nota de auditoría para
+ * un RETIRO que Fase A ya clasifica como 'conciliado' automáticamente (ver
+ * conciliacion-matching.pure.js, `cand.retiro > 0` nunca mira erpLinks/ficha) pero que no
+ * tiene ninguna CxC ni ficha que lo respalde en el ERP — deja constancia de contra qué se
+ * identificó al revisarlo contra los registros físicos. A propósito NO toca `status` ni
+ * `saldoErp`: es aditiva, nunca cambia la clasificación de Fase A/C.
+ *
+ * Acotada a retiros sin ningún vínculo (mismo criterio que la UI de Conciliación Manual
+ * usa para mostrar "Sin CxC vinculadas"): si el movimiento ya tiene erpLinks/ficha/
+ * fichaEfectivoLinks, ya existe el flujo normal (erp-modal) para eso, esto no aplica.
+ */
+async function setJustificacionManual(id, nota, user) {
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  if (!(mov.retiro > 0)) {
+    throw new BadRequestError('La justificación manual solo aplica a retiros');
+  }
+  if ((mov.erpLinks || []).length || mov.ficha || (mov.fichaEfectivoLinks || []).length) {
+    throw new BadRequestError('Este movimiento ya tiene una CxC o ficha vinculada');
+  }
+
+  const notaLimpia = (nota ?? '').toString().trim();
+  if (!notaLimpia) throw new BadRequestError('La justificación no puede estar vacía');
+
+  mov.justificacionManual       = notaLimpia;
+  mov.justificacionManualBy     = user._id ?? user.auth0Sub ?? null;
+  mov.justificacionManualNombre = user.nombre ?? null;
+  mov.justificacionManualAt     = new Date();
+
+  const updated = await mov.save();
+
+  emitToBanco(mov.banco, 'bank:movement:updated', {
+    _id:                       updated._id,
+    justificacionManual:       updated.justificacionManual,
+    justificacionManualBy:     updated.justificacionManualBy,
+    justificacionManualNombre: updated.justificacionManualNombre,
+    justificacionManualAt:     updated.justificacionManualAt,
+  });
+
+  return {
+    _id:                       updated._id,
+    justificacionManual:       updated.justificacionManual,
+    justificacionManualBy:     updated.justificacionManualBy,
+    justificacionManualNombre: updated.justificacionManualNombre,
+    justificacionManualAt:     updated.justificacionManualAt,
+  };
+}
+
+async function deleteJustificacionManual(id, user) {
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  if (!mov.justificacionManual) throw new BadRequestError('Este movimiento no tiene justificación manual registrada');
+
+  // Mismo criterio de autoría que deleteFicha(): admin o el propio autor.
+  const userId = user._id ?? user.auth0Sub ?? null;
+  const esAdmin = user?.role === 'admin';
+  const esAutor = mov.justificacionManualBy && userId && mov.justificacionManualBy === userId;
+  if (!esAdmin && !esAutor) {
+    throw new ForbiddenError('Solo el usuario que la registró o un administrador puede eliminarla');
+  }
+
+  mov.justificacionManual       = null;
+  mov.justificacionManualBy     = null;
+  mov.justificacionManualNombre = null;
+  mov.justificacionManualAt     = null;
+
+  const updated = await mov.save();
+
+  emitToBanco(mov.banco, 'bank:movement:updated', {
+    _id:                       updated._id,
+    justificacionManual:       null,
+    justificacionManualBy:     null,
+    justificacionManualNombre: null,
+    justificacionManualAt:     null,
+  });
+
+  return {
+    _id:                       updated._id,
+    justificacionManual:       null,
+    justificacionManualBy:     null,
+    justificacionManualNombre: null,
+    justificacionManualAt:     null,
+  };
+}
+
+/**
  * Quita el documento de respaldo del depósito, sin tocar el folio/ficha — para
  * corregir un archivo adjuntado por error sin tener que borrar y volver a
  * registrar la ficha entera (pedido explícito del usuario, 2026-09-04).
@@ -3784,6 +3872,7 @@ module.exports = {
   importFile, updateStatus, updateErpIds, setErpIds,
   updateFichaEfectivoIds, setFichaEfectivoIds,
   setFicha, deleteFicha, adjuntarImagenFicha,
+  setJustificacionManual, deleteJustificacionManual,
   quitarImagenFicha, obtenerImagenFicha,
   registerErpUnlinkHook, _clearErpUnlinkHooksParaTests,
   getConfig, saveConfig, setSaldoInicial, listCategories, listIdentificadores, importIndividual,

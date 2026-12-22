@@ -635,6 +635,27 @@ router.delete('/movements/:id/ficha',
   }),
 );
 
+// PATCH /api/banks/movements/:id/justificacion-manual — nota de auditoría para un retiro ya
+// 'conciliado' en Fase A sin CxC/ficha que lo respalde (pedido explícito del usuario,
+// 2026-12-22). Mismo permiso que ficha (banks:ficha): misma audiencia que ya deja
+// constancia manual sobre un movimiento.
+router.patch('/movements/:id/justificacion-manual',
+  authenticate,
+  permit('banks:ficha'),
+  asyncHandler(async (req, res) => {
+    res.json(await service.setJustificacionManual(req.params.id, req.body.nota, req.user));
+  }),
+);
+
+// DELETE /api/banks/movements/:id/justificacion-manual — el service valida autoría (admin o autor)
+router.delete('/movements/:id/justificacion-manual',
+  authenticate,
+  permit('banks:ficha'),
+  asyncHandler(async (req, res) => {
+    res.json(await service.deleteJustificacionManual(req.params.id, req.user));
+  }),
+);
+
 // POST /api/banks/movements/:id/ficha/imagen — adjunta la foto/documento de respaldo del
 // depósito a Drive. CORRECCIÓN 2026-09-04 (pedido explícito del usuario): independiente de
 // la ficha — ya no exige que exista una ficha registrada primero (el nombre en Drive usa

@@ -114,7 +114,7 @@ describe('obtenerCruceConPolizas', () => {
 
     expect(BankMovement.find).toHaveBeenCalledWith(
       { _id: { $in: ['mov-1', 'mov-2'] } },
-      'erpLinks folio ficha fichaEfectivoLinks saldoErp',
+      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre justificacionManualAt',
     );
     expect(resultado.lineas).toEqual([
       {
@@ -126,6 +126,9 @@ describe('obtenerCruceConPolizas', () => {
             ficha: null,
             fichaEfectivoLinks: [],
             saldoErp: 1234.56,
+            justificacionManual: null,
+            justificacionManualNombre: null,
+            justificacionManualAt: null,
             cxcs: [{
               serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
               polizas: [{ polizaId: 348, polizaNumero: 802, folioContpaq: { folio: 802, tipo: 'contado' } }],
@@ -142,6 +145,9 @@ describe('obtenerCruceConPolizas', () => {
             ficha: null,
             fichaEfectivoLinks: [],
             saldoErp: 1234.56,
+            justificacionManual: null,
+            justificacionManualNombre: null,
+            justificacionManualAt: null,
             cxcs: [{
               serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
               polizas: [{ polizaId: 348, polizaNumero: 802, folioContpaq: { folio: 802, tipo: 'contado' } }],
@@ -153,6 +159,9 @@ describe('obtenerCruceConPolizas', () => {
             ficha: 'F-0042',
             fichaEfectivoLinks: [],
             saldoErp: null,
+            justificacionManual: null,
+            justificacionManualNombre: null,
+            justificacionManualAt: null,
             cxcs: [{
               serie: 'B0', folioExterno: '260801108', folioFiscal: null,
               polizas: [],
@@ -195,10 +204,54 @@ describe('obtenerCruceConPolizas', () => {
       ficha: null,
       fichaEfectivoLinks: [{ folio: 1234, anio: 2026, sucursal: 'CEDIS', importe: 5667.46 }],
       saldoErp: 5667.46,
+      justificacionManual: null,
+      justificacionManualNombre: null,
+      justificacionManualAt: null,
       cxcs: [],
     }]);
     // Sin CxC real en toda la corrida, Fase B ni se consulta.
     expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
+  });
+
+  test('retiro con justificación manual: se mapea nota/autor/fecha (pedido explícito del usuario, 2026-12-22)', async () => {
+    const run = fakeRun({
+      lineas: [
+        {
+          idx: 0, resultado: 'conciliado', fecha: new Date('2026-12-01'), concepto: 'RETIRO SIN FICHA', deposito: null, retiro: 500, diferencia: null,
+          movementIds: ['mov-1'],
+        },
+      ],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+    const AT = new Date('2026-12-22T10:00:00Z');
+    BankMovement.find.mockReturnValue({
+      lean: jest.fn().mockResolvedValue([{
+        _id: 'mov-1',
+        folio: '060000',
+        ficha: null,
+        saldoErp: null,
+        erpLinks: [],
+        fichaEfectivoLinks: [],
+        justificacionManual: 'Corresponde a pago de nómina, verificado contra recibo físico',
+        justificacionManualNombre: 'Ana',
+        justificacionManualAt: AT,
+      }]),
+    });
+
+    const resultado = await obtenerCruceConPolizas('run-1');
+
+    expect(resultado.lineas[0].movimientos[0]).toEqual({
+      movementId: 'mov-1',
+      folioNumo: '060000',
+      ficha: null,
+      fichaEfectivoLinks: [],
+      saldoErp: null,
+      justificacionManual: 'Corresponde a pago de nómina, verificado contra recibo físico',
+      justificacionManualNombre: 'Ana',
+      justificacionManualAt: AT,
+      cxcs: [],
+    });
   });
 
   test('dedup: un mismo CxC (misma Serie-Folio) repetido en 2 movimientos de la corrida solo se consulta UNA VEZ contra Fase B', async () => {
@@ -246,8 +299,14 @@ describe('obtenerCruceConPolizas', () => {
 
     expect(resultado.lineas[0].diferencia).toBe(25.5);
     expect(resultado.lineas[0].movimientos).toEqual([
-      { movementId: 'mov-1', folioNumo: 'NM-1', ficha: 'F-0001', fichaEfectivoLinks: [], saldoErp: 24.5, cxcs: [] },
-      { movementId: 'mov-2', folioNumo: null, ficha: null, fichaEfectivoLinks: [], saldoErp: null, cxcs: [] },
+      {
+        movementId: 'mov-1', folioNumo: 'NM-1', ficha: 'F-0001', fichaEfectivoLinks: [], saldoErp: 24.5,
+        justificacionManual: null, justificacionManualNombre: null, justificacionManualAt: null, cxcs: [],
+      },
+      {
+        movementId: 'mov-2', folioNumo: null, ficha: null, fichaEfectivoLinks: [], saldoErp: null,
+        justificacionManual: null, justificacionManualNombre: null, justificacionManualAt: null, cxcs: [],
+      },
     ]);
     // Sin ningún CxC real en toda la corrida, Fase B ni se consulta.
     expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();

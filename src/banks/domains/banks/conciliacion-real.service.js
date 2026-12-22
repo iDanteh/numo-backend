@@ -464,6 +464,7 @@ async function listarCorridas({ banco, year, month }) {
  *   lineas:Array<{idx:number, resultado:string, fecha:?Date, concepto:?string,
  *   deposito:?number, movimientos:Array<{movementId:string, ficha:?string,
  *   fichaEfectivoLinks:Array<{folio:?number, anio:?number, sucursal:?string, importe:?number}>,
+ *   justificacionManual:?string, justificacionManualNombre:?string, justificacionManualAt:?Date,
  *   cxcs:Array<{serie:?string, folioExterno:?string, folioFiscal:?string,
  *   polizas:Array<{polizaId:number, polizaNumero:number, folioContpaq:?number}>}>}>}>}>}
  */
@@ -477,7 +478,10 @@ async function obtenerCruceConPolizas(runId) {
     lineas.flatMap((l) => (l.movementIds || []).map((id) => String(id))),
   )];
   const movimientos = movementIds.length
-    ? await BankMovement.find({ _id: { $in: movementIds } }, 'erpLinks folio ficha fichaEfectivoLinks saldoErp').lean()
+    ? await BankMovement.find(
+      { _id: { $in: movementIds } },
+      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre justificacionManualAt',
+    ).lean()
     : [];
   const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
 
@@ -525,6 +529,13 @@ async function obtenerCruceConPolizas(runId) {
           folio: l.folio ?? null, anio: l.anio ?? null, sucursal: l.sucursal ?? null, importe: l.importe ?? null,
         })),
         saldoErp: mov?.saldoErp ?? null,
+        // Nota de auditoría para un retiro ya 'conciliado' sin CxC/ficha que lo respalde
+        // (pedido explícito del usuario, 2026-12-22) -- ver BankMovement.model.js y
+        // bank.service.js#setJustificacionManual. Puramente informativa: no afecta
+        // `resultado` ni el clasificador puro.
+        justificacionManual: mov?.justificacionManual ?? null,
+        justificacionManualNombre: mov?.justificacionManualNombre ?? null,
+        justificacionManualAt: mov?.justificacionManualAt ?? null,
         cxcs,
       };
     });

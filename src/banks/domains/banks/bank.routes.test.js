@@ -1938,3 +1938,84 @@ describe('GET /auxiliar/movimientos', () => {
     expect(args.rolActual).toBeNull();
   });
 });
+
+// PATCH /movements/:id/justificacion-manual (2026-12-22) — nota de auditoría para un retiro
+// ya 'conciliado' en Fase A sin CxC/ficha que lo respalde. Mismo permiso que ficha.
+describe('PATCH /movements/:id/justificacion-manual', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    service.setJustificacionManual = jest.fn();
+    app = express();
+    app.use(express.json());
+    app.use('/', router);
+  });
+
+  test('responde 403 sin banks:ficha', async () => {
+    const res = await request(app)
+      .patch('/movements/mov-1/justificacion-manual')
+      .send({ nota: 'Verificado contra recibo físico' })
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(service.setJustificacionManual).not.toHaveBeenCalled();
+  });
+
+  test('con permiso, delega en service.setJustificacionManual con el id y la nota del body', async () => {
+    service.setJustificacionManual.mockResolvedValue({
+      _id: 'mov-1', justificacionManual: 'Verificado contra recibo físico',
+      justificacionManualBy: 'user-1', justificacionManualNombre: 'Ana', justificacionManualAt: new Date().toISOString(),
+    });
+
+    const res = await request(app)
+      .patch('/movements/mov-1/justificacion-manual')
+      .send({ nota: 'Verificado contra recibo físico' })
+      .set('x-test-permissions', JSON.stringify(['banks:ficha']));
+
+    expect(res.status).toBe(200);
+    expect(res.body.justificacionManual).toBe('Verificado contra recibo físico');
+    expect(service.setJustificacionManual.mock.calls[0][0]).toBe('mov-1');
+    expect(service.setJustificacionManual.mock.calls[0][1]).toBe('Verificado contra recibo físico');
+  });
+});
+
+// DELETE /movements/:id/justificacion-manual (2026-12-22) — el service valida autoría.
+describe('DELETE /movements/:id/justificacion-manual', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    service.deleteJustificacionManual = jest.fn();
+    app = express();
+    app.use(express.json());
+    app.use('/', router);
+  });
+
+  test('responde 403 sin banks:ficha', async () => {
+    const res = await request(app)
+      .delete('/movements/mov-1/justificacion-manual')
+      .set('x-test-permissions', JSON.stringify([]));
+
+    expect(res.status).toBe(403);
+    expect(service.deleteJustificacionManual).not.toHaveBeenCalled();
+  });
+
+  test('con permiso, delega en service.deleteJustificacionManual con el id del movimiento', async () => {
+    service.deleteJustificacionManual.mockResolvedValue({
+      _id: 'mov-1', justificacionManual: null, justificacionManualBy: null,
+      justificacionManualNombre: null, justificacionManualAt: null,
+    });
+
+    const res = await request(app)
+      .delete('/movements/mov-1/justificacion-manual')
+      .set('x-test-permissions', JSON.stringify(['banks:ficha']));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      _id: 'mov-1', justificacionManual: null, justificacionManualBy: null,
+      justificacionManualNombre: null, justificacionManualAt: null,
+    });
+    expect(service.deleteJustificacionManual).toHaveBeenCalledWith('mov-1', expect.anything());
+  });
+});

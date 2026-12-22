@@ -9,6 +9,7 @@ const rbacStore                    = require('../../../shared/services/rbac-stor
 const { PERMISSIONS, MOVEMENT_SCOPE, getMovementScope } = require('../../../shared/config/rbac');
 const service                      = require('./bank.service');
 const conciliacionRealService       = require('./conciliacion-real.service');
+const conciliacionManualPolizaNiService = require('./conciliacion-manual-poliza-ni.service');
 const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
 const {
   registrarAuditoriaEstadoCuenta,
@@ -1401,6 +1402,26 @@ router.get('/conciliacion-real/corridas/:runId/cruce-polizas',
   permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
   asyncHandler(async (req, res) => {
     res.json(await conciliacionRealService.obtenerCruceConPolizas(req.params.runId));
+  }),
+);
+
+// GET /api/banks/conciliacion-real/corridas/:runId/export-poliza-ni?folio=123 — Excel de
+// Póliza NI (Depósitos No Identificados) de esta corrida: formato CONTPAQ con IVA
+// desglosado + 2 pestañas de detalle (Conciliados/Sin conciliar), pedido explícito del
+// usuario 2026-12-22. Deliberadamente separado de /polizas/dni/* (polizas-dni.service.js)
+// -- ver cabecera de conciliacion-manual-poliza-ni.service.js. Sin estado: no persiste
+// nada, el folio se manda por querystring (capturado a mano en el frontend). Mismo
+// permiso que cruce-polizas: es otra vista de lectura sobre la misma corrida.
+router.get('/conciliacion-real/corridas/:runId/export-poliza-ni',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const { buffer, nombre } = await conciliacionManualPolizaNiService.generarPolizaNiExcel({
+      runId: req.params.runId, folioInicial: req.query.folio,
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${nombre}"`);
+    res.send(buffer);
   }),
 );
 

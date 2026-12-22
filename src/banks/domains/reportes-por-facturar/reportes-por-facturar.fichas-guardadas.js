@@ -34,7 +34,9 @@ const _r2c = n => Math.round((Number(n) || 0) * 100) / 100;
 function ventasDeposito(detalle, totalEntregar) {
   const { ENTRADAS } = require('./reportes-por-facturar.fichas');
   const ventas = (detalle ?? []).filter(d => ENTRADAS.includes(d.concepto)).map(d => ({
-    dia: d.dia ?? null, serie: d.serie ?? null, concepto: d.concepto, remision: d.remision ?? null, factura: d.factura ?? null,
+    // Movida de categoría (2026-12-22): Bancos y pólizas siguen con la original (el export reparte los
+    // depósitos por los subtotales de cada apartado).
+    dia: d.dia ?? null, serie: d.serie ?? null, concepto: d.conceptoMovidoDe ?? d.concepto, remision: d.remision ?? null, factura: d.factura ?? null,
     facturaUuid: d.facturaUuid ?? null, esGlobal: !!d.esGlobal, cliente: d.cliente ?? null, cobro: d.cobro ?? null,
     cobradoEl: d.cobradoEl ?? null, importe: _r2c(d.facturado ?? d.importe),
   }));
@@ -82,8 +84,8 @@ async function cajasYaGuardadas({ rfc, cajas }) {
  * denominación — la ficha lleva TODOS los bancos de Bancos (con su cuenta, sin
  * importe; se llena a mano).
  */
-async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [], motivoAgregar = '', calculoId = null }, user) {
-  const { calcularFicha, aplicarAjustesACalculo, listarBancos } = require('./reportes-por-facturar.fichas');
+async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [], motivo = '', agregar = [], motivoAgregar = '', mover = [], motivoMover = '', calculoId = null }, user) {
+  const { calcularFicha, aplicarAjustesACalculo, listarBancos, CATEGORIAS_MOVIBLES } = require('./reportes-por-facturar.fichas');
   const calculos = require('./reportes-por-facturar.fichas-calculo');
   const bancos = (await listarBancos()).map(b => ({ banco: b.banco, numeroCuenta: b.numeroCuenta ?? null, importe: null }));
 
@@ -91,6 +93,11 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   if (!Array.isArray(quitar) || !Array.isArray(agregar) || quitar.length > 5000 || agregar.length > 5000) throw new BadRequestError('Ventas inválidas');
   const m = String(motivo ?? '').trim();
   if (quitar.length && m.length < 5) throw new BadRequestError('Escribe por qué no entran las ventas que retiras');
+  // Mover ventas de categoría (2026-12-22): el renglón destino debe ser uno de los que suman.
+  if (!Array.isArray(mover) || mover.length > 5000) throw new BadRequestError('Ventas inválidas');
+  const mM = String(motivoMover ?? '').trim();
+  if (mover.length && mM.length < 5) throw new BadRequestError('Escribe por qué se mueven las ventas de categoría');
+  if (mover.some(q => !CATEGORIAS_MOVIBLES.includes(q?.a) || !CATEGORIAS_MOVIBLES.includes(q?.concepto) || q.a === q.concepto)) throw new BadRequestError('Elige a qué categoría se mueve cada venta');
   let mA = String(motivoAgregar ?? '').trim();
   // Fuera de plazo (2026-12-17): sucursal bloqueada → no se guarda; las autorizadas van obligatorias.
   const fueraPlazo = require('./reportes-por-facturar.fichas-fuera-plazo');
@@ -105,7 +112,7 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   if (agregar.length && mA.length < 5) {
     mA = `Fuera de plazo autorizado por ${obligatorias[0].autorizada?.por ?? '—'}: ${obligatorias[0].autorizada?.motivo ?? ''}`;
   }
-  const conAjustes = quitar.length || agregar.length;
+  const conAjustes = quitar.length || agregar.length || mover.length;
   // Alertas de efectivo (2026-12-17): solo se agregan ventas dentro del periodo que configuró el administrador
   // (salvo las fuera de plazo autorizadas).
   if (agregar.length) {
@@ -121,6 +128,8 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
   const ajustes = conAjustes ? {
     quitar: quitar.map(q => ({ serie: String(q?.serie ?? ''), dia: String(q?.dia ?? ''), concepto: String(q?.concepto ?? ''), remision: q?.remision ?? null, cobro: q?.cobro ?? null })),
     motivo: m.slice(0, 500), agregar: agregar.map(String), motivoAgregar: mA.slice(0, 500),
+    mover: mover.map(q => ({ serie: String(q?.serie ?? ''), dia: String(q?.dia ?? ''), concepto: q.concepto, remision: q?.remision ?? null, cobro: q?.cobro ?? null, a: q.a })),
+    motivoMover: mM.slice(0, 500), movidoPor: _usuario(user),
   } : null;
   // 2026-12-17: con el cálculo de la ficha generada hace menos de 10 min (mismo usuario, sucursal y
   // fechas) no se vuelve a pedir todo a Kore; si no hay, se recalcula como antes.
@@ -149,13 +158,14 @@ async function guardar({ rfc, centroCostoId, fechaInicio, fechaFin, quitar = [],
     totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
     deposito: ventasDeposito(ficha.detalle, ficha.totales?.totalEntregar),
     retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo, salidasInformativas: !!ficha.salidasInformativas,
+    movidas: ficha._ajustes?.movidas ?? [],
     creadoPor: _usuario(user),
       });
     } catch (err) {
       if (err?.code !== 11000 || intento >= 3) throw err;
     }
   }
-  if (ficha._ajustes) {
+  if (ficha._ajustes && (quitar.length || agregar.length)) {
     await _registrarAjustes({ rfc, doc, ficha, user });
     // Aviso por correo (Alertas de efectivo, 2026-12-17); no detiene ni retrasa el guardado.
     require('./reportes-por-facturar.fichas-alertas').notificarAjustes({
@@ -250,7 +260,7 @@ async function actualizar({ rfc, id }, user) {
   if (actual.estado !== 'vigente') throw new ConflictError('La ficha está cancelada; no se puede actualizar');
 
   const { calcularFicha } = require('./reportes-por-facturar.fichas');
-  const ficha = await calcularFicha({ rfc, centroCostoId: actual.centroCostoId, fechaInicio: actual.fechaInicio, fechaFin: actual.fechaFin, ajustes: { fichaId: actual._id } });
+  const ficha = await calcularFicha({ rfc, centroCostoId: actual.centroCostoId, fechaInicio: actual.fechaInicio, fechaFin: actual.fechaFin, ajustes: { fichaId: actual._id, movidas: actual.movidas ?? [] } });
   if (ficha.incompleta) throw new ConflictError('Kore no respondió alguna caja; vuelve a intentarlo. La ficha no se cambió.');
   if (!ficha.cortes.length) throw new ConflictError('Ya no hay efectivo en la caja en esas fechas; la ficha no se cambió.');
   const otras = (ficha.yaEnFicha ?? []).filter(x => String(x.id) !== String(actual._id));
@@ -270,6 +280,7 @@ async function actualizar({ rfc, id }, user) {
         totales: ficha.totales, cortes: ficha.cortes, detalle: ficha.detalle,
         deposito: ventasDeposito(ficha.detalle, ficha.totales?.totalEntregar),
         retiroEfectivoInformativo: !!ficha.retiroEfectivoInformativo, salidasInformativas: !!ficha.salidasInformativas,
+        movidas: ficha._ajustes?.movidas ?? [],
         actualizadaEn: ahora, actualizadaPor: por,
       },
       $push: { actualizaciones: { en: ahora, por, totalAntes: actual.totales?.totalEntregar ?? null, totalDespues: ficha.totales?.totalEntregar ?? null } },
@@ -277,7 +288,10 @@ async function actualizar({ rfc, id }, user) {
     { new: true },
   ).lean().catch(() => null);
   if (!doc) throw new NotFoundError('Ficha no encontrada o ya cancelada');
-  return { ...doc, id: String(doc._id), advertencias: ficha.advertencias ?? null };
+  const perdidas = ficha._ajustes?.movidasPerdidas ?? [];
+  const advertencias = [...(ficha.advertencias ?? []), ...(perdidas.length
+    ? [`${perdidas.length} venta(s) movida(s) de categoría ya no están en la ficha (${perdidas.map(v => v.remision ?? v.cobro ?? '—').join(', ')}).`] : [])];
+  return { ...doc, id: String(doc._id), advertencias: advertencias.length ? advertencias : null };
 }
 
 /** Solo administrador; libera las cajas para volver a generarlas. */

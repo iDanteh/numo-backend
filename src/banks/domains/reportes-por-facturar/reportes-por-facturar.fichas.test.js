@@ -697,3 +697,41 @@ test('_consignacionIndividualAEfectivo: consignación con factura individual PUE
   expect(detalle.map(d => d.concepto)).toEqual(['efectivoFacturado', 'consignacionFacturada', 'consignacionFacturada', 'consignacionFacturada']);
   expect(filas[0]).toEqual({ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 3000, consignacionFacturada: 7100, totalEntregar: 10100 });
 });
+
+describe('_moverVentas: mover ventas de categoría (2026-12-22)', () => {
+  const armar = () => ({
+    filas: [{ serie: 'A0', dia: '2026-12-19', efectivoFacturado: 100, consignacionFacturada: 5000, cobranzaEfectivo: 0, recibidoCobranza: 7, totalEntregar: 5100 }],
+    detalle: [
+      { serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', remision: 'A0-1', cobro: 'ABO-1', importe: 3000, facturado: 2900 },
+      { serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', remision: 'A0-2', cobro: 'ABO-2', importe: 500, facturado: 500 },
+      { serie: 'A0', dia: '2026-12-19', concepto: 'ventaQuitada', conceptoOriginal: 'consignacionFacturada', remision: 'A0-3', cobro: 'ABO-3', importe: 50 },
+    ],
+  });
+  const pedir = (remision, cobro, a) => ({ serie: 'A0', dia: '2026-12-19', concepto: 'consignacionFacturada', remision, cobro, a });
+  const por = { id: '5', nombre: 'Ana' };
+
+  test('cambia el renglón por lo facturado, deja rastro y no toca el total ni Recibí', () => {
+    const x = armar();
+    const r = fichas._moverVentas({ ...x, ajustes: { mover: [pedir('A0-1', 'ABO-1', 'cobranzaEfectivo')], motivoMover: 'es cobranza', movidoPor: por } });
+    expect(x.filas[0]).toMatchObject({ consignacionFacturada: 2100, cobranzaEfectivo: 2900, efectivoFacturado: 100, recibidoCobranza: 7, totalEntregar: 5100 });
+    expect(x.detalle[0]).toMatchObject({ concepto: 'cobranzaEfectivo', conceptoMovidoDe: 'consignacionFacturada', motivoMover: 'es cobranza', movidaPor: 'Ana' });
+    expect(x.detalle[1].concepto).toBe('consignacionFacturada');
+    expect(r.movidas).toEqual([expect.objectContaining({ remision: 'A0-1', importe: 2900, de: 'consignacionFacturada', a: 'cobranzaEfectivo', motivo: 'es cobranza', por })]);
+  });
+
+  test('una venta retirada o que ya no está no se puede mover', () => {
+    expect(() => fichas._moverVentas({ ...armar(), ajustes: { mover: [pedir('A0-3', 'ABO-3', 'cobranzaEfectivo')] } })).toThrow(/ya no está/);
+    expect(() => fichas._moverVentas({ ...armar(), ajustes: { mover: [pedir('A0-9', 'ABO-9', 'cobranzaEfectivo')] } })).toThrow(/ya no está/);
+  });
+
+  test('↻ Actualizar las vuelve a aplicar con su autor; si una regla ya la clasifica ahí no se mueve; las perdidas se avisan', () => {
+    const x = armar();
+    const en = new Date('2026-12-22T18:00:00Z');
+    const g = (remision, cobro, a) => ({ ...pedir(remision, cobro, a), motivo: 'm', por, en });
+    const r = fichas._moverVentas({ ...x, ajustes: { movidas: [g('A0-1', 'ABO-1', 'efectivoFacturado'), g('A0-2', 'ABO-2', 'consignacionFacturada'), g('A0-9', 'ABO-9', 'abonosEfectivo')] } });
+    expect(x.filas[0]).toMatchObject({ consignacionFacturada: 2100, efectivoFacturado: 3000, totalEntregar: 5100 });
+    expect(r.movidas).toHaveLength(1);
+    expect(r.movidas[0]).toMatchObject({ remision: 'A0-1', en, por });
+    expect(r.perdidas.map(v => v.remision)).toEqual(['A0-9']);
+  });
+});

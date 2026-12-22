@@ -104,6 +104,11 @@ const detalleSchema = new mongoose.Schema({
   motivoAgregar:         String,
   conceptoOriginal:      String,
   ventaQuitadaId:        String,
+  // 2026-12-22 (permiso mover): venta movida de categoría — de cuál, por qué, quién y cuándo.
+  conceptoMovidoDe:      String,
+  motivoMover:           String,
+  movidaPor:             String,
+  movidaEn:              Date,
 }, { _id: false });
 
 const denominacionSchema = new mongoose.Schema({
@@ -152,6 +157,12 @@ const fichaEfectivoSchema = new mongoose.Schema({
     total:  { type: Number, default: null },
     cuadra: { type: Boolean, default: null },
   },
+  // Ventas movidas de categoría (2026-12-22, pedido del usuario): solo cambia el renglón, no el total.
+  // ↻ Actualizar las vuelve a aplicar; al cancelar la ficha se quedan aquí como historial.
+  movidas: [new mongoose.Schema({
+    serie: String, dia: String, remision: String, cobro: String, factura: String, cliente: String, importe: Number,
+    de: String, a: String, motivo: String, por: { id: String, nombre: String }, en: Date,
+  }, { _id: false })],
   anexoActualizadoEn: { type: Date, default: null },
   estado:         { type: String, enum: ['vigente', 'cancelada'], default: 'vigente' },
   creadoPor:      { id: String, nombre: String },

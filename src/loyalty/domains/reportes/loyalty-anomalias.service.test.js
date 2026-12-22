@@ -19,7 +19,7 @@
 const { Op } = require('sequelize');
 const { sequelize } = require('../../../config/database.postgres');
 const {
-  LoyaltyCard, LoyaltyPointsLedger, LoyaltyAdjustmentReason, LoyaltySecurityEvent,
+  LoyaltyCard, LoyaltyPointsLedger, LoyaltyAdjustmentReason, LoyaltySecurityEvent, CentroCosto,
 } = require('../../../shared/models/postgres');
 const {
   generarReporteAnomalias, UMBRAL_AJUSTE_LIBRE, FRACCION_CHURNING,
@@ -60,6 +60,22 @@ describe('loyalty-anomalias.service (integración Postgres)', () => {
 
   beforeAll(async () => {
     await sequelize.authenticate();
+
+    // Solo las 4 tablas que este test necesita (no el syncModels() completo de
+    // la app) — mismo criterio que global-config.service.test.js. En un
+    // Postgres persistente de desarrollo estas tablas ya existen de antes, por
+    // lo que su ausencia pasaba desapercibida: en el Postgres efímero y vacío
+    // de CI (services.postgres del workflow, sin ningún paso de sync previo)
+    // el INSERT de abajo fallaba con "relation does not exist". Orden fijo por
+    // FK: LoyaltyPointsLedger referencia loyalty_cards, centros_costo Y
+    // loyalty_adjustment_reasons (confirmado corriendo el sync contra una base
+    // vacía de verdad, no asumido) — las 3 tienen que existir ANTES. Mismo
+    // orden que shared/models/postgres/index.js#syncModels.
+    await LoyaltyCard.sync({ force: false });
+    await LoyaltyAdjustmentReason.sync({ force: false });
+    await CentroCosto.sync({ force: false });
+    await LoyaltyPointsLedger.sync({ force: false });
+    await LoyaltySecurityEvent.sync({ force: false });
 
     const reasonLibre = await LoyaltyAdjustmentReason.create({
       clave: REASON_LIBRE_CLAVE, nombre: 'Corrección (test)', puntosFijos: null, categoria: 'ajuste',

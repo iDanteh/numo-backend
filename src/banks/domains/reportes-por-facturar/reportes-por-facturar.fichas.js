@@ -1237,10 +1237,13 @@ function _consignacionIndividualAEfectivo({ filas, detalle }) {
   }
 }
 
+// 2026-12-22 (pedido del usuario: MUNICIPIO VILLA DE TUTUTEPEC, $9,139.82, CEDIS 19-dic): también lo cobrado
+// en días anteriores cuya factura individual se timbró este día — suma en el total de esta ficha y no va en
+// ninguna global ni contó el día del cobro (ahí iba sin factura).
 function _contadoFacturado({ filas, detalle }) {
   for (const f of filas) f.contadoFacturadoEfectivo = 0;
   for (const d of detalle) {
-    if (d.cobradoEl || d.saldoFavorDe || !d.factura || d.esGlobal !== false) continue;
+    if (d.saldoFavorDe || !d.factura || d.esGlobal !== false) continue;
     if (!CONCEPTOS_CONTADO.has(d.concepto) && !_esJuntaMostrador(d)) continue;
     const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
     if (f) { f.contadoFacturadoEfectivo = _r2(f.contadoFacturadoEfectivo + (Number(d.importe) || 0)); d.recibi = 'contadoFacturadoEfectivo'; }

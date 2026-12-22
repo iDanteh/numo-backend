@@ -737,3 +737,40 @@ describe('_moverVentas: mover ventas de categoría (2026-12-22)', () => {
     expect(r.perdidas.map(v => v.remision)).toEqual(['A0-9']);
   });
 });
+
+// 2026-12-22 (pedido del usuario: PEDRO JAIME CRUZ, CEDIS 21-dic): contra entrega cobrado como abono (ABO)
+// con el 4% bonificado 11 min después → como un CCE, no Abonos en efectivo.
+describe('pago contra entrega cobrado como ABO', () => {
+  const info = { tipoPago: 'PUE', nombreTipoMovimiento: 'PAGO CONTRA ENTREGA', abonos: [
+    { movimiento: 'ABO-261222633', forma: 'EFECTIVO', fecha: '2026-12-21T22:28:32Z', importe: 1343.33, saldo: 55.98 },
+    { movimiento: 'RET-261215173', forma: null, fecha: '2026-12-21T22:39:43Z', importe: 55.98, saldo: 0 },
+  ] };
+  const c = x => fichas._clasificar({ cobro: 'ABO-261222633', info, ...x }).concepto;
+  test('facturado → efectivoFacturado; sin factura, PPD y otros tipos siguen igual', () => {
+    expect(c({ facturada: true })).toBe('efectivoFacturado');
+    expect(c({ facturada: false })).toBe('abonosEfectivo');
+    expect(c({ facturada: true, info: { ...info, tipoPago: 'PPD' } })).toBe('cobranzaEfectivo');
+    expect(c({ facturada: true, info: { ...info, nombreTipoMovimiento: 'FACTURADO' } })).toBe('abonosEfectivo');
+  });
+  test('con global pasa a Consignación facturada por lo que sumó (sin BN); con individual no', () => {
+    const base = { serie: 'A0', dia: '2026-12-21', concepto: 'efectivoFacturado', tipoVenta: 'PAGO CONTRA ENTREGA', cobro: 'ABO-1' };
+    const filas = [{ serie: 'A0', dia: '2026-12-21', efectivoFacturado: 1500, consignacionFacturada: 0 }];
+    const detalle = [{ ...base, esGlobal: true, importe: 1010, facturado: 1000 }, { ...base, esGlobal: false, importe: 500, facturado: 500 }];
+    fichas._contraEntregaGlobalAConsignacion({ filas, detalle });
+    expect(detalle.map(d => d.concepto)).toEqual(['consignacionFacturada', 'efectivoFacturado']);
+    expect(filas[0]).toMatchObject({ efectivoFacturado: 500, consignacionFacturada: 1000 });
+  });
+});
+
+// 2026-12-22: ↻ Actualizar la ficha 12015 quitaba las individuales de días anteriores por estar en ella misma.
+test('_yaSumadosEnOtroDia: la propia ficha (mismo día y caja) no cuenta; otro día u otra caja sí', () => {
+  const g = [
+    { folio: 12015, detalle: [{ serie: 'A0', dia: '2026-12-19', cobro: 'CPF-1', concepto: 'efectivoFacturado' }] },
+    { folio: 12014, detalle: [
+      { serie: 'A0', dia: '2026-12-18', cobro: 'ABO-2', concepto: 'cobranzaEfectivo' },
+      { serie: 'A0', dia: '2026-12-18', cobro: 'CPF-1', concepto: 'efectivoPorFacturar' }] },
+    { folio: 5, detalle: [{ serie: 'B0', dia: '2026-12-19', cobro: 'ABO-3', concepto: 'efectivoFacturado' }] },
+  ];
+  expect(fichas._yaSumadosEnOtroDia(g, ['CPF-1', 'ABO-2', 'ABO-3'], { serie: 'A0', dia: '2026-12-19' })
+    .map(x => [x.ficha.folio, x.cobro])).toEqual([[12014, 'ABO-2'], [5, 'ABO-3']]);
+});

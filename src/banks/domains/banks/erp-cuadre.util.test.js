@@ -19,11 +19,11 @@ describe('erpDiferencia', () => {
     expect(erpDiferencia({ saldoErp: null, erpLinks: [{ a: 1 }], deposito: 100 })).toBeNull();
   });
 
-  test('null si no hay erpLinks (array vacío)', () => {
-    expect(erpDiferencia({ saldoErp: 100, erpLinks: [], deposito: 100 })).toBeNull();
+  test('null si no hay erpLinks ni fichaEfectivoLinks (ambos vacíos)', () => {
+    expect(erpDiferencia({ saldoErp: 100, erpLinks: [], fichaEfectivoLinks: [], deposito: 100 })).toBeNull();
   });
 
-  test('null si erpLinks es undefined', () => {
+  test('null si erpLinks y fichaEfectivoLinks son undefined', () => {
     expect(erpDiferencia({ saldoErp: 100, deposito: 100 })).toBeNull();
   });
 
@@ -45,6 +45,19 @@ describe('erpDiferencia', () => {
 
   test('sin depósito ni retiro -> bankAmount=0', () => {
     expect(erpDiferencia({ saldoErp: 5, erpLinks: [{}], deposito: null, retiro: null })).toBe(-5);
+  });
+
+  // Bug real corregido (pedido explícito del usuario): el gate antes solo miraba
+  // erpLinks. saldoErp se arma sumando erpLinks + fichaEfectivoLinks (ver
+  // bank.service.js#aplicarLogicaErp), así que un movimiento vinculado SOLO a una
+  // Ficha de efectivo (sin CxC) ya tenía saldoErp pero el gate igual devolvía
+  // null, dejando la columna Diferencia en "—".
+  test('calcula diferencia con solo fichaEfectivoLinks (sin erpLinks)', () => {
+    expect(erpDiferencia({ saldoErp: 90, erpLinks: [], fichaEfectivoLinks: [{}], deposito: 100 })).toBeCloseTo(10, 5);
+  });
+
+  test('calcula diferencia combinando erpLinks y fichaEfectivoLinks', () => {
+    expect(erpDiferencia({ saldoErp: 100, erpLinks: [{}], fichaEfectivoLinks: [{}], deposito: 100 })).toBe(0);
   });
 });
 
@@ -79,13 +92,17 @@ describe('erpCuadra', () => {
     expect(erpCuadra({ saldoErp: 50, erpLinks: [{}], deposito: null, retiro: 50 })).toBe(true);
     expect(erpCuadra({ saldoErp: 48, erpLinks: [{}], deposito: null, retiro: 50 })).toBe(false);
   });
+
+  test('cuadra con solo fichaEfectivoLinks (sin erpLinks)', () => {
+    expect(erpCuadra({ saldoErp: 100, erpLinks: [], fichaEfectivoLinks: [{}], deposito: 100 })).toBe(true);
+  });
 });
 
 describe('ERP_DIFERENCIA_AGG_EXPR', () => {
   // No se ejecuta contra Mongo real acá (ver bank.service.exportMovements.test.js
   // para el pipeline completo) — solo se verifica que la forma del expr sea la
   // esperada por aggregation ($cond con el mismo gate y fórmula que erpDiferencia).
-  test('tiene la forma $cond con el gate saldoErp!=null && erpLinks.length>0', () => {
+  test('tiene la forma $cond con el gate saldoErp!=null && (erpLinks.length>0 || fichaEfectivoLinks.length>0)', () => {
     expect(ERP_DIFERENCIA_AGG_EXPR).toHaveProperty('$cond');
     expect(Array.isArray(ERP_DIFERENCIA_AGG_EXPR.$cond)).toBe(true);
     expect(ERP_DIFERENCIA_AGG_EXPR.$cond).toHaveLength(3);
@@ -93,7 +110,10 @@ describe('ERP_DIFERENCIA_AGG_EXPR', () => {
     expect(gate).toEqual({
       $and: [
         { $ne: ['$saldoErp', null] },
-        { $gt: [{ $size: { $ifNull: ['$erpLinks', []] } }, 0] },
+        { $or: [
+          { $gt: [{ $size: { $ifNull: ['$erpLinks', []] } }, 0] },
+          { $gt: [{ $size: { $ifNull: ['$fichaEfectivoLinks', []] } }, 0] },
+        ] },
       ],
     });
     expect(thenExpr).toEqual({

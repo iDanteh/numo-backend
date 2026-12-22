@@ -112,7 +112,10 @@ describe('obtenerCruceConPolizas', () => {
 
     const resultado = await obtenerCruceConPolizas('run-1');
 
-    expect(BankMovement.find).toHaveBeenCalledWith({ _id: { $in: ['mov-1', 'mov-2'] } }, 'erpLinks folio ficha saldoErp');
+    expect(BankMovement.find).toHaveBeenCalledWith(
+      { _id: { $in: ['mov-1', 'mov-2'] } },
+      'erpLinks folio ficha fichaEfectivoLinks saldoErp',
+    );
     expect(resultado.lineas).toEqual([
       {
         idx: 0, resultado: 'registrado', fecha: run.lineas[0].fecha, concepto: 'PAGO E0', deposito: 1234.56, retiro: null, diferencia: null,
@@ -121,6 +124,7 @@ describe('obtenerCruceConPolizas', () => {
             movementId: 'mov-1',
             folioNumo: 'NM-000123',
             ficha: null,
+            fichaEfectivoLinks: [],
             saldoErp: 1234.56,
             cxcs: [{
               serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
@@ -136,6 +140,7 @@ describe('obtenerCruceConPolizas', () => {
             movementId: 'mov-1',
             folioNumo: 'NM-000123',
             ficha: null,
+            fichaEfectivoLinks: [],
             saldoErp: 1234.56,
             cxcs: [{
               serie: 'E0', folioExterno: '260700017', folioFiscal: '19D73BD8-...',
@@ -146,6 +151,7 @@ describe('obtenerCruceConPolizas', () => {
             movementId: 'mov-2',
             folioNumo: null,
             ficha: 'F-0042',
+            fichaEfectivoLinks: [],
             saldoErp: null,
             cxcs: [{
               serie: 'B0', folioExterno: '260801108', folioFiscal: null,
@@ -155,6 +161,44 @@ describe('obtenerCruceConPolizas', () => {
         ],
       },
     ]);
+  });
+
+  test('identificado por fichaEfectivoLinks: se mapea folio/anio/sucursal/importe de cada link (Caso real 2026-12-22, Ref. 301314)', async () => {
+    const run = fakeRun({
+      lineas: [
+        {
+          idx: 0, resultado: 'registrado', fecha: new Date('2026-11-01'), concepto: 'DEPOSITO EN EFECTIVO | Ref. 301314', deposito: 5667.96, retiro: null, diferencia: 0.5,
+          movementIds: ['mov-1'],
+        },
+      ],
+    });
+    ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+    BankMovement.find.mockReturnValue({
+      lean: jest.fn().mockResolvedValue([{
+        _id: 'mov-1',
+        folio: '056252',
+        ficha: null,
+        saldoErp: 5667.46,
+        erpLinks: [],
+        fichaEfectivoLinks: [
+          { fichaEfectivoId: 'fe-1', folio: 1234, anio: 2026, sucursal: 'CEDIS', centroCostoId: 7, importe: 5667.46 },
+        ],
+      }]),
+    });
+
+    const resultado = await obtenerCruceConPolizas('run-1');
+
+    expect(resultado.lineas[0].movimientos).toEqual([{
+      movementId: 'mov-1',
+      folioNumo: '056252',
+      ficha: null,
+      fichaEfectivoLinks: [{ folio: 1234, anio: 2026, sucursal: 'CEDIS', importe: 5667.46 }],
+      saldoErp: 5667.46,
+      cxcs: [],
+    }]);
+    // Sin CxC real en toda la corrida, Fase B ni se consulta.
+    expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
   });
 
   test('dedup: un mismo CxC (misma Serie-Folio) repetido en 2 movimientos de la corrida solo se consulta UNA VEZ contra Fase B', async () => {
@@ -202,8 +246,8 @@ describe('obtenerCruceConPolizas', () => {
 
     expect(resultado.lineas[0].diferencia).toBe(25.5);
     expect(resultado.lineas[0].movimientos).toEqual([
-      { movementId: 'mov-1', folioNumo: 'NM-1', ficha: 'F-0001', saldoErp: 24.5, cxcs: [] },
-      { movementId: 'mov-2', folioNumo: null, ficha: null, saldoErp: null, cxcs: [] },
+      { movementId: 'mov-1', folioNumo: 'NM-1', ficha: 'F-0001', fichaEfectivoLinks: [], saldoErp: 24.5, cxcs: [] },
+      { movementId: 'mov-2', folioNumo: null, ficha: null, fichaEfectivoLinks: [], saldoErp: null, cxcs: [] },
     ]);
     // Sin ningún CxC real en toda la corrida, Fase B ni se consulta.
     expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();

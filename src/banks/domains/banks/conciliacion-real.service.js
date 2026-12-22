@@ -462,7 +462,8 @@ async function listarCorridas({ banco, year, month }) {
  * @param {string} runId
  * @returns {Promise<{runId:string, banco:string, year:number, month:number,
  *   lineas:Array<{idx:number, resultado:string, fecha:?Date, concepto:?string,
- *   deposito:?number, movimientos:Array<{movementId:string,
+ *   deposito:?number, movimientos:Array<{movementId:string, ficha:?string,
+ *   fichaEfectivoLinks:Array<{folio:?number, anio:?number, sucursal:?string, importe:?number}>,
  *   cxcs:Array<{serie:?string, folioExterno:?string, folioFiscal:?string,
  *   polizas:Array<{polizaId:number, polizaNumero:number, folioContpaq:?number}>}>}>}>}>}
  */
@@ -476,7 +477,7 @@ async function obtenerCruceConPolizas(runId) {
     lineas.flatMap((l) => (l.movementIds || []).map((id) => String(id))),
   )];
   const movimientos = movementIds.length
-    ? await BankMovement.find({ _id: { $in: movementIds } }, 'erpLinks folio ficha saldoErp').lean()
+    ? await BankMovement.find({ _id: { $in: movementIds } }, 'erpLinks folio ficha fichaEfectivoLinks saldoErp').lean()
     : [];
   const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
 
@@ -515,6 +516,14 @@ async function obtenerCruceConPolizas(runId) {
         // sin esto, la UI no podía distinguir "sin CxC vinculadas" de "identificado,
         // pero con ficha" (ver conciliacion-matching.pure.js, misma noción de ficha).
         ficha: mov?.ficha ?? null,
+        // Identificado por Ficha de efectivo (fichaEfectivoLinks[], "Fichas de efectivo ↔
+        // Depósito en efectivo") -- mismo motivo que `ficha` arriba: sin esto la UI
+        // mostraba "Sin CxC vinculadas" para movimientos que SÍ estaban identificados,
+        // solo que por esta vía en vez de ficha legacy o CxC (caso real 2026-12-22,
+        // Ref. 301314).
+        fichaEfectivoLinks: (mov?.fichaEfectivoLinks || []).map((l) => ({
+          folio: l.folio ?? null, anio: l.anio ?? null, sucursal: l.sucursal ?? null, importe: l.importe ?? null,
+        })),
         saldoErp: mov?.saldoErp ?? null,
         cxcs,
       };

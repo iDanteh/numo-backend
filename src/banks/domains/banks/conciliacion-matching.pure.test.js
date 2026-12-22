@@ -1536,6 +1536,40 @@ describe('_clasificarCandidato — identificado por ficha, sin CxC (Caso real 20
   });
 });
 
+describe('_clasificarCandidato — identificado por fichaEfectivoLinks, sin CxC (Caso real 2026-12-22, Ref. 301314)', () => {
+  test('identificado por fichaEfectivoLinks con diferencia dentro de ERP_TOLERANCE ($1) -> registrado, no diferencia', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 5667.96, status: 'identificado', saldoErp: 5667.46,
+      erpLinks: [], fichaEfectivoLinks: [{ fichaEfectivoId: 'f1', importe: 5667.46 }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'registrado', conciliado: false, diferencia: 0.5 });
+  });
+
+  test('identificado por fichaEfectivoLinks con diferencia exacta cero -> registrado', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 5667.96, status: 'identificado', saldoErp: 5667.96,
+      erpLinks: [], fichaEfectivoLinks: [{ fichaEfectivoId: 'f1', importe: 5667.96 }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'registrado', conciliado: false, diferencia: 0 });
+  });
+
+  test('fichaEfectivoLinks vacío y sin ficha legacy -> sigue siendo diferencia (no inventar identificación)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: null,
+      erpLinks: [], ficha: null, fichaEfectivoLinks: [],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'diferencia', conciliado: false, diferencia: null });
+  });
+
+  test('fichaEfectivoLinks presente pero erpLinks NO vacío -> el flujo normal de CxC manda', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: 'UUID-1' }], fichaEfectivoLinks: [{ fichaEfectivoId: 'f1', importe: 1000 }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+  });
+});
+
 describe('_clasificarCandidato — tolerancia epsilon para ruido de punto flotante (Caso real 2026-12-16, Ref. 0019663012)', () => {
   test('diferencia prácticamente cero por redondeo (-3.6e-12) con CxC facturadas -> conciliado, NO diferencia', () => {
     const cand = fakeCand({

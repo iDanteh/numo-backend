@@ -5,8 +5,8 @@
 // CONTPAQ de las pólizas de Ingreso).
 //
 // Decisiones del usuario (21-dic):
-//  - Entran solo los depósitos que en Bancos siguen en estatus "No identificado" (no 'otros',
-//    no 'reclasificado'), con el mismo criterio que la columna "No identificados" de Bancos:
+//  - Entran los depósitos que en Bancos siguen en estatus "No identificado" y, desde el 23-dic
+//    (pedido del usuario), también los "Por conciliar" ('reclasificado'); 'otros' no. Mismo criterio que la columna "No identificados" de Bancos:
 //    activo, no oculto, depósito > 0, fecha dentro del periodo. El importe es lo
 //    no cubierto por CxC (depósito − saldoErp ligado), igual que "saldo pendiente" de Bancos.
 //  - Una póliza por banco, todas en el mismo Excel (una pestaña por banco).
@@ -14,7 +14,7 @@
 //  - Solo se registra la póliza: Bancos no cambia. Un depósito que ya está en una póliza DNI
 //    vigente no vuelve a entrar; si después se identifica, la lista lo avisa.
 //  - Reversión (2026-12-21): por periodo, los depósitos de pólizas DNI vigentes que se
-//    identificaron (o pasaron a otros / reclasificado, se ocultaron o eliminaron) dentro del
+//    identificaron (o pasaron a otros, se ocultaron o eliminaron; pasar a "Por conciliar" no cuenta) dentro del
 //    periodo → cargo 2103030001 / abono banco, una pestaña por banco, fecha = fin del periodo,
 //    póliza de Diario. Su póliza de Ingreso/Cobranza vuelve a cargar el banco normalmente.
 
@@ -30,6 +30,8 @@ const SEGMENTO = 1;                        // columna I (sin sucursal: igual que
 const TIPO_CONTPAQ = { dni: 1, reversion: 3 }; // 1 = Ingreso (como las pólizas de Ingreso), 3 = Diario
 const MESES = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO',
   'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
+// Estatus de Bancos que entran a la póliza DNI (null = sin estatus, igual que no identificado).
+const ESTADOS_DNI = ['no_identificado', 'reclasificado', null];
 const FECHA_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const _r2 = n => Math.round((Number(n) || 0) * 100) / 100;
@@ -91,15 +93,16 @@ async function candidatos({ fechaInicio, fechaFin, excluirId = null }) {
   const movs = await BankMovement.find({
     isActive: true,
     oculto:   { $ne: true },
-    status:   { $in: ['no_identificado', null] },
+    status:   { $in: ESTADOS_DNI },
     deposito: { $gt: 0 },
     fecha:    { $gte: _inicioDia(fechaInicio), $lte: _finDia(fechaFin) },
-  }).select('_id banco fecha folio concepto deposito saldoErp referenciaNumerica numeroAutorizacion').sort({ banco: 1, fecha: 1, folio: 1 }).lean();
+  }).select('_id banco fecha folio concepto deposito saldoErp status referenciaNumerica numeroAutorizacion').sort({ banco: 1, fecha: 1, folio: 1 }).lean();
 
   const ya = await _yaEnPolizaVigente(movs.map(m => String(m._id)), excluirId);
   const porBanco = new Map();
   const yaEnPoliza = [];
   const sinCuenta = new Map();
+  const porConciliar = { movimientos: 0, total: 0 };
   for (const m of movs) {
     const monto = _montoDni(m);
     if (monto < 0.01) continue;
@@ -107,6 +110,7 @@ async function candidatos({ fechaInicio, fechaFin, excluirId = null }) {
       movimientoId: String(m._id), fecha: m.fecha, dia: _dia(m.fecha), folio: m.folio ?? null,
       referencia: m.referenciaNumerica || m.numeroAutorizacion || null,
       concepto: String(m.concepto ?? '').trim(), deposito: _r2(m.deposito), monto,
+      estado: m.status ?? 'no_identificado',
     };
     const previa = ya.get(fila.movimientoId);
     if (previa) { yaEnPoliza.push({ ...fila, banco: m.banco, ...previa }); continue; }
@@ -120,6 +124,7 @@ async function candidatos({ fechaInicio, fechaFin, excluirId = null }) {
     const b = porBanco.get(m.banco);
     b.movimientos.push(fila);
     b.total = _r2(b.total + monto);
+    if (fila.estado === 'reclasificado') { porConciliar.movimientos += 1; porConciliar.total = _r2(porConciliar.total + monto); }
   }
   const bancos = [...porBanco.values()];
   return {
@@ -127,6 +132,7 @@ async function candidatos({ fechaInicio, fechaFin, excluirId = null }) {
     bancos,
     total: _r2(bancos.reduce((s, b) => s + b.total, 0)),
     movimientos: bancos.reduce((s, b) => s + b.movimientos.length, 0),
+    porConciliar,
     yaEnPoliza,
     sinCuenta: [...sinCuenta.values()],
   };
@@ -162,11 +168,11 @@ async function _yaRevertidos(ids, excluirId = null) {
   return res;
 }
 
-/** Estado actual en Bancos de un depósito de póliza DNI: null si sigue no identificado. */
+/** Estado actual en Bancos de un depósito de póliza DNI: null si sigue no identificado o por conciliar. */
 function _estadoSalida(a) {
   if (!a || a.isActive === false) return 'eliminado';
   if (a.oculto === true) return 'oculto';
-  if (a.status == null || a.status === 'no_identificado') return null;
+  if (ESTADOS_DNI.includes(a.status ?? null)) return null;
   return a.status;
 }
 
@@ -198,7 +204,7 @@ async function generar({ fechaInicio, fechaFin, folioInicial }, user) {
 
 /**
  * Reversión: depósitos de pólizas DNI vigentes que salieron de "No identificado" (identificado,
- * otros, reclasificado, oculto o eliminado) con fecha de salida dentro del periodo y que no están
+ * otros, oculto o eliminado; "Por conciliar" sigue siendo DNI) con fecha de salida dentro del periodo y que no están
  * en otra reversión vigente. Por banco; el importe es el mismo con el que entraron a la DNI.
  */
 async function candidatosReversion({ fechaInicio, fechaFin, excluirId = null }) {

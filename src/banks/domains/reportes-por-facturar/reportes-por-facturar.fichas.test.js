@@ -515,6 +515,26 @@ test('_contadoFacturado: sucursal junta con factura individual sí cuenta', () =
   expect(detalle.map(d => d.recibi)).toEqual(['contadoFacturadoEfectivo', 'recibidoMostrador', 'recibidoOtrasSucursales']);
 });
 
+// 2026-12-23 (pedido del usuario, FERROCARRIL 23-dic): lo cobrado en mostrador sin factura suma en "Recibí
+// efectivo"; lo que se facturó otro día no (la global ya lo cuenta en el mostrador: sería doble).
+test('_pendienteFacturar: solo mostrador sin ninguna factura', () => {
+  const filas = [{ serie: 'F0', dia: '2026-12-23', totalEntregar: 406.93 }, { serie: 'F0', dia: '2026-12-24' }];
+  const base = { serie: 'F0', dia: '2026-12-23', factura: null };
+  const detalle = [
+    { ...base, concepto: 'efectivoPorFacturar', recibi: 'recibidoMostrador', importe: 1111.54 },
+    { ...base, concepto: 'efectivoPorFacturar', recibi: 'recibidoMostrador', importe: 181.32, saldoDespues: 0 },
+    { ...base, concepto: 'cobroOtraSucursalSinFactura', recibi: 'recibidoMostrador', importe: 10 }, // junta (I0 en CEDIS)
+    { ...base, concepto: 'efectivoPorFacturar', recibi: 'recibidoMostrador', importe: 500, facturaPosterior: 'F0-9' },
+    { ...base, concepto: 'cobroOtraSucursalSinFactura', recibi: 'recibidoOtrasSucursales', importe: 70 },
+    { ...base, concepto: 'efectivoFacturado', recibi: 'contadoFacturadoEfectivo', factura: 'F0-1', importe: 406.93 },
+  ];
+  fichas._pendienteFacturar({ filas, detalle });
+  expect(filas.map(f => f.pendienteFacturarEfectivo)).toEqual([1302.86, 0]);
+  expect(filas[0].totalEntregar).toBe(406.93);
+  expect(detalle.map(d => d.recibi)).toEqual(['pendienteFacturarEfectivo', 'pendienteFacturarEfectivo', 'pendienteFacturarEfectivo',
+    'recibidoMostrador', 'recibidoOtrasSucursales', 'contadoFacturadoEfectivo']);
+});
+
 test('_juntaPpdACobranza: sucursal junta con factura individual PPD va a Cobranza, no a Contado facturado', () => {
   const filas = [{ serie: 'A0', dia: '2026-12-09', recibidoMostrador: 1000, recibidoCobranza: 50 }];
   const ppd = (d, v) => Object.defineProperty(d, '_facturaPpd', { value: v, enumerable: false });

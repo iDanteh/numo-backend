@@ -42,6 +42,7 @@ jest.mock('./reportes-por-facturar.fichas-alertas', () => ({
   notificarBloqueo: jest.fn(async () => true),
   notificarDesbloqueo: jest.fn(async () => true),
 }));
+jest.mock('./reportes-por-facturar.fichas-historial', () => ({ registrar: jest.fn(async () => {}), registrarBloqueo: jest.fn(async () => {}) }));
 let mockSeqLib = 0;
 jest.mock('../../shared/models/Counter', () => ({
   findById: jest.fn(() => ({ lean: async () => (mockSeqLib ? { seq: mockSeqLib } : null) })),

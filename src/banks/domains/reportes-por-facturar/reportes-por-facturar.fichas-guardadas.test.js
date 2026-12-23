@@ -3,6 +3,7 @@
 // Fichas de efectivo guardadas (2026-11-05): folio, todos los bancos (2026-11-17, sin
 // elegir banco ni denominación), una caja en una sola ficha vigente, cancelar solo admin.
 jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn(), create: jest.fn(), findOneAndUpdate: jest.fn(), findOne: jest.fn(), collection: { dropIndex: jest.fn(async () => ({})) } }));
+jest.mock('./reportes-por-facturar.fichas-historial', () => ({ registrar: jest.fn(async () => {}), registrarCancelacion: jest.fn(async () => {}) }));
 jest.mock('./VentaQuitadaFicha.model', () => ({ find: jest.fn(() => ({ lean: async () => [], sort: () => ({ lean: async () => [] }) })), insertMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({})), deleteMany: jest.fn(async () => ({})) }));
 jest.mock('../../shared/models/Counter', () => ({ nextSeq: jest.fn(async () => ({ seq: 1 })) }));
 jest.mock('../users/permisos-solo-admin', () => ({ esAdmin: jest.fn() }));

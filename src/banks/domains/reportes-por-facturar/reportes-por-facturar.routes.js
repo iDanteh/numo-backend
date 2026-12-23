@@ -208,6 +208,16 @@ router.post('/fichas/fuera-plazo/liberar/revertir', authenticate, permit(PERM_FI
   res.json(await fueraPlazo.revertirLiberacion({ rfc, numero, motivo, centroCostoIds: permitidas }, req.user));
 }));
 
+// GET /fichas/ventas-historial?rfc=&ventaId=|q= (2026-12-23): movimientos de una venta retirada (o de las que
+// coincidan con la remisión, factura o cobro). Con el permiso de Fuera de plazo o el de Ventas.
+router.get('/fichas/ventas-historial', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req)) && !(await _puedeVentas(req))) throw new ForbiddenError('No tienes permiso para ver el historial de las ventas retiradas');
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  const { rfc, ventaId, q } = req.query;
+  res.json(await require('./reportes-por-facturar.fichas-historial').consultar({ rfc, ventaId, q, centroCostoIds: permitidas }));
+}));
+
 // Alertas de efectivo (2026-12-17): configuración que solo el administrador ve y cambia (Central de
 // configuración): días de las ventas en "Agregar", correos (Brevo) y avisos de quitar / agregar.
 const fichasAlertas = require('./reportes-por-facturar.fichas-alertas');

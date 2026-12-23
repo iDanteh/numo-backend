@@ -113,7 +113,11 @@ const INFORMATIVOS = ['retiroEfectivo', 'depositoEfectivo', 'saldoFavor', 'bonif
   // contadoFacturadoEfectivo (2026-11-30, pedido del usuario: hoja CONTADO FACTURADO de su Excel, CEDIS
   // 21-nov 14,276.76 = CID PACHECO A0-261103464 + MATEOS SANCHEZ A0-261100733): efectivo cobrado ese día
   // en la caja con FACTURA INDIVIDUAL (no global); "Mostrador Kore - Efectivo" solo cuenta globales.
-  'contadoFacturadoEfectivo', ...DOTACIONES,
+  'contadoFacturadoEfectivo',
+  // pendienteFacturarEfectivo (2026-12-23, pedido del usuario: "¿no en Recibí efectivo sí debería sumar?",
+  // FERROCARRIL 23-dic $37,169.83): efectivo de mostrador cobrado ese día que aún no tiene factura. Suma en
+  // "Recibí efectivo", nunca en el total a depositar. Ver _pendienteFacturar.
+  'pendienteFacturarEfectivo', ...DOTACIONES,
   // ventaQuitada (2026-12-17, botón "Ventas"): venta facturada quitada de la ficha con su motivo; no suma.
   'ventaQuitada'];
 // Efectivo de consignación SIN factura (2026-11-25): no suma al total; va al final del anexo.
@@ -1269,6 +1273,24 @@ function _contadoFacturado({ filas, detalle }) {
   }
 }
 
+/**
+ * "Cobrado, pendiente de facturar" de "Recibí efectivo" (2026-12-23, ver INFORMATIVOS): el mostrador sale de
+ * las globales, así que antes de timbrarlas lo cobrado no aparecía. Solo lo que NO tiene ninguna factura:
+ * si ya se timbró otro día (`facturaPosterior`), la global ya lo cuenta en el mostrador del día de sus ventas
+ * (y la individual en Contado facturado del día en que se timbró) → aquí se contaría dos veces. Lo de otras
+ * sucursales sin factura ya va en Sucursales.
+ */
+function _pendienteFacturar({ filas, detalle }) {
+  for (const f of filas) f.pendienteFacturarEfectivo = 0;
+  for (const d of detalle) {
+    if (!SIN_FACTURA.includes(d.concepto) || d.recibi !== 'recibidoMostrador' || d.factura || d.facturaPosterior || d.cobradoEl) continue;
+    const f = filas.find(x => x.serie === d.serie && x.dia === d.dia);
+    if (!f) continue;
+    f.pendienteFacturarEfectivo = _r2(f.pendienteFacturarEfectivo + (Number(d.importe) || 0));
+    d.recibi = 'pendienteFacturarEfectivo';
+  }
+}
+
 // 2026-12-17: ya no se resta nada (las salidas son leyenda informativa, ver SALIDAS).
 const _total = m => _r2(ENTRADAS.reduce((s, k) => s + m[k], 0));
 
@@ -1395,6 +1417,7 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   _contraEntregaGlobalAConsignacion({ filas, detalle });
   _consignacionIndividualAEfectivo({ filas, detalle });
   _contadoFacturado({ filas, detalle });
+  _pendienteFacturar({ filas, detalle });
   const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
   _ordenarDetalle(detalle);
 
@@ -1634,4 +1657,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { _pendienteFacturar, _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

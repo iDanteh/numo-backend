@@ -42,8 +42,20 @@ test('candidatos: agrupa por banco, separa los que ya están en una póliza vige
   expect(r.yaEnPoliza).toEqual([expect.objectContaining({ movimientoId: 'e', folio: 3, polizaId: 'P1' })]);
   expect(r.sinCuenta).toEqual([{ banco: 'HSBC', movimientos: 1, total: 80 }]);
   const filtro = BankMovement.find.mock.calls[0][0];
-  expect(filtro).toMatchObject({ isActive: true, status: { $in: ['no_identificado', null] }, deposito: { $gt: 0 } });
+  expect(filtro).toMatchObject({ isActive: true, status: { $in: ['no_identificado', 'reclasificado', null] }, deposito: { $gt: 0 } });
   expect(filtro.fecha.$gte.toISOString()).toBe('2026-12-01T00:00:00.000Z');
+});
+
+test('candidatos: los "Por conciliar" (reclasificado) entran y se cuentan aparte (2026-12-23)', async () => {
+  BankMovement.find.mockReturnValue(cadena([
+    { _id: 'a', banco: 'BBVA', fecha: new Date('2026-12-05T12:00:00Z'), folio: '1', concepto: 'x', deposito: 500 },
+    { _id: 'b', banco: 'BBVA', fecha: new Date('2026-12-06T12:00:00Z'), folio: '2', concepto: 'y', deposito: 1000, saldoErp: 400, status: 'reclasificado' },
+  ]));
+  PolizaDni.find.mockReturnValue({ select: () => ({ lean: async () => [] }) });
+  const r = await dni.candidatos({ fechaInicio: '2026-12-01', fechaFin: '2026-12-31' });
+  expect(r.total).toBe(1100);
+  expect(r.porConciliar).toEqual({ movimientos: 1, total: 600 });
+  expect(r.bancos[0].movimientos.map(m => m.estado)).toEqual(['no_identificado', 'reclasificado']);
 });
 
 test('candidatos: periodo inválido', async () => {
@@ -110,6 +122,17 @@ describe('reversión (2026-12-21)', () => {
     expect(r.bancos[0].movimientos.map(m => [m.movimientoId, m.monto, m.folioPolizaDni, m.estadoAlRevertir])).toEqual([['a', 500, 5, 'identificado']]);
     expect(r.total).toBe(500);
     expect(r.pendientesOtroPeriodo).toEqual({ movimientos: 1, total: 200 }); // 'c' se identificó en febrero
+  });
+
+  test('candidatosReversion: pasar a "Por conciliar" no se revierte; pasar a "Otros" sí (2026-12-23)', async () => {
+    BankMovement.find.mockReturnValue({ select: () => ({ lean: async () => [
+      { _id: 'a', status: 'reclasificado', isActive: true, updatedAt: new Date('2027-01-10T18:00:00Z') },
+      { _id: 'b', status: 'otros', isActive: true, updatedAt: new Date('2027-01-10T18:00:00Z') },
+      { _id: 'c', status: 'no_identificado', isActive: true },
+    ] }) });
+    const r = await dni.candidatosReversion({ fechaInicio: '2027-01-01', fechaFin: '2027-01-31' });
+    expect(r.bancos[0].movimientos.map(m => [m.movimientoId, m.estadoAlRevertir])).toEqual([['b', 'otros']]);
+    expect(r.pendientesOtroPeriodo.movimientos).toBe(0);
   });
 
   test('generarExcel de reversión: Diario, cargo 2103030001 y abono al banco', async () => {

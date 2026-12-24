@@ -5393,6 +5393,72 @@ function _depositoConAgregadas(elegibles, totalAgregadas, totalesOtros) {
   return mejor;
 }
 
+const GRUPO_FICHA = {
+  consignacionFacturada: 'Consignación facturada', efectivoFacturado: 'Contado facturado', cobranzaEfectivo: 'Cobranza',
+  abonosEfectivo: 'Abonos', cobroOtraSucursal: 'Cobro de otra sucursal', ventaAgregada: 'Ventas agregadas',
+};
+const _grupoFicha = c => GRUPO_FICHA[c] ?? (c || 'Otros');
+
+/** Menor conjunto de depósitos (2 o más) que suma exactamente `total`; null si no hay. */
+function _depositosQueSuman(deps, total) {
+  const cent = x => Math.round(Number(x) * 100);
+  const meta = cent(total);
+  if (deps.length > 14) return null;
+  let mejor = null;
+  for (let mascara = 1; mascara < (1 << deps.length); mascara++) {
+    const parte = deps.filter((_, i) => mascara & (1 << i));
+    if (parte.length < 2 || (mejor && parte.length >= mejor.length)) continue;
+    if (Math.abs(parte.reduce((t, d) => t + cent(d.deposito), 0) - meta) <= 1) mejor = parte;
+  }
+  return mejor;
+}
+
+/**
+ * Ficha a la que le FALTAN depósitos (2026-12-24, pedido del usuario): reparte los que sí están.
+ * El banco no dice qué ventas trae cada depósito, así que se asigna por GRUPO de la ficha: primero
+ * el depósito (o la suma de varios) por el importe exacto del grupo; los demás, en orden, a lo que
+ * siga sin cubrir de esta póliza.
+ * @param {object[]} depositos disponibles (sin el de las ventas agregadas)
+ * @param {Map<string, number>} grupos concepto → total en la ficha (sin los ya cubiertos)
+ * @param {Map<string, number>} necesita concepto → importe de sus ventas en esta póliza
+ * @returns {{montos: Map<string, {monto: number, grupos: Set<string>}>, faltan: Map<string, number>, estimado: boolean}}
+ */
+function _repartirDepositosFicha(depositos, grupos, necesita) {
+  let libres = [...depositos];
+  const propios = new Map();
+  const asignar = (c, deps) => { propios.set(c, deps); libres = libres.filter(d => !deps.includes(d)); };
+  for (const [c, total] of grupos) {
+    const d = total > 0 && libres.find(x => Math.abs(Number(x.deposito) - total) <= TOLERANCIA_EFECTIVO_DEPOSITO);
+    if (d) asignar(c, [d]);
+  }
+  for (const [c, total] of grupos) {
+    const deps = total > 0 && !propios.has(c) ? _depositosQueSuman(libres, total) : null;
+    if (deps) asignar(c, deps);
+  }
+  const resto = new Map(depositos.map(d => [String(d.folio), _r2f(d.deposito)]));
+  const montos = new Map();
+  const faltan = new Map();
+  let usoLibres = false;
+  for (const [c, importe] of necesita) {
+    let falta = _r2f(importe);
+    for (const d of propios.get(c) ?? libres) {
+      const folio = String(d.folio);
+      const monto = _r2f(Math.min(resto.get(folio), falta));
+      if (monto <= 0.005) continue;
+      if (!propios.has(c)) usoLibres = true;
+      resto.set(folio, _r2f(resto.get(folio) - monto));
+      falta = _r2f(falta - monto);
+      const m = montos.get(folio) ?? { monto: 0, grupos: new Set() };
+      m.monto = _r2f(m.monto + monto);
+      m.grupos.add(c);
+      montos.set(folio, m);
+    }
+    if (falta > 0.005) faltan.set(c, falta);
+  }
+  const sinPropio = [...grupos].filter(([c, total]) => total > 0 && !propios.has(c)).length;
+  return { montos, faltan, estimado: usoLibres && sinPropio > 1 };
+}
+
 /**
  * Ventas AGREGADAS a una ficha (2026-12-21, pedido del usuario): venta retirada de la ficha de su
  * día y agregada a una ficha posterior. Su dinero va en los depósitos de la ficha que la agrega,
@@ -5402,14 +5468,15 @@ function _depositoConAgregadas(elegibles, totalAgregadas, totalesOtros) {
  * `_depositoConAgregadas`); si no, desde el ÚLTIMO depósito hacia atrás (las ventas propias del día de
  * la ficha toman desde el primero) y sin los depósitos por el total exacto de otro apartado
  * (cobranza, otra sucursal…). `usado` (folio → monto) es lo que la póliza del día de la ficha ya
- * no debe tomar. Solo si la ficha cuadra con Bancos.
+ * no debe tomar. Si a la ficha le faltan depósitos, solo cuando su depósito se reconoce por el
+ * importe exacto (sin adivinar).
  */
 function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
   const usado = new Map();
   const porVenta = new Map();
   const ventas = ficha.deposito?.ventas ?? [];
   const agregadas = ventas.filter(v => v.concepto === 'ventaAgregada' && Number(v.importe) > 0);
-  if (!agregadas.length || resumen?.cuadre !== 'cuadra') return { usado, porVenta, combinado: null };
+  if (!agregadas.length || !['cuadra', 'falta'].includes(resumen?.cuadre)) return { usado, porVenta, combinado: null };
   const elegibles = _depositosElegiblesFicha(resumen, cuentaPorCodigo);
   const total = _r2f(agregadas.reduce((s, v) => s + Number(v.importe), 0));
   let pool;
@@ -5424,6 +5491,7 @@ function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
     }
     const montosOtros = [...totalesOtros.values()].filter(x => x > 0);
     combinado = _depositoConAgregadas(elegibles, total, totalesOtros);
+    if (!combinado && resumen.cuadre !== 'cuadra') return { usado, porVenta, combinado };
     pool = combinado
       ? [combinado.dep]
       : [...elegibles].reverse().filter(d => !montosOtros.some(x => Math.abs(x - Number(d.deposito)) <= TOLERANCIA_EFECTIVO_DEPOSITO));
@@ -5460,7 +5528,9 @@ function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
  * ventas (la cobranza u otras sucursales de la ficha ya se contabilizan en su
  * póliza); lo que los depósitos no alcancen se queda en el consolidado. En el
  * Desglose Consolidado, apartado "FICHA EN EFECTIVO <folio>" con las ventas y
- * los depósitos. Si no cuadra, todo sigue igual y queda un aviso.
+ * los depósitos. Si a la ficha le FALTAN depósitos (2026-12-24, pedido del usuario), van los que
+ * hay (`_repartirDepositosFicha`) y lo que falte de estas ventas, en un renglón "FALTANTE FICHA
+ * <folio>" a Caja por identificar. Sin depósitos, o si sobran, todo sigue igual y queda un aviso.
  * Las ventas se cruzan por factura (uuid) + importe: la ficha guarda la
  * remisión original y la póliza el ticket de la venta (consignaciones).
  */
@@ -5495,7 +5565,7 @@ async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) 
   if (!conDepositos.length && !retiradas.length) return;
   const movsPorFicha = conDepositos.length ? await fichasDepositos.movimientosDe(conDepositos) : new Map();
   const cuentasBanco = await AccountPlan.findAll({
-    where: { codigo: { [Op.in]: Object.values(BANCO_A_CODIGO_CUENTA) } }, attributes: ['id', 'codigo', 'nombre'], raw: true,
+    where: { codigo: { [Op.in]: [...Object.values(BANCO_A_CODIGO_CUENTA), CODIGO_CUENTA_CAJA_POR_IDENTIFICAR] } }, attributes: ['id', 'codigo', 'nombre'], raw: true,
   });
   const cuentaPorCodigo = new Map(cuentasBanco.map(r => [r.codigo, { id: r.id, codigo: r.codigo, nombre: r.nombre }]));
   const r2 = _r2f;
@@ -5523,7 +5593,8 @@ async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) 
 
     const resumen = resumenes.get(String(ficha._id));
     const usadoAgregadas = planes.get(String(ficha._id))?.usado ?? new Map();
-    if (resumen.cuadre !== 'cuadra') {
+    const conFaltante = resumen.cuadre === 'falta';
+    if (resumen.cuadre !== 'cuadra' && !conFaltante) {
       aviso(resumen.cuadre === 'sin'
         ? 'sin depósitos en Bancos; su efectivo sigue en este consolidado'
         : `sus depósitos no cuadran con la ficha (${resumen.diferencia > 0 ? 'falta' : 'sobra'} $${Math.abs(resumen.diferencia).toFixed(2)}); su efectivo sigue en este consolidado`);
@@ -5574,12 +5645,30 @@ async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) 
         montosAjenos.splice(i, 1);
         return false;
       });
+    // Con faltante, el reparto es por grupo; un depósito anotado en dos fichas no se toma.
+    let reparto = null;
+    if (conFaltante) {
+      const plan = planes.get(String(ficha._id));
+      const grupos = new Map();
+      for (const v of ventas) {
+        const c = v.concepto ?? '';
+        if ((c === 'ventaAgregada' && plan?.usado.size) || plan?.combinado?.conceptos.includes(c)) continue;
+        grupos.set(c, r2((grupos.get(c) ?? 0) + Number(v.importe)));
+      }
+      const necesita = new Map();
+      for (const c of casados) necesita.set(c.v.concepto ?? '', r2((necesita.get(c.v.concepto ?? '') ?? 0) + Number(c.d.monto)));
+      reparto = _repartirDepositosFicha(
+        _depositosElegiblesFicha(resumen, cuentaPorCodigo).filter(d => !usadoAgregadas.has(String(d.folio))
+          && fichasDepositos.foliosDelCampo(d.campoFicha).length <= 1),
+        grupos, necesita);
+    }
     let restante = totalVentas;
     const renglones = [];
-    for (const dep of depositos) {
+    for (const dep of conFaltante ? _depositosElegiblesFicha(resumen, cuentaPorCodigo) : depositos) {
       if (restante <= 0.005) break;
       // Lo que ya va con las ventas agregadas en la póliza de su día no se vuelve a tomar.
-      const disponible = r2(Number(dep.deposito) - (usadoAgregadas.get(String(dep.folio)) ?? 0));
+      const parte = reparto?.montos.get(String(dep.folio)) ?? null;
+      const disponible = reparto ? (parte?.monto ?? 0) : r2(Number(dep.deposito) - (usadoAgregadas.get(String(dep.folio)) ?? 0));
       if (disponible <= 0.005) continue;
       const monto = r2(Math.min(disponible, restante));
       restante = r2(restante - monto);
@@ -5593,8 +5682,25 @@ async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) 
         _detalle: [{
           cfdiUuid: null, serie: null, monto,
           formaPago: etiqueta,
-          nota: `Depósito ${dep.banco} ${dep.folio} del ${String(new Date(dep.fecha).toISOString()).slice(0, 10)} $${Number(dep.deposito).toFixed(2)}${monto < Number(dep.deposito) ? ` (aplicado a ventas $${monto.toFixed(2)}; el resto es cobranza/otros de la ficha${usadoAgregadas.has(String(dep.folio)) ? ` o ventas agregadas de otros días $${usadoAgregadas.get(String(dep.folio)).toFixed(2)}` : ''})` : ''}`,
+          nota: `Depósito ${dep.banco} ${dep.folio} del ${String(new Date(dep.fecha).toISOString()).slice(0, 10)} $${Number(dep.deposito).toFixed(2)}${monto < Number(dep.deposito) ? ` (aplicado a ventas $${monto.toFixed(2)}; el resto es cobranza/otros de la ficha${usadoAgregadas.has(String(dep.folio)) ? ` o ventas agregadas de otros días $${usadoAgregadas.get(String(dep.folio)).toFixed(2)}` : ''})` : ''}${parte ? ` — ${[...parte.grupos].map(_grupoFicha).join(' y ')}` : ''}`,
         }],
+      });
+    }
+    // Lo que falta de estas ventas: a Caja por identificar, nunca más que el faltante de la ficha
+    // (lo demás está en cargos o depósitos sin folio y se queda en el consolidado).
+    const cuentaFaltante = cuentaPorCodigo.get(CODIGO_CUENTA_CAJA_POR_IDENTIFICAR);
+    const faltante = conFaltante && cuentaFaltante && renglones.length ? r2(Math.min(restante, resumen.diferencia)) : 0;
+    if (faltante > 0.005) {
+      restante = r2(restante - faltante);
+      const porGrupo = [...reparto.faltan].map(([c, x]) => `${_grupoFicha(c)} $${x.toFixed(2)}`).join(', ');
+      renglones.push({
+        cuenta: cuentaFaltante, serie: 'FALTANTE', concepto: `FALTANTE FICHA ${ficha.folio}`,
+        centroCosto: consolidado.centroCosto, centroCostoObj: consolidado.centroCostoObj,
+        debe: faltante, haber: 0, cfdiUuid: null,
+        _subcodigo: consolidado._subcodigo ?? 21, _esTransferencia: false, _esResto: true,
+        _ordenCobro: ORDEN_COBRO.EFECTIVO, _fichaEfectivo: true, _tipoDesglose: 'Faltante',
+        _detalle: [{ cfdiUuid: null, serie: null, monto: faltante, formaPago: `FALTANTE FICHA ${ficha.folio}`,
+          nota: `⚠ Ventas de esta póliza sin depósito en Bancos (${porGrupo})` }],
       });
     }
     const cubierto = r2(totalVentas - restante);
@@ -5607,6 +5713,10 @@ async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) 
       formaPago: etiqueta, nota: `Venta de la ficha (${c.v.remision ?? ''}${c.v.factura ? ` / ${c.v.factura}` : ''})`,
     }));
     renglones[0]._detalle = [...ventasDesglose, ...renglones[0]._detalle];
+    if (conFaltante) {
+      renglones[0]._detalle.push({ cfdiUuid: null, serie: null, monto: 0, formaPago: etiqueta,
+        nota: `⚠ A la ficha le faltan $${resumen.diferencia.toFixed(2)} de depósito; de las ventas de esta póliza, $${faltante.toFixed(2)}${reparto.estimado ? '. Reparto ESTIMADO: los importes no permiten saber a qué grupo corresponde cada depósito' : ''}` });
+    }
     consolidado._detalle = consolidado._detalle.filter((_, k) => !casados.some(c => c.k === k));
     if (restante > 0.005) {
       consolidado._detalle.push({ cfdiUuid: null, serie: null, monto: restante, formaPago: 'EFECTIVO', nota: `${etiqueta}: ventas sin depósito suficiente, se quedan aquí` });
@@ -5656,7 +5766,7 @@ function _aplicarVentasRetiradasFicha({ bloques, retiradas, fichaPorId, resumene
     const fichaAgrega = vq.estado === 'agregada' ? fichaPorId.get(String(vq.fichaAgregaId ?? '')) : null;
     const plan = fichaAgrega ? planes.get(String(fichaAgrega._id))?.porVenta.get(_claveAgregadaFicha(vq)) : null;
     const resumen = fichaAgrega ? resumenes.get(String(fichaAgrega._id)) : null;
-    if (!fichaAgrega || fichaAgrega.estado !== 'vigente' || !plan || resumen?.cuadre !== 'cuadra' || !plan.partes.length) {
+    if (!fichaAgrega || fichaAgrega.estado !== 'vigente' || !plan || !['cuadra', 'falta'].includes(resumen?.cuadre) || !plan.partes.length) {
       const porque = !fichaAgrega ? 'pendiente de agregar a una ficha'
         : `agregada a la ficha ${vq.fichaAgregaFolio ?? fichaAgrega.folio}, que aún no cuadra con sus depósitos en Bancos`;
       entrada.nota = [entrada.nota, `Venta ${deFicha}; ${porque}: se queda en Efectivo`].filter(Boolean).join(' — ');
@@ -7236,5 +7346,5 @@ module.exports = {
   _construirWorkbookPoliza,
   _uuidsSoloCobroOtraSucursal,
   _ticketsPropiosOtroDia, _armarFilasTicketsOtroDia, _ticketsCobradosOtroDia,
-  _planAgregadasFicha, _aplicarFichasEfectivo,
+  _planAgregadasFicha, _aplicarFichasEfectivo, _repartirDepositosFicha,
 };

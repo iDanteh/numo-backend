@@ -1,122 +1,180 @@
 'use strict';
 
-// 2026-12-24 (pedido del usuario, ficha 12015): 066893 $104,729.90 junta la cobranza ($74,591.13) y
-// las ventas agregadas ($30,138.77); los $2,933.86 de contado de la póliza van en 066894, no en él.
+// 2026-12-24 (pedido del usuario): los depósitos de una ficha de efectivo se reparten con un solo plan
+// que leen Ingreso y Cobranza. Casos reales de CEDIS: fichas 12014, 12015 y 12017.
 jest.mock('../reportes-por-facturar/FichaEfectivo.model', () => ({ find: jest.fn() }));
 jest.mock('../reportes-por-facturar/VentaQuitadaFicha.model', () => ({ find: jest.fn() }));
-jest.mock('../reportes-por-facturar/reportes-por-facturar.fichas-depositos', () => ({ movimientosDe: jest.fn(), resumir: jest.fn(),
-  foliosDelCampo: t => String(t ?? '').match(/\d{5}/g) ?? [] }));
+jest.mock('../reportes-por-facturar/reportes-por-facturar.fichas-depositos', () => ({
+  movimientosDe: jest.fn(), resumir: jest.fn(), foliosDelCampo: t => String(t ?? '').match(/\d{5}/g) ?? [],
+}));
 
 const FichaEfectivo = require('../reportes-por-facturar/FichaEfectivo.model');
 const VentaQuitada = require('../reportes-por-facturar/VentaQuitadaFicha.model');
 const fichasDepositos = require('../reportes-por-facturar/reportes-por-facturar.fichas-depositos');
 const { AccountPlan } = require('../../../shared/models/postgres');
-const { _planAgregadasFicha, _aplicarFichasEfectivo } = require('./poliza.service');
+const { _aplicarFichasEfectivo, _aplicarFichasEfectivoCobranza } = require('./poliza.service');
+const { planFicha } = require('./plan-ficha-efectivo.pure');
 
 const CUENTAS = [{ id: 1, codigo: '1102011001', nombre: 'BBVA' }, { id: 2, codigo: '1102012001', nombre: 'Banamex' },
   { id: 3, codigo: '1101010003', nombre: 'Caja por identificar' }];
-const cuentaPorCodigo = new Map(CUENTAS.map(c => [c.codigo, c]));
-const dep = (folio, banco, deposito) => ({ folio, banco, deposito, fecha: '2026-12-21T12:00:00Z' });
-const venta = (concepto, importe, n) => ({ concepto, importe, facturaUuid: `U-${n}`, remision: `A0-${n}`, cobro: `C-${n}` });
+const r2 = n => Math.round(n * 100) / 100;
+const suma = xs => r2(xs.reduce((s, x) => s + x, 0));
+const dep = (folio, banco, deposito, extra) => ({ folio, banco, deposito, fecha: '2026-12-21T12:00:00Z', ...extra });
+const venta = (concepto, importe, n, extra) => ({ concepto, importe, facturaUuid: `U-${n}`, remision: `A0-${n}`, cobro: `C-${n}`, dia: '2026-12-19', cobradoEl: '2026-12-19', ...extra });
 
 const DEPOSITOS = [
   dep('065713', 'BBVA', 37347.45), dep('066465', 'BBVA', 55825.36), dep('066558', 'BBVA', 145270.10),
   dep('066559', 'BBVA', 104729.90), dep('066619', 'BBVA', 200000), dep('066625', 'BBVA', 39014.58),
   dep('066635', 'BBVA', 128999.38), dep('066893', 'Banamex', 104729.90), dep('066894', 'Banamex', 16081.57),
 ];
+// Contado: 10 cobros; el de $3,000 (CPF-261202296) no se depositó.
 const VENTAS = [
-  venta('consignacionFacturada', 711186.77, 1), venta('efectivoFacturado', 2933.86, 2), venta('efectivoFacturado', 16147.71, 3),
-  venta('cobranzaEfectivo', 74591.13, 4), venta('ventaAgregada', 30138.77, 5),
+  venta('consignacionFacturada', 711186.77, 1), venta('efectivoFacturado', 3000, 'TUT'), venta('efectivoFacturado', 4518.70, 2),
+  venta('efectivoFacturado', 11562.87, 3), venta('cobranzaEfectivo', 74591.13, 4), venta('ventaAgregada', 30138.77, 5, { cobradoEl: '2026-12-18', facturaUuid: null, factura: 'F-A0-5' }), // las agregadas se guardan sin uuid
 ];
-const ficha = (ventas = VENTAS) => ({ _id: 'F', folio: 12015, estado: 'vigente', centroCostoId: 1, deposito: { ventas } });
+const FALTA_3000 = { cuadre: 'falta', diferencia: 3000 };
 
-async function renglones(ventas, depositos, resumen = { cuadre: 'cuadra', diferencia: 0 }) {
-  FichaEfectivo.find.mockReturnValue({ lean: async () => [ficha(ventas)] });
+function preparar(ventas, depositos, resumen, extra = {}) {
+  const ficha = { _id: 'F', folio: 12015, estado: 'vigente', centroCostoId: 1, cajas: ['A0|2026-12-19'], deposito: { ventas }, ...extra };
+  const lista = { lean: async () => [ficha], sort: () => lista };
+  FichaEfectivo.find.mockReturnValue(lista);
   VentaQuitada.find.mockReturnValue({ lean: async () => [] });
   fichasDepositos.movimientosDe.mockResolvedValue(new Map());
   fichasDepositos.resumir.mockReturnValue({ ...resumen, depositos });
   jest.spyOn(AccountPlan, 'findAll').mockResolvedValue(CUENTAS);
-  const enPoliza = ventas.filter(v => ['A0-1', 'A0-2'].includes(v.remision));
-  const total = Math.round(enPoliza.reduce((s, v) => s + v.importe, 0) * 100) / 100;
-  const consolidado = { concepto: 'Depósitos consolidados (Efectivo)', centroCosto: '300', debe: total, haber: 0,
+}
+const filas = movs => movs.slice(1).map(m => [m.serie, m.debe]);
+const notas = movs => movs.flatMap(m => m._detalle.map(d => d.nota)).filter(Boolean).join('\n');
+
+async function ingreso(enPoliza) {
+  const consolidado = { concepto: 'Depósitos consolidados (Efectivo)', centroCosto: '300', debe: suma(enPoliza.map(v => v.importe)), haber: 0,
     _detalle: enPoliza.map(v => ({ cfdiUuid: v.facturaUuid, monto: v.importe })) };
   const bloques = [{ movs: [consolidado] }];
   await _aplicarFichasEfectivo({ rfc: 'X' }, bloques, '2026-12-19', [{ centroCostoId: 1, centroCostoObj: { serieFacturacion: 'A0', clave: '300' } }]);
-  return { consolidado, movs: bloques[0].movs, filas: bloques[0].movs.slice(1).map(m => [m.serie, m.debe]) };
+  return bloques[0].movs;
+}
+async function cobranza(enPoliza, dia = '2026-12-19') {
+  const bucket = { concepto: 'EFECTIVO 300', formaPago: '01', centroCosto: '300', debe: suma(enPoliza.map(v => v.importe)), haber: 0,
+    _detalle: enPoliza.map(v => ({ cfdiUuid: `PAGO-${v.remision}`, facturaUuid: `U-${v.remision.slice(3)}`.toLowerCase(), serie: `F-${v.remision}`, monto: v.importe })) };
+  const bloques = [{ movs: [{ concepto: 'Clientes', haber: 1, debe: 0 }, bucket] }];
+  await _aplicarFichasEfectivoCobranza({ rfc: 'X', tipo: 'D' }, bloques, dia);
+  return bloques[0].movs.slice(1);
 }
 
 afterEach(() => jest.restoreAllMocks());
 
-test('ficha 12015: el contado sale de 066894 y el depósito de cobranza + agregadas no se toca', async () => {
-  const { filas, consolidado } = await renglones(VENTAS, DEPOSITOS);
-  expect(filas).toEqual([
-    ['065713', 37347.45], ['066465', 55825.36], ['066558', 145270.10], ['066559', 104729.90],
-    ['066619', 200000], ['066625', 39014.58], ['066635', 128999.38], ['066894', 2933.86],
-  ]);
-  expect(consolidado.debe).toBe(0);
-});
-
-test('las agregadas van completas en el depósito que las junta con la cobranza (a igual importe, el último)', () => {
-  const plan = _planAgregadasFicha(ficha(), { cuadre: 'cuadra', depositos: DEPOSITOS }, cuentaPorCodigo);
-  expect([...plan.usado]).toEqual([['066893', 30138.77]]);
-  expect(plan.combinado.conceptos).toEqual(['cobranzaEfectivo']);
-});
-
-test('con un depósito exacto de las agregadas, o sin ninguno que las junte, sigue como antes', () => {
-  const exacto = _planAgregadasFicha(ficha(), { cuadre: 'cuadra', depositos: [...DEPOSITOS, dep('066900', 'BBVA', 30138.77)] }, cuentaPorCodigo);
-  expect([...exacto.usado]).toEqual([['066900', 30138.77]]);
-  expect(exacto.combinado).toBeNull();
-  const sin = _planAgregadasFicha(ficha(), { cuadre: 'cuadra', depositos: [dep('1'.repeat(6), 'BBVA', 800000), dep('2'.repeat(6), 'BBVA', 34998.24)] }, cuentaPorCodigo);
-  expect([...sin.usado]).toEqual([['222222', 30138.77]]);
-  expect(sin.combinado).toBeNull();
-});
-
-test('ficha sin ventas agregadas: la cobranza por separado se sigue apartando', async () => {
-  const ventas = VENTAS.filter(v => v.concepto !== 'ventaAgregada');
-  const { filas } = await renglones(ventas, [dep('100001', 'BBVA', 74591.13), dep('100002', 'BBVA', 730268.34)]);
-  expect(filas).toEqual([['100002', 714120.63]]);
-});
-
-describe('ficha a la que le faltan depósitos (2026-12-24)', () => {
-  const falta = diferencia => ({ cuadre: 'falta', diferencia });
-
-  test('12015: los $3,000 son de ventas que no están en esta póliza → van los depósitos y solo un aviso', async () => {
-    const ventas = VENTAS.map(v => (v.remision === 'A0-3' ? { ...v, importe: 16147.71 } : v));
-    const { filas, movs, consolidado } = await renglones(ventas, DEPOSITOS, falta(3000));
-    expect(filas).toHaveLength(8);
-    expect(filas[7]).toEqual(['066894', 2933.86]);
-    expect(consolidado.debe).toBe(0);
-    expect(movs[1]._detalle.at(-1).nota).toMatch(/faltan \$3000\.00 .*de esta póliza, \$0\.00$/);
+describe('Ingreso', () => {
+  test('12015: mostrador en los 7 de BBVA, contado en 066894; el depósito de cobranza + agregadas no se toca', async () => {
+    preparar(VENTAS, DEPOSITOS, FALTA_3000);
+    const movs = await ingreso([VENTAS[0], VENTAS[2]]);
+    expect(filas(movs)).toEqual([
+      ['065713', 37347.45], ['066465', 55825.36], ['066558', 145270.10], ['066559', 104729.90],
+      ['066619', 200000], ['066625', 39014.58], ['066635', 128999.38], ['066894', 4518.70],
+    ]);
+    expect(movs[0].debe).toBe(0);
+    expect(notas(movs)).toMatch(/faltan \$3000\.00 .*de esta póliza, \$0\.00.*no se depositó: A0-TUT/);
+    expect(notas(movs)).not.toMatch(/ESTIMADO/);
   });
 
-  test('12017: lo que falta de las ventas de la póliza va a Caja por identificar y el total no cambia', async () => {
+  test('12015 con todo el contado en la póliza: los $3,000 van a FALTANTE FICHA en Caja por identificar', async () => {
+    preparar(VENTAS, DEPOSITOS, FALTA_3000);
+    const movs = await ingreso(VENTAS.slice(0, 4));
+    expect(movs.at(-1)).toMatchObject({ serie: 'FALTANTE', concepto: 'FALTANTE FICHA 12015', debe: 3000, cuenta: { codigo: '1101010003' } });
+    expect(suma(movs.map(m => m.debe))).toBe(730268.34);
+  });
+
+  test('12017: sin importes que coincidan, en orden y ESTIMADO; el total no cambia', async () => {
     const ventas = [venta('consignacionFacturada', 378378.47, 1), venta('cobranzaEfectivo', 20194.75, 4), venta('abonosEfectivo', 1795.12, 6)];
-    const deps = [dep('067136', 'BBVA', 40000), dep('067138', 'BBVA', 100000), dep('067238', 'BBVA', 200000)];
-    const { filas, movs, consolidado } = await renglones(ventas, deps, falta(60368.34));
-    expect(filas).toEqual([['067136', 40000], ['067138', 100000], ['067238', 200000], ['FALTANTE', 38378.47]]);
-    expect(movs[4]).toMatchObject({ concepto: 'FALTANTE FICHA 12015', cuenta: { codigo: '1101010003' } });
-    expect(consolidado.debe).toBe(0);
-    expect(movs[1]._detalle.at(-1).nota).toMatch(/ESTIMADO/);
+    preparar(ventas, [dep('067136', 'BBVA', 40000), dep('067138', 'BBVA', 100000), dep('067238', 'BBVA', 200000)], { cuadre: 'falta', diferencia: 60368.34 });
+    const movs = await ingreso([ventas[0]]);
+    expect(filas(movs)).toEqual([['067136', 40000], ['067138', 100000], ['067238', 200000], ['FALTANTE', 38378.47]]);
+    expect(notas(movs)).toMatch(/ESTIMADO/);
+    expect(notas(movs)).not.toMatch(/no se depositó/); // no se puede saber cuál
+    // La cobranza de la ficha no tiene de dónde salir: también es faltante, en su póliza.
+    preparar(ventas, [dep('067136', 'BBVA', 40000), dep('067138', 'BBVA', 100000), dep('067238', 'BBVA', 200000)], { cuadre: 'falta', diferencia: 60368.34 });
+    expect(filas(await cobranza([ventas[1]]))).toEqual([['FALTANTE', 20194.75]]);
   });
 
-  test('el faltante nunca pasa del de la ficha; un depósito anotado en dos fichas no se toma', async () => {
-    const ventas = [venta('consignacionFacturada', 1000, 1)];
-    const deps = [dep('100001', 'BBVA', 600), { ...dep('100002', 'BBVA', 300), campoFicha: '12004 / 12007' }];
-    const { filas, consolidado } = await renglones(ventas, deps, falta(100));
-    expect(filas).toEqual([['100001', 600], ['FALTANTE', 100]]);
-    expect(consolidado.debe).toBe(300);
-  });
-
-  test('sin depósitos, o si sobran, el efectivo se queda en el consolidado', async () => {
-    for (const cuadre of ['sin', 'sobra']) {
-      const { filas, consolidado } = await renglones(VENTAS, DEPOSITOS, { cuadre, diferencia: cuadre === 'sin' ? 834998.24 : -500 });
-      expect(filas).toEqual([]);
-      expect(consolidado.debe).toBe(714120.63);
+  test('sin depósitos, si sobran, o sin ventas guardadas: se queda en el consolidado con un aviso', async () => {
+    for (const [resumen, ventas] of [[{ cuadre: 'sin', diferencia: 1 }, VENTAS], [{ cuadre: 'sobra', diferencia: -500 }, VENTAS], [{ cuadre: 'cuadra', diferencia: 0 }, []]]) {
+      preparar(ventas, DEPOSITOS, resumen);
+      const movs = await ingreso([VENTAS[0]]);
+      expect(filas(movs)).toEqual([]);
+      expect(movs[0].debe).toBe(711186.77);
+      expect(notas(movs)).toMatch(/⚠ FICHA EN EFECTIVO 12015/);
     }
   });
 
-  test('agregadas sin depósito que se reconozca: no se reservan ni se reparten', () => {
-    const plan = _planAgregadasFicha(ficha(), { cuadre: 'falta', diferencia: 5000, depositos: [dep('100001', 'BBVA', 800000)] }, cuentaPorCodigo);
-    expect(plan.usado.size + plan.porVenta.size).toBe(0);
+  test('ficha anterior sin ventas guardadas (12004): se arman del detalle si suman el total', async () => {
+    const detalle = [venta('consignacionFacturada', 1000, 1), venta('salidaInformativa', 50, 2)];
+    for (const [totalEntregar, esperado] of [[1000, [['100001', 1000]]], [1200, []]]) {
+      preparar([], [dep('100001', 'BBVA', 1000)], { cuadre: 'cuadra', diferencia: 0 }, { detalle, totales: { totalEntregar } });
+      expect(filas(await ingreso([detalle[0]]))).toEqual(esperado);
+    }
+  });
+
+  test('un depósito anotado en dos fichas no se toma, y lo que no es faltante se queda en el consolidado', async () => {
+    const ventas = [venta('consignacionFacturada', 1000, 1)];
+    preparar(ventas, [dep('100001', 'BBVA', 600), dep('100002', 'BBVA', 300, { campoFicha: '12004 / 12007' })], { cuadre: 'falta', diferencia: 100 });
+    const movs = await ingreso(ventas);
+    expect(filas(movs)).toEqual([['100001', 600], ['FALTANTE', 100]]);
+    expect(movs[0].debe).toBe(300);
+  });
+});
+
+describe('Cobranza', () => {
+  test('12015: la cobranza del día y la agregada de su día salen con 066893', async () => {
+    preparar(VENTAS, DEPOSITOS, FALTA_3000);
+    expect(filas(await cobranza([VENTAS[4]]))).toEqual([['066893', 74591.13]]);
+    preparar(VENTAS, DEPOSITOS, FALTA_3000);
+    expect(filas(await cobranza([VENTAS[5]], '2026-12-18'))).toEqual([['066893', 30138.77]]);
+  });
+
+  test('un pago que no está en ninguna ficha, o de otra fecha, se queda en EFECTIVO', async () => {
+    preparar(VENTAS, DEPOSITOS, FALTA_3000);
+    const movs = await cobranza([VENTAS[4], venta('cobranzaEfectivo', 500, 99)]);
+    expect(movs[0].debe).toBe(500);
+    expect(filas(movs)).toEqual([['066893', 74591.13]]);
+    preparar(VENTAS, DEPOSITOS, FALTA_3000);
+    expect(filas(await cobranza([VENTAS[4]], '2026-12-29'))).toEqual([]);
+  });
+});
+
+describe('plan de reparto', () => {
+  test('12016: lo cobrado en otra sucursal no se depositó y los demás grupos están completos', () => {
+    const ventas = [venta('consignacionFacturada', 356442.80, 1), venta('abonosEfectivo', 3766.28, 2), venta('cobranzaEfectivo', 123261.91, 3), venta('cobroOtraSucursal', 51867.22, 4)];
+    const depositos = [9941.75, 110869.72, 1025.03, 75713.06, 159604.32, 127342.14].map((x, i) => dep(String(100000 + i), 'BBVA', x));
+    const { grupos } = planFicha({ ventas, depositos, diferencia: 50842.19 });
+    expect([...grupos].map(([c, g]) => [c, g.faltante])).toEqual([['consignacionFacturada', 0], ['cobroOtraSucursal', 50842.19], ['cobranzaEfectivo', 0], ['abonosEfectivo', 0]]);
+  });
+
+  test('Ingreso + Cobranza nunca pasan del importe de un depósito, con cualquier ficha', () => {
+    let semilla = 7;
+    const azar = max => { semilla = (semilla * 48271) % 2147483647; return semilla % max; };
+    const conceptos = ['consignacionFacturada', 'efectivoFacturado', 'cobroOtraSucursal', 'cobranzaEfectivo', 'abonosEfectivo', 'ventaAgregada'];
+    for (let n = 0; n < 300; n++) {
+      const ventas = Array.from({ length: 1 + azar(12) }, (_, i) => venta(conceptos[azar(6)], (1 + azar(500000)) / 100, i));
+      const depositos = Array.from({ length: 1 + azar(7) }, (_, i) => dep(String(100000 + i), 'BBVA', (1 + azar(900000)) / 100));
+      const total = suma(ventas.map(v => v.importe));
+      const diferencia = Math.max(0, r2(total - suma(depositos.map(d => d.deposito))));
+      const plan = planFicha({ ventas, depositos, diferencia });
+      const usado = new Map();
+      for (const [v, x] of plan.porVenta) {
+        for (const p of x.partes) usado.set(p.dep.folio, r2((usado.get(p.dep.folio) ?? 0) + p.monto));
+        expect(r2(suma(x.partes.map(p => p.monto)) + x.faltante + x.otro)).toBe(v.importe);
+      }
+      for (const d of depositos) expect(usado.get(d.folio) ?? 0).toBeLessThanOrEqual(d.deposito + 0.001);
+      expect(suma([...plan.porVenta.values()].map(x => x.faltante))).toBeLessThanOrEqual(diferencia + 0.001);
+    }
+  });
+
+  test('ficha de varios días: el reparto es por venta para no tomar el mismo depósito en dos pólizas', async () => {
+    const ventas = [venta('consignacionFacturada', 1000, 1), venta('consignacionFacturada', 500, 2)];
+    const varios = { cajas: ['A0|2026-12-18', 'A0|2026-12-19'] };
+    const deps = [dep('100001', 'BBVA', 1000), dep('100002', 'BBVA', 500)];
+    preparar(ventas, deps, { cuadre: 'cuadra', diferencia: 0 }, varios);
+    expect(filas(await ingreso([ventas[0]]))).toEqual([['100001', 1000]]);
+    preparar(ventas, deps, { cuadre: 'cuadra', diferencia: 0 }, varios);
+    expect(filas(await ingreso([ventas[1]]))).toEqual([['100002', 500]]);
   });
 });

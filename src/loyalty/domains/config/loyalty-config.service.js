@@ -582,6 +582,53 @@ async function guardarComprobanteComisionesConfig(valores = {}, user) {
 }
 
 /**
+ * Bonificación de "Pago de comisiones" (2026-12-24, pedido explícito del usuario): el cajero
+ * elige, al momento de pagar, entre dos combinaciones fijas de % efectivo/puntos sobre el
+ * subtotal de la venta -- nunca un valor intermedio. Mismo mecanismo que el resto de esta
+ * pantalla (`GlobalConfig` sección `lealtad`, `tipo:'numero'`), con default histórico (Opción A
+ * 8%/2%, Opción B 4%/1% -- los valores que antes vivían hardcodeados en
+ * `loyalty-ledger.service.js`) si nunca se configuró nada, mismo criterio que
+ * SESION_CONSULTA_USOS_MAX: una instalación que no toca esta config no cambia de comportamiento.
+ */
+const COMISION_BONIFICACION_CLAVES = {
+  opcionAEfectivo: 'COMISION_BONIFICACION_A_EFECTIVO',
+  opcionAPuntos:   'COMISION_BONIFICACION_A_PUNTOS',
+  opcionBEfectivo: 'COMISION_BONIFICACION_B_EFECTIVO',
+  opcionBPuntos:   'COMISION_BONIFICACION_B_PUNTOS',
+};
+const COMISION_BONIFICACION_DEFAULTS = {
+  opcionAEfectivo: 8, opcionAPuntos: 2, opcionBEfectivo: 4, opcionBPuntos: 1,
+};
+
+/** Los 4 %, con el default histórico si nunca se configuró uno (nunca null). */
+async function obtenerComisionBonificacionConfig() {
+  const entradas = await Promise.all(
+    Object.entries(COMISION_BONIFICACION_CLAVES).map(async ([campo, clave]) => {
+      const valor = await globalConfigService.getValue(SECTION, clave).catch(() => null);
+      return [campo, valor === null ? COMISION_BONIFICACION_DEFAULTS[campo] : Number(valor)];
+    }),
+  );
+  return Object.fromEntries(entradas);
+}
+
+/** Patch parcial (mismo criterio que guardarComprobanteComisionesConfig) -- valida ANTES de
+ *  escribir ninguna clave, misma regla de % que el resto de Configuración de Tuberos
+ *  (`_validarPorcentajeGenerico`: 0 < n <= 100, máx 2 decimales). */
+async function guardarComisionBonificacionConfig(valores = {}, user) {
+  const { usuarioId, usuarioNombre } = _userLabel(user);
+  const aEscribir = Object.entries(COMISION_BONIFICACION_CLAVES).filter(([campo]) => valores[campo] !== undefined);
+  const validadas = aEscribir.map(([campo, clave]) => [
+    clave, _validarPorcentajeGenerico(valores[campo], 'El % de bonificación de comisiones'),
+  ]);
+
+  for (const [clave, valorValidado] of validadas) {
+    // eslint-disable-next-line no-await-in-loop -- 4 claves como mucho, secuencial sin problema.
+    await globalConfigService.setValue(SECTION, clave, valorValidado, { tipo: 'numero', usuarioId, usuarioNombre });
+  }
+  return obtenerComisionBonificacionConfig();
+}
+
+/**
  * Historial de cambios de UN valor de configuración de Lealtad (% por nivel,
  * ESPECIALIDADES, FOTO_CLIENTE_FOLDER_ID — cualquier `clave` de la sección
  * `lealtad`). El audit log YA existe para cada guardado (`ConfigAuditLog`, ver
@@ -1130,6 +1177,8 @@ module.exports = {
   obtenerFotoFolderId,
   guardarFotoFolderId,
   obtenerComprobanteComisionesConfig,
+  guardarComisionBonificacionConfig,
+  obtenerComisionBonificacionConfig,
   guardarComprobanteComisionesConfig,
   obtenerHistorial,
   listarReasons,

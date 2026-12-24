@@ -194,16 +194,16 @@ router.post('/cards/:id/ajustes', authenticate, permit(PERMISSIONS.LOYALTY_AJUST
 // ACUMULACION/CANJE — ver docstring de previewPagoComisiones): permite mostrar el monto ANTES de
 // confirmar. El POST nunca confía en lo que el preview mostró — recalcula todo desde cero.
 router.get('/cards/:id/comisiones/preview', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
-  const { serieFolio } = req.query ?? {};
-  res.json(await ledgerService.previewPagoComisiones({ serieFolio }));
+  const { serieFolio, opcionBonificacion } = req.query ?? {};
+  res.json(await ledgerService.previewPagoComisiones({ serieFolio, opcionBonificacion }));
 }));
 
 router.post('/cards/:id/comisiones', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
   // `elabora`/`autoriza` (2026-12-03) YA NO se aceptan del cliente — se resuelven server-side
   // desde Configuración de Tuberos (ver registrarPagoComisiones), por eso ni se desestructuran acá.
-  const { serieFolio, justificacionEfectivo, agente, recibe } = req.body ?? {};
+  const { serieFolio, opcionBonificacion, justificacionEfectivo, agente, recibe } = req.body ?? {};
   const resultado = await ledgerService.registrarPagoComisiones(
-    { cardId: req.params.id, serieFolio, justificacionEfectivo, agente, recibe }, req.user,
+    { cardId: req.params.id, serieFolio, opcionBonificacion, justificacionEfectivo, agente, recibe }, req.user,
   );
   res.status(201).json(resultado);
 }));
@@ -214,9 +214,9 @@ router.post('/cards/:id/comisiones', authenticate, permit(PERMISSIONS.LOYALTY_CO
 // no confirmada). `inline` (no `attachment`): el frontend decide cómo mostrarlo/descargarlo —
 // preview se abre en una pestaña nueva, el oficial se fuerza a disco ahí mismo con un <a download>.
 router.get('/cards/:id/comisiones/preview/comprobante', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
-  const { serieFolio, agente, recibe } = req.query ?? {};
+  const { serieFolio, opcionBonificacion, agente, recibe } = req.query ?? {};
   const pdf = await ledgerService.generarComprobantePreview(
-    { cardId: req.params.id, serieFolio, agente, recibe }, req.user,
+    { cardId: req.params.id, serieFolio, opcionBonificacion, agente, recibe }, req.user,
   );
   res.set('Content-Type', 'application/pdf');
   res.set('Content-Disposition', 'inline; filename="pago-comision-vista-previa.pdf"');
@@ -430,6 +430,16 @@ router.get('/config/comprobante-comisiones', authenticate, permit(PERMISSIONS.LO
 
 router.put('/config/comprobante-comisiones', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
   res.json(await configService.guardarComprobanteComisionesConfig(req.body, req.user));
+}));
+
+// Bonificación de Pago de comisiones (2026-12-24, pedido explícito del usuario: "hazlo
+// completamente configurable") — Opción A/B de % efectivo+puntos, mismo permiso que el resto.
+router.get('/config/comision-bonificacion', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+  res.json(await configService.obtenerComisionBonificacionConfig());
+}));
+
+router.put('/config/comision-bonificacion', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
+  res.json(await configService.guardarComisionBonificacionConfig(req.body, req.user));
 }));
 
 // Historial de un valor de configuración de Lealtad (2026-10-29) — el audit log YA se escribe en

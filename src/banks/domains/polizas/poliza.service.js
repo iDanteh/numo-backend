@@ -5371,11 +5371,35 @@ function _depositosElegiblesFicha(resumen, cuentaPorCodigo) {
 }
 
 /**
+ * Depósito que junta en un solo importe las ventas agregadas y otros apartados de la ficha
+ * (2026-12-24, ficha 12015: 066893 $104,729.90 = cobranza $74,591.13 + agregadas $30,138.77).
+ * `totalesOtros`: concepto → total, sin las agregadas. Un apartado que ya tiene su propio depósito
+ * exacto no se combina. Gana la combinación de menos apartados y, a igual importe, el ÚLTIMO
+ * depósito (las ventas del día toman desde el primero).
+ * @returns {{dep: object, conceptos: string[]}|null}
+ */
+function _depositoConAgregadas(elegibles, totalAgregadas, totalesOtros) {
+  const igual = (d, x) => Math.abs(Number(d.deposito) - x) <= TOLERANCIA_EFECTIVO_DEPOSITO;
+  const otros = [...totalesOtros.entries()].filter(([, x]) => x > 0 && !elegibles.some(d => igual(d, x)));
+  const alReves = [...elegibles].reverse();
+  let mejor = null;
+  for (let mascara = 1; mascara < (1 << otros.length); mascara++) {
+    const parte = otros.filter((_, i) => mascara & (1 << i));
+    if (mejor && parte.length >= mejor.conceptos.length) continue;
+    const suma = _r2f(parte.reduce((t, [, x]) => t + x, totalAgregadas));
+    const dep = alReves.find(d => igual(d, suma));
+    if (dep) mejor = { dep, conceptos: parte.map(([c]) => c) };
+  }
+  return mejor;
+}
+
+/**
  * Ventas AGREGADAS a una ficha (2026-12-21, pedido del usuario): venta retirada de la ficha de su
  * día y agregada a una ficha posterior. Su dinero va en los depósitos de la ficha que la agrega,
  * pero la venta está en la póliza de SU día. Reparte de forma fija (igual desde cualquier póliza)
  * qué pedazo de qué depósito le toca a cada agregada: el depósito por el total exacto de las
- * agregadas si existe; si no, desde el ÚLTIMO depósito hacia atrás (las ventas propias del día de
+ * agregadas si existe, o el que las junta con otro apartado (`combinado`, ver
+ * `_depositoConAgregadas`); si no, desde el ÚLTIMO depósito hacia atrás (las ventas propias del día de
  * la ficha toman desde el primero) y sin los depósitos por el total exacto de otro apartado
  * (cobranza, otra sucursal…). `usado` (folio → monto) es lo que la póliza del día de la ficha ya
  * no debe tomar. Solo si la ficha cuadra con Bancos.
@@ -5385,10 +5409,11 @@ function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
   const porVenta = new Map();
   const ventas = ficha.deposito?.ventas ?? [];
   const agregadas = ventas.filter(v => v.concepto === 'ventaAgregada' && Number(v.importe) > 0);
-  if (!agregadas.length || resumen?.cuadre !== 'cuadra') return { usado, porVenta };
+  if (!agregadas.length || resumen?.cuadre !== 'cuadra') return { usado, porVenta, combinado: null };
   const elegibles = _depositosElegiblesFicha(resumen, cuentaPorCodigo);
   const total = _r2f(agregadas.reduce((s, v) => s + Number(v.importe), 0));
   let pool;
+  let combinado = null;
   const exacto = elegibles.find(d => Math.abs(Number(d.deposito) - total) <= TOLERANCIA_EFECTIVO_DEPOSITO);
   if (exacto) pool = [exacto];
   else {
@@ -5398,7 +5423,10 @@ function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
       totalesOtros.set(v.concepto ?? '', _r2f((totalesOtros.get(v.concepto ?? '') ?? 0) + Number(v.importe)));
     }
     const montosOtros = [...totalesOtros.values()].filter(x => x > 0);
-    pool = [...elegibles].reverse().filter(d => !montosOtros.some(x => Math.abs(x - Number(d.deposito)) <= TOLERANCIA_EFECTIVO_DEPOSITO));
+    combinado = _depositoConAgregadas(elegibles, total, totalesOtros);
+    pool = combinado
+      ? [combinado.dep]
+      : [...elegibles].reverse().filter(d => !montosOtros.some(x => Math.abs(x - Number(d.deposito)) <= TOLERANCIA_EFECTIVO_DEPOSITO));
   }
   let k = 0;
   let disp = pool.length ? _r2f(pool[0].deposito) : 0;
@@ -5418,7 +5446,7 @@ function _planAgregadasFicha(ficha, resumen, cuentaPorCodigo) {
     const clave = _claveAgregadaFicha(v);
     if (!porVenta.has(clave)) porVenta.set(clave, { partes, falta });
   }
-  return { usado, porVenta };
+  return { usado, porVenta, combinado };
 }
 
 /**
@@ -5532,9 +5560,15 @@ async function _aplicarFichasEfectivo(poliza, bloques, fechaFinal, movimientos) 
       ajenosPorConcepto.set(v.concepto ?? '', r2((ajenosPorConcepto.get(v.concepto ?? '') ?? 0) + Number(v.importe)));
     }
     const conceptosConVentas = new Set(casados.map(c => c.v.concepto ?? ''));
-    const montosAjenos = [...ajenosPorConcepto.entries()].filter(([c, s]) => !conceptosConVentas.has(c) && s > 0).map(([, s]) => s);
+    // Depósito que junta las ventas agregadas con apartados que tampoco están en esta póliza
+    // (cobranza): no cubre ventas de aquí, aunque ningún apartado por sí solo dé su importe.
+    const combinado = planes.get(String(ficha._id))?.combinado ?? null;
+    const combinadoAjeno = combinado && combinado.conceptos.every(c => !conceptosConVentas.has(c)) ? combinado : null;
+    const montosAjenos = [...ajenosPorConcepto.entries()]
+      .filter(([c, s]) => !conceptosConVentas.has(c) && s > 0 && !combinadoAjeno?.conceptos.includes(c)).map(([, s]) => s);
     const depositos = _depositosElegiblesFicha(resumen, cuentaPorCodigo)
       .filter(m => {
+        if (combinadoAjeno && String(m.folio) === String(combinadoAjeno.dep.folio)) return false;
         const i = montosAjenos.findIndex(s => Math.abs(s - Number(m.deposito)) <= TOLERANCIA_EFECTIVO_DEPOSITO);
         if (i === -1) return true;
         montosAjenos.splice(i, 1);
@@ -7202,4 +7236,5 @@ module.exports = {
   _construirWorkbookPoliza,
   _uuidsSoloCobroOtraSucursal,
   _ticketsPropiosOtroDia, _armarFilasTicketsOtroDia, _ticketsCobradosOtroDia,
+  _planAgregadasFicha, _aplicarFichasEfectivo,
 };

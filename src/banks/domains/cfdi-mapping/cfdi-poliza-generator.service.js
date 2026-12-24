@@ -829,6 +829,66 @@ const _cobroVaAlDiaDeFactura = (diaCobro, diaFactura) =>
   !!diaCobro && diaCobro >= FECHA_CORTE_COBRO_EN_DIA_FACTURA && !(diaFactura && diaFactura < diaCobro);
 
 /**
+ * Factura que Kore no liga a la cuenta (2026-12-24, caso real
+ * CEDIS 19-dic, A0-261212260…269: 6 de 7 remisiones llegan
+ * sin `serieFactura`/`folioFactura`): el cobro se buscaba con el folio de la
+ * REMISIÓN, que nunca es el de la factura, y la venta salía "Venta Sin Cobro".
+ * El CFDI declara su remisión en `documentosRelacionados`; se liga solo si UNA
+ * factura la declara y lo cobrado no pasa de su total (ese campo a veces trae
+ * referencias sin relación). Mismo criterio que la Ficha de efectivo
+ * (`_ligarPorDocumentosRelacionados`). `facturas`: CFDIs tipo I.
+ * Devuelve una función que liga (en sitio) las cuentas que recibe.
+ */
+function _ligadorPorDocumentosRelacionados(facturas) {
+  const porTicket = new Map(); // ticket -> Map(claveFactura -> cfdi)
+  const propias = new Map();   // claveFactura -> Set(tickets que declara)
+  for (const f of facturas) {
+    const clave = `${f.serie}|${f.folio}`;
+    const tickets = _extraerDocumentosRelacionados(f).filter(t => t.serie === f.serie).map(t => `${t.serie}|${t.folio}`);
+    propias.set(clave, new Set(tickets));
+    for (const t of tickets) {
+      if (!porTicket.has(t)) porTicket.set(t, new Map());
+      porTicket.get(t).set(clave, f);
+    }
+  }
+  return (cuentas) => {
+    for (const c of cuentas ?? []) {
+      if ((c.serieFactura && c.folioFactura) || !c.serieVenta || !c.folioVenta) continue;
+      const ticket = `${c.serieVenta}|${c.folioVenta}`;
+      // Factura 1 a 1 con el mismo folio que su ticket: ya se encuentra sola.
+      const misma = propias.get(ticket);
+      if (misma && (!misma.size || misma.has(ticket))) continue;
+      const fs = porTicket.get(ticket);
+      if (!fs || fs.size !== 1) continue;
+      const [f] = fs.values();
+      const cobrado = (c.cobros ?? []).reduce((s, cb) => s + Math.abs(Number(cb.monto) || 0), 0);
+      if (cobrado > (Number(f.total) || 0) + 1) continue;
+      c.serieFactura = f.serie;
+      c.folioFactura = f.folio;
+    }
+  };
+}
+
+/**
+ * Agrega a cada cuenta de `parciales` los cobros que solo trae su versión
+ * completa. Regresa las claves `serie|folio` de las que cambiaron.
+ */
+function _completarCobros(parciales, completas) {
+  const idCuenta = (c) => `${c.serieVenta}|${c.folioVenta}|${c.cuentaId ?? ''}`;
+  const idCobro = (cb) => `${cb.serieOrigen}|${cb.folioOrigen}|${cb.fecha}`;
+  const porId = new Map((completas ?? []).map(c => [idCuenta(c), c]));
+  const cambiadas = new Set();
+  for (const c of parciales) {
+    const vistos = new Set((c.cobros ?? []).map(idCobro));
+    const nuevos = (porId.get(idCuenta(c))?.cobros ?? []).filter(cb => !vistos.has(idCobro(cb)));
+    if (!nuevos.length) continue;
+    c.cobros = [...(c.cobros ?? []), ...nuevos];
+    cambiadas.add(`${c.serieVenta}|${c.folioVenta}`);
+  }
+  return cambiadas;
+}
+
+/**
  * Fusión de `_prefetchDesglosePagoReal` + `_prefetchSaldoFavorUsadoPropio`
  * (2026-08-07, optimización): ambas funciones filtraban EXACTAMENTE el mismo
  * `candidatos` (tipo I, cuentaCargo Caja/Bancos) y calculaban el mismo
@@ -905,10 +965,15 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
   // factura del ticket es esta misma global.
   const ticketsGlobalPorClave = new Map(); // clave factura `serie|folio` -> Set `serie|folio` de tickets
   for (const { cfdi } of candidatos) {
-    if (cfdi.metodoPago !== 'PUE' || !_esFacturaGlobalRefacturacion(cfdi, null)) continue;
+    if (cfdi.metodoPago !== 'PUE') continue;
     const set = new Set(_extraerDocumentosRelacionados(cfdi)
       .filter(t => t.serie === cfdi.serie && t.folio !== cfdi.folio)
       .map(t => `${t.serie}|${t.folio}`));
+    // Factura individual que junta VARIAS remisiones: igual que la global
+    // (2026-12-24, caso A0-261212408 = remisiones
+    // A0-261001908 + A0-261102283; el cobro de la segunda, $3,250.82, quedaba
+    // en "Venta Sin Cobro"). Con una sola ya la cubre `ticketsPropioPorClave`.
+    if (!_esFacturaGlobalRefacturacion(cfdi, null) && set.size < 2) continue;
     if (set.size) ticketsGlobalPorClave.set(`${cfdi.serie}|${cfdi.folio}`, set);
   }
   const _esTicketDeSuGlobal = (c) => !!(c.serieFactura && c.folioFactura
@@ -1027,6 +1092,40 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
     }
   }
 
+  const _ligarFactura = _ligadorPorDocumentosRelacionados(candidatos.map(({ cfdi }) => cfdi));
+  _ligarFactura(resultadosAlmacen);
+  _ligarFactura(resultadosSaldos);
+
+  // El camino "por centro" regresa cada cuenta SOLO con los cobros de su
+  // ventana (±1 día): un ticket con un pago de días atrás llega incompleto y,
+  // como ya está presente, nadie lo volvía a pedir (2026-12-24, caso
+  // A0-261001908: traía el abono de $2,889 del 18-dic pero no el CPF de $3,000
+  // del 14-dic, que quedaba en "Venta Sin Cobro"). Se piden completos los
+  // tickets de las facturas de este lote; el cobro agregado pasa por
+  // `diasYaContabilizadosGlobal` para no repetir lo que ya tenga Cargo su día.
+  const ticketsCompletados = new Set();
+  if (usoCaminoPorCentro) {
+    const delLote = new Set([
+      ...[...ticketsPropioPorClave.values()].map(t => `${t.serie}|${t.folio}`),
+      ...[...ticketsGlobalPorClave.values()].flatMap(s => [...s]),
+    ]);
+    const presentes = resultadosAlmacen.filter(c => delLote.has(`${c.serieVenta}|${c.folioVenta}`));
+    const claves = [...new Set(presentes.map(c => `${c.serieVenta}|${c.folioVenta}`))];
+    const LOTE = 150;
+    for (let i = 0; i < claves.length; i += LOTE) {
+      const lote = claves.slice(i, i + LOTE).map(k => k.split('|'));
+      let completas = [];
+      try {
+        completas = await obtenerDesglosesCobroAlmacen({ rfc, series: lote.map(t => t[0]), folios: lote.map(t => t[1]) });
+      } catch (err) {
+        const { logger } = require('../../../shared/utils/logger');
+        logger.warn(`[AjustesFacturaPropia] No se pudieron completar los cobros de otros días (${err.message}); se usan los de la ventana.`);
+        break;
+      }
+      for (const k of _completarCobros(presentes, completas)) ticketsCompletados.add(k);
+    }
+  }
+
   // Completa `resultadosAlmacen`/`resultadosSaldos` con los tickets propios
   // detectados arriba (`ticketsPropioPorClave`) que NINGUNO de los dos
   // caminos anteriores trajo — el camino "por centro" solo mira ±1 día
@@ -1070,6 +1169,8 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
       ]);
       for (const c of rA) c._viaTicketPropio = true;
       for (const c of rS) c._viaTicketPropio = true;
+      _ligarFactura(rA);
+      _ligarFactura(rS);
       resultadosAlmacen.push(...rA);
       resultadosSaldos.push(...rS);
     }
@@ -1081,7 +1182,7 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
   // `ticketsViaGlobal`: tickets que SOLO por este camino quedan sin límite de
   // días — más abajo se revisa que su cobro de otro día no tenga ya Cargo en
   // una póliza anterior (`diasYaContabilizadosGlobal`), para no duplicarlo.
-  const ticketsViaGlobal = new Set();
+  const ticketsViaGlobal = new Set(ticketsCompletados);
   if (ticketsGlobalPorClave.size) {
     for (const c of resultadosAlmacen) {
       if (!_esTicketDeSuGlobal(c)) continue;
@@ -1108,6 +1209,8 @@ async function _prefetchAjustesFacturaPropia(cfdiConRegla, rfc, opciones = {}) {
         logger.warn(`[AjustesFacturaPropia] Tickets de Factura Global cobrados otro día: consulta falló (${err.message}), se omiten.`);
         break;
       }
+      _ligarFactura(rA);
+      _ligarFactura(rS);
       const agregados = new Set();
       for (const c of rA ?? []) {
         if (!_esTicketDeSuGlobal(c)) continue;
@@ -3376,6 +3479,29 @@ async function _cfdisCanceladasSinCompensar({ rfc, ejercicio, periodo, uuidsPorF
   return candidatas.filter(c => !uuidsConNC.has(c.uuid.toUpperCase()));
 }
 
+// Lado "cobros sin factura" de `_ligadorPorDocumentosRelacionados`: sin esto el
+// mismo cobro saldría en la factura Y en "Cobros pendientes de facturar". Solo
+// facturas vigentes timbradas alrededor del día: lo que se factura después sigue
+// siendo pendiente ese día.
+async function _ligarFacturasDelDia({ cuentas, rfc, centro, fechaInicio, fechaFin }) {
+  const folios = [...new Set((cuentas ?? [])
+    .filter(c => !(c.serieFactura && c.folioFactura) && c.serieVenta === centro && c.folioVenta)
+    .map(c => String(c.folioVenta)))];
+  if (!folios.length || !fechaInicio || !fechaFin) return;
+  const desde = new Date(`${fechaInicio}T00:00:00Z`); desde.setUTCDate(desde.getUTCDate() - 1);
+  const hasta = new Date(`${fechaFin}T23:59:59.999Z`); hasta.setUTCDate(hasta.getUTCDate() + 1);
+  try {
+    const docs = await CFDI.find({
+      'emisor.rfc': rfc, fecha: { $gte: desde, $lte: hasta }, tipoDeComprobante: 'I', source: 'ERP', serie: centro,
+      isActive: { $ne: false }, satStatus: { $ne: 'Cancelado' }, 'documentosRelacionados.Folio': { $in: folios },
+    }).select('serie folio total documentosRelacionados').lean();
+    if (docs?.length) _ligadorPorDocumentosRelacionados(docs)(cuentas);
+  } catch (err) {
+    const { logger } = require('../../../shared/utils/logger');
+    logger.warn(`[CobrosSinFactura] No se pudo ligar por documentos relacionados (${err.message}), se omite.`);
+  }
+}
+
 // Cobros reales (Efectivo/Tarjeta/etc., origen reconocido) de cuentas SIN
 // ninguna factura asociada (ni Global ni individual) — dinero real cobrado
 // en cajas que el pipeline CFDI-driven no puede representar porque no existe
@@ -3471,6 +3597,7 @@ async function _cobrosSinFacturaPorCentro({ rfc, centro, fechaInicio, fechaFin }
   // `serieVenta`/`folioVenta` (el folio del propio ticket). Ver `facturasPPD`
   // más abajo: esa distinción es la que evita el bug de 2026-09-15.
   const _facturaConfirmada = (cuenta) => !!(cuenta.serieFactura && cuenta.folioFactura);
+  await _ligarFacturasDelDia({ cuentas: resultado, rfc, centro, fechaInicio, fechaFin });
   const foliosFacturaReferenciados = new Set();
   for (const cuenta of resultado) {
     const key = _facturaKeyDe(cuenta);
@@ -8764,6 +8891,7 @@ module.exports = {
   _uuidsPorFechaEfectiva,
   _prefetchSaldosFavorGenerados, _inyectarSaldoFavorGenerado, _formaPagoDominante,
   _esFacturaGlobalRefacturacion, _ticketsConCobroYaContabilizado,
+  _ligadorPorDocumentosRelacionados, _completarCobros,
   _prefetchAjustesFacturaPropia, _prefetchCuentasPendientesAnticipo,
   _sfUsadoAntesDeFacturarPorCentro,
   _cobrosSinFacturaPorCentro, _cobroVaAlDiaDeFactura,

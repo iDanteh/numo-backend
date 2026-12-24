@@ -36,6 +36,8 @@ jest.mock('../config/loyalty-config.service', () => ({
   // Pago de comisiones (2026-12-03) — "Elaboró"/"Autoriza" ya no vienen del cliente, se resuelven
   // acá (ver registrarPagoComisiones/generarComprobantePreview/generarComprobanteOficial).
   obtenerComprobanteComisionesConfig: jest.fn(),
+  // Bonificación configurable de Pago de comisiones (2026-12-24) — Opción A/B de % efectivo+puntos.
+  obtenerComisionBonificacionConfig: jest.fn(),
 }));
 // pdfkit arrastra fontkit, que distribuye un archivo ESM que Jest no puede parsear sin
 // transformIgnorePatterns (confirmado empíricamente: cualquier test que ejecute el pdfkit real
@@ -1012,6 +1014,13 @@ function setupComisionesMocks() {
     rfc: 'XAXX010101000', telefono: '5555555555', fax: '', correo: '',
     elabora: 'Ana Admin', autoriza: 'Carlos Jefe',
   });
+  // Opción A = los % históricos (8% efectivo / 2% puntos), Opción B = 4%/1% (2026-12-24).
+  configService.obtenerComisionBonificacionConfig.mockResolvedValue({
+    opcionAEfectivo: 8, opcionAPuntos: 2, opcionBEfectivo: 4, opcionBPuntos: 1,
+  });
+  // Por defecto, Kore nunca acreditó puntos sobre este folio (nada que retirar al liquidar) —
+  // los tests que sí lo necesitan sobreescriben esto explícitamente.
+  LoyaltyPointsLedger.findAll.mockResolvedValue([]);
   // `nextval()` simulado: cada llamada a sequelize.query devuelve un folio consecutivo nuevo,
   // igual que la secuencia real `pago_comisiones_folio_seq` (arranca en 1, nunca se repite).
   let folioCounter = 0;
@@ -1024,6 +1033,7 @@ function setupComisionesMocks() {
 const PAGO_COMISIONES_PAYLOAD = {
   cardId: 1,
   serieFolio: 'A0-260605320',
+  opcionBonificacion: 'A',
   justificacionEfectivo: 'Pago autorizado por el gerente de sucursal',
   agente: 'Juan Pérez',
   recibe: 'Cliente de prueba',
@@ -1033,7 +1043,7 @@ describe('previewPagoComisiones', () => {
   beforeEach(() => setupComisionesMocks());
 
   test('calcula 2%/8% sobre el SUBTOTAL de Kore sin escribir nada ni tocar el folio', async () => {
-    const preview = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' });
+    const preview = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' });
 
     expect(preview.subtotal).toBe(1000);
     // fromCents() devuelve string formateado (DECIMAL-like), no number — mismo criterio que el
@@ -1045,21 +1055,69 @@ describe('previewPagoComisiones', () => {
   });
 
   test('llamarlo dos veces nunca mueve el folio real de la secuencia (sequelize.query jamás se invoca)', async () => {
-    await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' });
-    await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' });
+    await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' });
+    await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' });
 
     expect(sequelize.query).not.toHaveBeenCalled();
   });
 
   test('folio ya con una comisión pagada → 409 (ConflictError), nunca consulta Kore', async () => {
-    LoyaltyPointsLedger.findOne
-      .mockResolvedValueOnce(null) // blindaje "ya procesada por Kore"
-      .mockResolvedValueOnce({ id: 1 }); // blindaje "ya tiene comisión" → sí existe
+    LoyaltyPointsLedger.findOne.mockResolvedValueOnce({ id: 1 }); // blindaje "ya tiene comisión" → sí existe
 
     await expect(
-      ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320' }),
+      ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' }),
     ).rejects.toMatchObject({ statusCode: 409 });
     expect(erpSyncService.sincronizarCuentasPendientes).not.toHaveBeenCalled();
+  });
+
+  test('opcionBonificacion inválido → 400, nunca consulta nada', async () => {
+    await expect(
+      ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'C' }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(erpSyncService.sincronizarCuentasPendientes).not.toHaveBeenCalled();
+  });
+
+  test('Opción B usa 4% efectivo / 1% puntos (configurable)', async () => {
+    const preview = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'B' });
+
+    expect(preview.bonificacionPuntos).toBe('10.00'); // 1% de 1000
+    expect(preview.efectivo).toBe('40.00'); // 4% de 1000
+  });
+
+  test('CxC con saldo pendiente en Kore → 422, no se puede pagar la comisión', async () => {
+    erpSyncService.sincronizarCuentasPendientes.mockResolvedValue({
+      raw: [makeCuentaKore({ subtotal: 1000, total: 1160, saldoActual: 160 })],
+    });
+
+    await expect(
+      ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' }),
+    ).rejects.toMatchObject({ statusCode: 422 });
+  });
+
+  test('CxC con saldo en $0 (dentro de tolerancia de centavos) permite continuar', async () => {
+    erpSyncService.sincronizarCuentasPendientes.mockResolvedValue({
+      raw: [makeCuentaKore({ subtotal: 1000, total: 1160, saldoActual: 0.001 })],
+    });
+
+    await expect(
+      ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' }),
+    ).resolves.toBeDefined();
+  });
+
+  test('informa puntosARetirar si Kore ya acreditó puntos sobre esta venta', async () => {
+    LoyaltyPointsLedger.findAll.mockResolvedValue([
+      { cardId: 1, puntos: '15.00', referenciaExterna: 'A0-260605320:ACUMULACION' },
+    ]);
+
+    const preview = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' });
+
+    expect(preview.puntosARetirar).toBe('15.00');
+  });
+
+  test('puntosARetirar es null si Kore nunca acreditó nada sobre esta venta', async () => {
+    const preview = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' });
+
+    expect(preview.puntosARetirar).toBeNull();
   });
 });
 
@@ -1125,15 +1183,102 @@ describe('registrarPagoComisiones', () => {
   });
 
   test('folio duplicado (venta con comisión ya pagada) → 409, no se escribe nada ni se consume el folio', async () => {
-    LoyaltyPointsLedger.findOne
-      .mockResolvedValueOnce(null) // blindaje "ya procesada por Kore"
-      .mockResolvedValueOnce({ id: 1 }); // blindaje "ya tiene comisión"
+    LoyaltyPointsLedger.findOne.mockResolvedValueOnce({ id: 1 }); // blindaje "ya tiene comisión"
 
     await expect(
       ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER),
     ).rejects.toMatchObject({ statusCode: 409 });
     expect(LoyaltyPointsLedger.create).not.toHaveBeenCalled();
     expect(sequelize.query).not.toHaveBeenCalled();
+  });
+
+  // 2026-12-24 — revisión review-reliability: el catch de SequelizeUniqueConstraintError de este
+  // método específico nunca se había ejercitado (solo ACUMULACION/CANJE lo tenían cubierto) — este
+  // es el camino real de una doble-petición concurrente que pasa el pre-check (findOne) antes de
+  // que ninguna de las dos haya hecho commit.
+  test('índice único choca pese al pre-check (doble-petición concurrente) → 409, mismo mensaje que el pre-check', async () => {
+    const dupErr = new Error('duplicate');
+    dupErr.name = 'SequelizeUniqueConstraintError';
+    LoyaltyPointsLedger.create.mockRejectedValueOnce(dupErr);
+
+    await expect(
+      ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER),
+    ).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining('Ya se pagó una comisión') });
+  });
+
+  test('opcionBonificacion inválido → 400, nunca consulta Kore ni toca el folio', async () => {
+    await expect(
+      ledgerService.registrarPagoComisiones({ ...PAGO_COMISIONES_PAYLOAD, opcionBonificacion: 'Z' }, USER),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(erpSyncService.sincronizarCuentasPendientes).not.toHaveBeenCalled();
+    expect(sequelize.query).not.toHaveBeenCalled();
+  });
+
+  test('Opción B registra 4% efectivo / 1% puntos', async () => {
+    const result = await ledgerService.registrarPagoComisiones(
+      { ...PAGO_COMISIONES_PAYLOAD, opcionBonificacion: 'B' }, USER,
+    );
+
+    expect(result.movimientoPuntos.puntos).toBe('10.00'); // 1% de 1000
+    expect(result.movimientoEfectivo.montoAsociado).toBe('40.00'); // 4% de 1000
+  });
+
+  test('CxC con saldo pendiente en Kore → 422, no se escribe nada', async () => {
+    erpSyncService.sincronizarCuentasPendientes.mockResolvedValue({
+      raw: [makeCuentaKore({ subtotal: 1000, total: 1160, saldoActual: 160 })],
+    });
+
+    await expect(
+      ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER),
+    ).rejects.toMatchObject({ statusCode: 422 });
+    expect(LoyaltyPointsLedger.create).not.toHaveBeenCalled();
+  });
+
+  // Decisión de negocio confirmada por el usuario (2026-12-24): si Kore ya acreditó puntos sobre
+  // esta venta, se retiran al liquidar la comisión -- con saldo suficiente, el retiro es completo.
+  test('retira los puntos que Kore acreditó sobre la venta (saldo suficiente → retiro completo)', async () => {
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard({ saldoPuntos: '100.00' }));
+    LoyaltyPointsLedger.findAll.mockResolvedValue([
+      { cardId: 1, puntos: '15.00', referenciaExterna: 'A0-260605320:ACUMULACION' },
+    ]);
+
+    const result = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+
+    expect(result.movimientoRetiroPuntos.tipo).toBe('AJUSTE');
+    expect(result.movimientoRetiroPuntos.origen).toBe('kore');
+    expect(result.movimientoRetiroPuntos.referenciaExterna).toBe('A0-260605320:REVERSION:COMISION');
+    expect(result.movimientoRetiroPuntos.puntos).toBe('-15.00');
+    expect(result.puntosRetirados).toBe('15.00');
+    expect(result.remanentePuntosNoRecuperado).toBe('0.00');
+    // 100 (saldo inicial) + 20 (bonificación 2%) - 15 (retiro) = 105
+    expect(result.saldoPuntos).toBe('105.00');
+  });
+
+  // Decisión de negocio confirmada por el usuario: si el saldo NO alcanza (el cliente ya gastó
+  // parte), se retira lo que haya disponible y la comisión se paga igual -- nunca bloquea.
+  test('retira lo que haya disponible si el saldo no alcanza para el remanente completo (nunca bloquea)', async () => {
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard({ saldoPuntos: '0.00' }));
+    LoyaltyPointsLedger.findAll.mockResolvedValue([
+      { cardId: 1, puntos: '50.00', referenciaExterna: 'A0-260605320:ACUMULACION' },
+    ]);
+
+    const result = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+
+    // 0 (saldo inicial) + 20 (bonificación 2%) = 20 disponibles de los 50 que se querían retirar.
+    expect(result.movimientoRetiroPuntos.puntos).toBe('-20.00');
+    expect(result.puntosRetirados).toBe('20.00');
+    expect(result.remanentePuntosNoRecuperado).toBe('30.00');
+    expect(result.saldoPuntos).toBe('0.00');
+    // La comisión se pagó igual -- nunca se bloqueó por el faltante.
+    expect(result.movimientoEfectivo.montoAsociado).toBe('80.00');
+  });
+
+  test('sin puntos acreditados por Kore sobre la venta, no se escribe ningún retiro', async () => {
+    const result = await ledgerService.registrarPagoComisiones(PAGO_COMISIONES_PAYLOAD, USER);
+
+    expect(result.movimientoRetiroPuntos).toBeNull();
+    expect(result.puntosRetirados).toBe('0.00');
+    expect(result.remanentePuntosNoRecuperado).toBe('0.00');
   });
 });
 
@@ -1145,7 +1290,7 @@ describe('generarComprobantePreview', () => {
 
   test('arma el PDF (mockeado) con folio "VISTA PREVIA" y elabora/autoriza de config, sin escribir nada', async () => {
     const pdf = await ledgerService.generarComprobantePreview(
-      { cardId: 1, serieFolio: 'A0-260605320', agente: 'Juan', recibe: 'Cliente de prueba' }, USER,
+      { cardId: 1, serieFolio: 'A0-260605320', opcionBonificacion: 'A', agente: 'Juan', recibe: 'Cliente de prueba' }, USER,
     );
 
     expect(Buffer.isBuffer(pdf)).toBe(true);
@@ -1161,8 +1306,8 @@ describe('generarComprobantePreview', () => {
   });
 
   test('llamarlo dos veces nunca mueve el folio real de la secuencia', async () => {
-    await ledgerService.generarComprobantePreview({ cardId: 1, serieFolio: 'A0-260605320' }, USER);
-    await ledgerService.generarComprobantePreview({ cardId: 1, serieFolio: 'A0-260605320' }, USER);
+    await ledgerService.generarComprobantePreview({ cardId: 1, serieFolio: 'A0-260605320', opcionBonificacion: 'A' }, USER);
+    await ledgerService.generarComprobantePreview({ cardId: 1, serieFolio: 'A0-260605320', opcionBonificacion: 'A' }, USER);
 
     expect(sequelize.query).not.toHaveBeenCalled();
   });

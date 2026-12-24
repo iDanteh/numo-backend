@@ -541,6 +541,55 @@ describe('obtenerComprobanteComisionesConfig / guardarComprobanteComisionesConfi
   });
 });
 
+describe('obtenerComisionBonificacionConfig / guardarComisionBonificacionConfig (2026-12-24)', () => {
+  test('obtenerComisionBonificacionConfig devuelve el default histórico (8/2/4/1) si nunca se configuró nada', async () => {
+    globalConfigService.getValue.mockResolvedValue(null);
+
+    const cfg = await configService.obtenerComisionBonificacionConfig();
+
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('lealtad', 'COMISION_BONIFICACION_A_EFECTIVO');
+    expect(globalConfigService.getValue).toHaveBeenCalledWith('lealtad', 'COMISION_BONIFICACION_B_PUNTOS');
+    expect(cfg).toEqual({ opcionAEfectivo: 8, opcionAPuntos: 2, opcionBEfectivo: 4, opcionBPuntos: 1 });
+  });
+
+  test('obtenerComisionBonificacionConfig usa el valor configurado cuando existe, sin tocar el resto', async () => {
+    globalConfigService.getValue.mockImplementation(async (section, clave) => {
+      if (clave === 'COMISION_BONIFICACION_A_EFECTIVO') return '10';
+      return null;
+    });
+
+    const cfg = await configService.obtenerComisionBonificacionConfig();
+
+    expect(cfg).toEqual({ opcionAEfectivo: 10, opcionAPuntos: 2, opcionBEfectivo: 4, opcionBPuntos: 1 });
+  });
+
+  test('guardarComisionBonificacionConfig es un patch parcial: solo escribe las llaves presentes', async () => {
+    globalConfigService.getValue.mockResolvedValue(null);
+
+    await configService.guardarComisionBonificacionConfig({ opcionAEfectivo: 10 }, USER);
+
+    expect(globalConfigService.setValue).toHaveBeenCalledTimes(1);
+    expect(globalConfigService.setValue).toHaveBeenCalledWith(
+      'lealtad', 'COMISION_BONIFICACION_A_EFECTIVO', '10',
+      expect.objectContaining({ tipo: 'numero', usuarioId: '1', usuarioNombre: 'Admin' }),
+    );
+  });
+
+  test('guardarComisionBonificacionConfig rechaza un % fuera de rango (> 100) antes de escribir nada', async () => {
+    await expect(
+      configService.guardarComisionBonificacionConfig({ opcionAEfectivo: 150 }, USER),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(globalConfigService.setValue).not.toHaveBeenCalled();
+  });
+
+  test('guardarComisionBonificacionConfig rechaza un % con más de 2 decimales antes de escribir nada', async () => {
+    await expect(
+      configService.guardarComisionBonificacionConfig({ opcionBPuntos: 1.234 }, USER),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(globalConfigService.setValue).not.toHaveBeenCalled();
+  });
+});
+
 describe('obtenerHistorial', () => {
   test('resuelve sección lealtad + clave a la fila de GlobalConfig y delega en listAuditLog(configId)', async () => {
     ConfigSection.findOne.mockResolvedValue({ id: 7, clave: 'lealtad' });

@@ -532,41 +532,66 @@ async function listMovements(filters) {
   }
 
   // Variables de búsqueda — se populan si search está activo y se reutilizan
-  // tanto en el $match (filter.$or) como en el $addFields de scoring.
+  // tanto en el $match (filter.$or / filter.$and) como en el $addFields de scoring.
   let _searchEscaped = null;
   let _amountLo      = null;
   let _amountHi      = null;
 
   if (search) {
-    _searchEscaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re        = new RegExp(_searchEscaped, 'i');
-    const orClauses = [
+    const raw = search.trim();
+    // Combinar monto + texto en el mismo término (2026-12-29, pedido explícito del usuario):
+    // "10000 santander" antes NO filtraba por banco — parseFloat("10000santander") igual
+    // extraía el 10000 (ignora el resto), pero el texto completo "10000 santander" no matcheaba
+    // ningún campo de texto, así que el banco escrito quedaba sin efecto. Ahora se separa el
+    // término en un token numérico + el resto como texto, y si hay AMBOS se exige monto Y texto
+    // ($and), no uno u otro — así escribir el banco/concepto junto al monto REFINA la búsqueda
+    // en vez de ignorarse. Con un solo token (monto puro o texto puro) el comportamiento es
+    // idéntico al de siempre: cualquier campo que matchee alcanza ($or).
+    const numMatch = raw.match(/\d[\d,]*\.?\d*/);
+    const textoRestante = numMatch
+      ? (raw.slice(0, numMatch.index) + raw.slice(numMatch.index + numMatch[0].length)).trim()
+      : '';
+    const huboTextoAdemas = !!numMatch && textoRestante.length > 0;
+
+    _searchEscaped = (huboTextoAdemas ? textoRestante : raw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(_searchEscaped, 'i');
+    const textClauses = [
       { concepto: re }, { numeroAutorizacion: re },
       { referenciaNumerica: re }, { folio: re }, { uuidXML: re },
+      { banco: re }, // 2026-12-29: antes no se podía refinar por nombre de banco en este buscador.
     ];
 
     // Búsqueda por monto — tolerancia basada en los decimales ingresados:
     // sin decimales → rango de 1 peso completo; 1 decimal → ±0.05; 2 decimales → ±0.005
     // `montoTolerancia === 'amplia'`: mismo criterio que el matching de comprobantes OCR
     // (max($0.50, monto*0.5%)) — ver comentario en la desestructuración de filters arriba.
-    const cleanNum = search.replace(/[$,\s]/g, '');
-    const num      = parseFloat(cleanNum);
-    if (!isNaN(num) && num > 0) {
-      if (montoTolerancia === 'amplia') {
-        const tol = Math.max(0.50, num * 0.005);
-        _amountLo = num - tol;
-        _amountHi = num + tol;
-      } else {
-        const decimalPlaces = (cleanNum.split('.')[1] || '').length;
-        const tolerance = decimalPlaces === 0 ? 1 : decimalPlaces === 1 ? 0.05 : 0.005;
-        _amountLo = decimalPlaces === 0 ? num             : num - tolerance;
-        _amountHi = decimalPlaces === 0 ? num + tolerance : num + tolerance;
+    const amountClauses = [];
+    if (numMatch) {
+      const cleanNum = numMatch[0].replace(/,/g, '');
+      const num      = parseFloat(cleanNum);
+      if (!isNaN(num) && num > 0) {
+        if (montoTolerancia === 'amplia') {
+          const tol = Math.max(0.50, num * 0.005);
+          _amountLo = num - tol;
+          _amountHi = num + tol;
+        } else {
+          const decimalPlaces = (cleanNum.split('.')[1] || '').length;
+          const tolerance = decimalPlaces === 0 ? 1 : decimalPlaces === 1 ? 0.05 : 0.005;
+          _amountLo = decimalPlaces === 0 ? num             : num - tolerance;
+          _amountHi = decimalPlaces === 0 ? num + tolerance : num + tolerance;
+        }
+        amountClauses.push({ deposito: { $gte: _amountLo, $lte: _amountHi } });
+        amountClauses.push({ retiro:   { $gte: _amountLo, $lte: _amountHi } });
       }
-      orClauses.push({ deposito: { $gte: _amountLo, $lte: _amountHi } });
-      orClauses.push({ retiro:   { $gte: _amountLo, $lte: _amountHi } });
     }
 
-    filter.$or = orClauses;
+    if (huboTextoAdemas && amountClauses.length) {
+      filter.$and = filter.$and ?? [];
+      filter.$and.push({ $or: amountClauses });
+      filter.$and.push({ $or: textClauses });
+    } else {
+      filter.$or = [...textClauses, ...amountClauses];
+    }
   }
 
   const SORTABLE  = ['fecha', 'banco', 'deposito', 'retiro', 'saldo', 'saldo-erp', 'diferencia'];
@@ -607,11 +632,13 @@ async function listMovements(filters) {
         });
       }
 
-      // Score 2: número de autorización o referencia numérica
+      // Score 2: número de autorización, referencia numérica o nombre de banco
+      // (banco agregado 2026-12-29: refinar "10000 santander" debe rankear ese banco primero).
       scoreBranches.push({
         case: { $or: [
           { $regexMatch: { input: { $ifNull: ['$numeroAutorizacion', ''] }, regex: _searchEscaped, options: 'i' } },
           { $regexMatch: { input: { $ifNull: ['$referenciaNumerica',  ''] }, regex: _searchEscaped, options: 'i' } },
+          { $regexMatch: { input: { $ifNull: ['$banco',  ''] }, regex: _searchEscaped, options: 'i' } },
         ]},
         then: 2,
       });

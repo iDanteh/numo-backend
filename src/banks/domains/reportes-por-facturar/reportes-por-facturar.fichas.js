@@ -21,12 +21,12 @@
  *       CONSIGNACIÓN (PPD o PUE) que ya está facturada, liquide o no.
  *     • Cobranza facturado (clave cobranzaEfectivo): venta PPD facturada — el
  *       cobro genera complemento de pago —, liquide o no.
- *     • Abonos en efectivo:      cualquier otro cobro que deja SALDO PENDIENTE
+ *     • Abonos en efectivo:      cualquier otro cobro FACTURADO que deja SALDO PENDIENTE
  *       (el saldo después del cobro y de la bonificación que Kore aplica en el
  *       mismo momento, p. ej. BON 4%).
  *     • Efectivo consignación SIN factura (clave efectivoPorFacturar): ya NO
  *       suma al total a entregar; va al final del anexo con su desglose.
- *       Incluye cualquier venta sin factura que no quedó con saldo pendiente.
+ *       Incluye cualquier venta sin factura, liquidada o con saldo pendiente (2026-12-28).
  *     • Venta miscelánea:        cobros MIS ("TIENDITA TYC"), facturados o no.
  *     • Cobros de otras sucursales (2026-11-06, pedido del usuario): cualquier
  *       cobro o abono en efectivo de una remisión de OTRA sucursal hecho en esta
@@ -455,14 +455,18 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
       });
       for (const [k, v] of frescas) info.set(k, v);
     }
+    // Abonos sin factura que ya sumaron en la ficha de su día (guardada antes del 2026-12-28): no se repiten.
+    const yaAbonados = await _abonosYaSumados({ rfc, cobros: pendientes.filter(p => p.previo).map(p => p.cobro), serie, dia });
     let sinTipo = 0;
     for (const p of pendientes) {
       const i = p.remision ? info.get(_claveRem(p.remision)) : null;
       if (!i?.nombreTipoMovimiento) sinTipo++;
       if (p.previo) {
-        // Cobro de un día anterior que ampara la global de hoy: entra solo si ese día quedó
-        // sin factura (en una venta de contado que dejó saldo ya sumó como abono).
-        if (_clasificar({ ...p, facturada: false, info: i }).concepto !== 'efectivoPorFacturar') continue;
+        // Cobro de un día anterior que ampara la factura de hoy: ese día quedó sin factura y no sumó.
+        if (yaAbonados.has(p.cobro)) {
+          informativos.push(`Caja ${serie} del ${dia}: el abono ${p.cobro} (${p.remision}, facturado hoy) ya sumó en la ficha ${yaAbonados.get(p.cobro)}; no se vuelve a sumar aquí — ↻ Actualiza esa ficha para que pase a este día.`);
+          continue;
+        }
         _sumar(montos, detalle, { ...p, ..._clasificar({ ...p, facturada: true, info: i }) });
         continue;
       }
@@ -828,6 +832,18 @@ function _yaSumadosEnOtroDia(guardadas, cobros, { serie, dia }) {
 }
 
 /**
+ * Abonos en efectivo SIN factura que ya sumaron en una ficha guardada de otro día (2026-12-28): hasta esa
+ * fecha un abono con saldo pendiente sumaba el día del cobro aunque no tuviera factura. Map cobro → folio.
+ */
+async function _abonosYaSumados({ rfc, cobros, serie, dia }) {
+  if (!cobros.length) return new Map();
+  const FichaEfectivo = require('./FichaEfectivo.model');
+  const guardadas = await FichaEfectivo.find({ rfc, estado: 'vigente', 'detalle.cobro': { $in: [...new Set(cobros)] } })
+    .select('folio detalle.cobro detalle.concepto detalle.serie detalle.dia').lean();
+  return new Map(_yaSumadosEnOtroDia(guardadas, cobros, { serie, dia }).map(({ ficha, cobro }) => [cobro, ficha.folio]));
+}
+
+/**
  * Cobros que ya suman en una ficha guardada de otro día con una factura DISTINTA que hoy está cancelada
  * (2026-12-28): al volver a facturarse no deben sumar otra vez. `facturaDe` = Map cobro → factura de ahora.
  */
@@ -1061,12 +1077,15 @@ function _saldoDespuesDe(info, cobro) {
  * Renglón de un cobro en efectivo según el tipo de venta (2026-11-25, pedido del usuario):
  * consignación → facturada o sin factura (anexo, no suma); PPD facturada → cobranza
  * (complemento); lo demás → abono si deja saldo pendiente, si no efectivo facturado / sin factura.
- * Sin datos de Kore: como antes (abono si es ABO, cobranza si está facturada).
+ * Sin factura NUNCA suma, aunque deje saldo (2026-12-28, pedido del usuario: ficha 12017, ELSA HERNANDEZ
+ * ARANGO A0-261203972, abono de 1,795.12 con saldo 369.09, contra entrega sin factura): va a pendiente
+ * de facturar y suma el día en que se facture.
+ * Sin datos de Kore: abono si es ABO, cobranza si está facturada.
  */
 function _clasificar({ facturada, cobro, info }) {
   if (!info?.nombreTipoMovimiento) {
     const origen = String(cobro ?? '').split('-')[0];
-    return { concepto: origen === 'ABO' ? 'abonosEfectivo' : facturada ? 'cobranzaEfectivo' : 'efectivoPorFacturar', tipoVenta: null, saldoDespues: null };
+    return { concepto: !facturada ? 'efectivoPorFacturar' : origen === 'ABO' ? 'abonosEfectivo' : 'cobranzaEfectivo', tipoVenta: null, saldoDespues: null };
   }
   const tipoVenta = `${String(info.tipoPago ?? '').trim()} ${String(info.nombreTipoMovimiento).trim()}`.trim();
   if (_esConsignacion(info)) {
@@ -1081,8 +1100,8 @@ function _clasificar({ facturada, cobro, info }) {
   // (`_contraEntregaGlobalAConsignacion`), con individual se queda en Efectivo facturado.
   if (facturada && _esContraEntrega(info)) return { concepto: 'efectivoFacturado', tipoVenta: 'PAGO CONTRA ENTREGA', saldoDespues: null };
   const saldoDespues = _saldoDespuesDe(info, cobro);
-  if (saldoDespues != null && saldoDespues >= 0.01) return { concepto: 'abonosEfectivo', tipoVenta, saldoDespues };
-  return { concepto: facturada ? 'efectivoFacturado' : 'efectivoPorFacturar', tipoVenta, saldoDespues };
+  if (!facturada) return { concepto: 'efectivoPorFacturar', tipoVenta, saldoDespues };
+  return { concepto: saldoDespues != null && saldoDespues >= 0.01 ? 'abonosEfectivo' : 'efectivoFacturado', tipoVenta, saldoDespues };
 }
 
 /**

@@ -343,6 +343,45 @@ describe('cobro sin factura que ampara una global de un día posterior', () => {
   });
 });
 
+// 2026-12-28 (pedido del usuario; ficha CEDIS 12017, ELSA HERNANDEZ ARANGO A0-261203972): abono de una venta sin
+// factura que quedó debiendo → pendiente de facturar (no suma) y suma el día en que se facture, una sola vez.
+describe('abono sin factura con saldo pendiente', () => {
+  const GLOBAL = { uuid: 'G3', serie: 'C0', folio: 'G3', fecha: '2026-11-01T20:00:00Z', receptor: { rfc: 'XAXX010101000' }, informacionGlobal: { periodicidad: '01' }, global: true, source: 'ERP' };
+  const cta = factura => ({ serieVenta: 'C0', folioVenta: '3972', serieFactura: factura ? 'C0' : null, folioFactura: factura, fechaCreacion: '2026-10-30T00:00:00Z',
+    cobros: [cobro('ABO', 1795.12, [EF(1795.12)], { folioOrigen: '4055' })] });
+  const ficha = dia => fichas.calcularFicha({ rfc: 'X', centroCostoId: 3, fechaInicio: dia, fechaFin: dia });
+  beforeEach(() => {
+    erp.obtenerDesglosesSalidasCajaPorAlmacen.mockResolvedValue([]);
+    erp.obtenerDesglosesCobroPorFactura.mockResolvedValue([cta('G3')]);
+    CFDI.find.mockImplementation(q => lean(q.fecha ? (q.fecha.$gte <= new Date(GLOBAL.fecha) && new Date(GLOBAL.fecha) <= q.fecha.$lte ? [GLOBAL] : []) : [GLOBAL]));
+    koreRem.infoRemisiones.mockResolvedValue({ info: new Map([['C0|3972', { tipoPago: 'PUE', nombreTipoMovimiento: 'PAGO CONTRA ENTREGA',
+      abonos: [{ movimiento: 'ABO-4055', forma: 'EFECTIVO', importe: 1795.12, saldoAnterior: 2164.21, saldo: 369.09, fecha: '2026-10-31T18:00:00Z' }] }]]) });
+  });
+
+  test.each([['sin factura', null], ['facturada otro día', 'G3']])('día del cobro, %s: no suma y conserva el saldo', async (_n, factura) => {
+    erp.obtenerDesglosesCobroAlmacenPorCentro.mockResolvedValue([cta(factura)]);
+    const r = await ficha('2026-10-31');
+    expect(r.totales).toMatchObject({ abonosEfectivo: 0, efectivoPorFacturar: 1795.12, totalEntregar: 0, efectivoCobrado: 1795.12 });
+    expect(r.detalle[0]).toMatchObject({ concepto: 'efectivoPorFacturar', saldoDespues: 369.09, factura: null });
+  });
+
+  test('día de la factura: suma con el día del cobro', async () => {
+    erp.obtenerDesglosesCobroAlmacenPorCentro.mockResolvedValue([]);
+    const r = await ficha('2026-11-01');
+    expect(r.totales).toMatchObject({ consignacionFacturada: 1795.12, totalEntregar: 1795.12 });
+    expect(r.detalle[0]).toMatchObject({ factura: 'C0-G3', cobradoEl: '2026-10-31' });
+  });
+
+  test('día de la factura: si ya sumó como abono en una ficha guardada, no se repite y avisa', async () => {
+    erp.obtenerDesglosesCobroAlmacenPorCentro.mockResolvedValue([]);
+    require('./FichaEfectivo.model').find.mockImplementation(q => lean(q['detalle.cobro']?.$in.includes('ABO-4055')
+      ? [{ folio: 12017, detalle: [{ dia: '2026-10-31', serie: 'C0', concepto: 'abonosEfectivo', cobro: 'ABO-4055', factura: null }] }] : []));
+    const r = await ficha('2026-11-01');
+    expect(r.totales.totalEntregar).toBe(0);
+    expect(JSON.stringify(r)).toMatch(/ABO-4055[^"]*ya sumó en la ficha 12017/);
+  });
+});
+
 // 2026-11-26: cobro de otra sucursal sin factura (ficha guardada del 31-oct) que se facturó el
 // 1-nov con una global con BN → la ficha del 1-nov de ESTA caja lo suma por lo facturado.
 afterEach(() => require('./FichaEfectivo.model').find.mockImplementation(() => ({ select: () => ({ lean: async () => [] }) })));
@@ -770,7 +809,7 @@ describe('pago contra entrega cobrado como ABO', () => {
   const c = x => fichas._clasificar({ cobro: 'ABO-261222633', info, ...x }).concepto;
   test('facturado → efectivoFacturado; sin factura, PPD y otros tipos siguen igual', () => {
     expect(c({ facturada: true })).toBe('efectivoFacturado');
-    expect(c({ facturada: false })).toBe('abonosEfectivo');
+    expect(c({ facturada: false })).toBe('efectivoPorFacturar'); // sin factura no suma (2026-12-28)
     expect(c({ facturada: true, info: { ...info, tipoPago: 'PPD' } })).toBe('cobranzaEfectivo');
     expect(c({ facturada: true, info: { ...info, nombreTipoMovimiento: 'FACTURADO' } })).toBe('abonosEfectivo');
   });

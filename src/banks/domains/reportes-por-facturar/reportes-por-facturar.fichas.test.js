@@ -345,11 +345,13 @@ describe('cobro sin factura que ampara una global de un día posterior', () => {
 
 // 2026-11-26: cobro de otra sucursal sin factura (ficha guardada del 31-oct) que se facturó el
 // 1-nov con una global con BN → la ficha del 1-nov de ESTA caja lo suma por lo facturado.
+afterEach(() => require('./FichaEfectivo.model').find.mockImplementation(() => ({ select: () => ({ lean: async () => [] }) })));
 test('cobro de otra sucursal sin factura suma el día de su factura en la caja donde se cobró', async () => {
   const FichaEfectivo = require('./FichaEfectivo.model');
-  FichaEfectivo.find.mockReturnValueOnce({ select: () => ({ lean: async () => [{ detalle: [
+  // Por filtro y no por orden: la ficha también busca las guardadas con factura cancelada (2026-12-28).
+  FichaEfectivo.find.mockImplementation(q => ({ select: () => ({ lean: async () => q['detalle.concepto'] !== 'cobroOtraSucursalSinFactura' ? [] : [{ detalle: [
     { dia: '2026-10-31', serie: 'C0', concepto: 'cobroOtraSucursalSinFactura', remision: 'E0-7', cobro: 'CCE-1', fecha: '2026-10-31T18:00:00Z', importe: 500, remisionCreada: '2026-10-30T18:00:00Z' },
-  ] }] }) });
+  ] }] }) }));
   erp.obtenerDesglosesCobroAlmacenPorCentro.mockResolvedValue([]);
   erp.obtenerDesglosesSalidasCajaPorAlmacen.mockResolvedValue([]);
   erp.obtenerCuentaTicket.mockResolvedValueOnce({ factura: 'E0-G9', abonos: [

@@ -195,7 +195,7 @@ async function listar({ rfc, centroCostoId, centroCostoIds = null, q, estado = n
   if (estado === 'vigente' || estado === 'cancelada') filtro.estado = estado;
   const texto = String(q ?? '').trim().toUpperCase().replace(/\s+/g, '');
   if (texto) {
-    const or = [{ 'detalle.remision': texto }, { 'detalle.factura': texto }];
+    const or = [{ 'detalle.remision': texto }, { 'detalle.factura': texto }, { 'detalle.facturaCanceladaFolio': texto }];
     if (/^\d+$/.test(texto)) or.push({ folio: Number(texto) });
     filtro.$or = or;
   }
@@ -205,11 +205,11 @@ async function listar({ rfc, centroCostoId, centroCostoIds = null, q, estado = n
   let consulta = FichaEfectivo.find(filtro).sort({ createdAt: -1 });
   consulta = paginar ? consulta.skip((pag - 1) * pp).limit(pp) : consulta.limit(Math.min(Number(limite) || 100, 500));
   const docs = await consulta
-    .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totales.ventaQuitada totales.ventaAgregada totalContado estado creadoPor createdAt canceladaEn motivoCancelacion actualizadaEn actualizadaPor' + (texto ? ' detalle' : ''))
+    .select('folio sucursal series fechaInicio fechaFin bancos totales.totalEntregar totales.ventaQuitada totales.ventaAgregada totales.facturaCancelada totalContado estado creadoPor createdAt canceladaEn motivoCancelacion actualizadaEn actualizadaPor' + (texto ? ' detalle' : ''))
     .lean();
   const items = docs.map(d => {
     const { detalle, ...resto } = d;
-    const coincidencias = texto ? (detalle ?? []).filter(x => x.remision === texto || x.factura === texto) : undefined;
+    const coincidencias = texto ? (detalle ?? []).filter(x => x.remision === texto || x.factura === texto || x.facturaCanceladaFolio === texto) : undefined;
     return { ...resto, id: String(d._id), ...(coincidencias ? { coincidencias } : {}) };
   });
   if (!paginar) return items;

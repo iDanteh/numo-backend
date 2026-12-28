@@ -109,3 +109,9 @@ describe('listar', () => {
     expect(r.items[0].depositos.map(d => [d.folio, d.como])).toEqual([['070001', 'ambos'], ['070002', 'ligado']]);
   });
 });
+
+test('resumir: el efectivo con factura cancelada sale aparte aunque la ficha cuadre (2026-12-28)', () => {
+  const { resumir } = require('./reportes-por-facturar.fichas-depositos');
+  const r = resumir({ _id: '1', folio: 12003, totales: { totalEntregar: 100, facturaCancelada: 11684.49 } }, [{ deposito: 100, fecha: '2026-12-14', folio: '1' }]);
+  expect(r).toMatchObject({ cuadre: 'cuadra', diferencia: 0, facturaCancelada: 11684.49 });
+});

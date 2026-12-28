@@ -94,6 +94,10 @@ router.get('/me', authenticate,
       // Sucursales permitidas (ids) — por ahora solo Fichas de efectivo. todasSucursales = todas; [] sin ella = ninguna.
       sucursalIds: req.user.sucursalIds ?? [],
       todasSucursales: req.user.todasSucursales === true,
+      // Ajustes de Lealtad visibles (ids) — ver User.js/loyalty.routes.js. Default TRUE (a
+      // diferencia de sucursales): nadie queda bloqueado hasta que el admin restrinja a alguien.
+      ajustesVisiblesIds: req.user.ajustesVisiblesIds ?? [],
+      todosLosAjustes: req.user.todosLosAjustes !== false,
     });
   }),
 );
@@ -143,6 +147,18 @@ router.patch('/:id/sucursales', authenticate, permit('users:manage'),
   asyncHandler(async (req, res) => {
     if (!(await esAdmin(req.user))) throw new ForbiddenError('Solo un administrador puede asignar sucursales');
     res.json(await userSvc.updateSucursales(req.params.id, req.body?.sucursalIds, req.body?.todas === true));
+  }),
+);
+
+// Ajustes de Lealtad que puede VER el usuario (2026-12-28) — en Configuración de Tuberos y en el
+// selector de motivo al aplicar un AJUSTE (mismo endpoint GET /loyalty/reasons, ver
+// loyalty.routes.js). Body: { ajustesVisiblesIds: number[], todos?: boolean } — reemplaza la
+// lista; todos=true = ve el catálogo completo; [] sin todos = ninguno. Solo administrador, mismo
+// criterio que /sucursales.
+router.patch('/:id/ajustes-visibles', authenticate, permit('users:manage'),
+  asyncHandler(async (req, res) => {
+    if (!(await esAdmin(req.user))) throw new ForbiddenError('Solo un administrador puede asignar ajustes visibles');
+    res.json(await userSvc.updateAjustesVisibles(req.params.id, req.body?.ajustesVisiblesIds, req.body?.todos === true));
   }),
 );
 

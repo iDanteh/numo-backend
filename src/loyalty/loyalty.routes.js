@@ -29,6 +29,32 @@ const anomaliasService = require('./domains/reportes/loyalty-anomalias.service')
 
 const router = express.Router();
 
+/**
+ * Ajustes de Lealtad (ids de LoyaltyAdjustmentReason, categoria='ajuste') que puede APLICAR este
+ * usuario (2026-12-28) — restricción acotada EXPRESAMENTE al selector de "Registrar ajuste"
+ * (movimiento-modal), nunca al catálogo de administración (Configuración de Tuberos) ni a la
+ * lectura de historial/reportes, que necesitan ver el catálogo completo para poder MOSTRAR el
+ * nombre de un ajuste ya aplicado en el pasado sin importar lo que el usuario actual puede elegir
+ * hoy. Por eso el filtro solo se activa cuando el caller lo pide a propósito (`?soloVisibles=true`,
+ * ver GET /reasons más abajo) — nunca de forma implícita por tener `categoria` en la query, porque
+ * `lealtad-reportes-panel` también pide `categoria=ajuste` para resolver un id sin hardcodear, y
+ * ese caso NO debe filtrarse.
+ *
+ * Polaridad de `todosLosAjustes` invertida a propósito respecto a `_sucursalesPermitidas`: acá
+ * `null` (sin filtro) es el caso POR DEFECTO (`todosLosAjustes !== false`) — el catálogo YA es
+ * visible para todos hoy, así que ausencia de dato debe significar "ve todo", nunca "no ve nada".
+ *
+ * Solo cubre categoria='ajuste' por ahora. Bonificaciones (categoria='bonificacion') no tiene
+ * columna de visibilidad propia todavía — se deja pasar sin filtrar hasta que se pida replicar
+ * esto mismo ahí (mismo patrón: un par `bonificacionesVisiblesIds`/`todasLasBonificaciones` nuevo,
+ * una rama más acá, sin tocar lo de ajuste).
+ */
+function _ajustesPermitidos(req, categoria) {
+  if (categoria !== 'ajuste') return null;
+  if (req.user?.todosLosAjustes !== false) return null;
+  return new Set((req.user?.ajustesVisiblesIds ?? []).map(Number).filter(Number.isInteger));
+}
+
 // Multer dedicado a la foto del cliente — mismo patrón que uploadFichaImagen en
 // bank.routes.js, sin el tipo application/pdf (acá siempre es una foto tomada con cámara).
 const uploadFotoCliente = multer({
@@ -454,10 +480,19 @@ router.get('/config/historial/:clave', authenticate, permit(PERMISSIONS.LOYALTY_
 // bonificaciones" — ver loyalty-config.service.js#listarReasons. Query param opcional, sin él
 // trae ambas categorías (ej. el selector de un AJUSTE nuevo en movimiento-modal).
 router.get('/reasons', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
-  res.json(await configService.listarReasons({
+  const reasons = await configService.listarReasons({
     soloActivos: req.query.soloActivos === 'true',
     categoria:   req.query.categoria,
-  }));
+  });
+  // `soloVisibles=true` (2026-12-28, ver User.js): SOLO lo manda el selector de "Registrar
+  // ajuste"/"Registrar bonificación" (movimiento-modal) — el catálogo de administración
+  // (Configuración de Tuberos) y las lecturas de historial/reportes nunca lo mandan, a propósito:
+  // necesitan ver el catálogo completo para no perder la etiqueta de un ajuste ya aplicado antes.
+  if (req.query.soloVisibles === 'true') {
+    const permitidos = _ajustesPermitidos(req, req.query.categoria);
+    if (permitidos) return res.json(reasons.filter(r => permitidos.has(r.id)));
+  }
+  res.json(reasons);
 }));
 
 router.post('/reasons', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {

@@ -87,6 +87,10 @@ async function resolveUser(payload, req, res, next) {
       // todasSucursales = todas; si no, solo sucursalIds ([] = ninguna, 2026-11-06).
       sucursalIds: userDoc.sucursalIds ?? [],
       todasSucursales: userDoc.todasSucursales === true,
+      // Ajustes de Lealtad visibles (ids de LoyaltyAdjustmentReason) — ver User.js/loyalty.routes.js.
+      // A diferencia de sucursales, el default seguro es TRUE (ver comentario en User.js).
+      ajustesVisiblesIds: userDoc.ajustesVisiblesIds ?? [],
+      todosLosAjustes: userDoc.todosLosAjustes !== false,
     };
 
     next();

@@ -7,8 +7,12 @@
 // permisos exigida por specs/loyalty-permissions/spec.md — cada uno de los 7
 // `loyalty:*` debe gatear SOLO su propia acción.
 jest.mock('../shared/middleware/auth', () => ({
+  // 'x-test-user-extra' (2026-12-28): header opcional con JSON para simular campos reales de
+  // auth.js que este mock no setea por defecto (ej. ajustesVisiblesIds/todosLosAjustes) — mezcla
+  // encima del req.user de siempre, así los tests existentes (que no lo mandan) no cambian.
   authenticate: (req, _res, next) => {
-    req.user = { _id: 'user-test', dbId: '1', nombre: 'Tester', role: 'test-role', extraPermissions: [] };
+    const extra = JSON.parse(req.headers['x-test-user-extra'] || '{}');
+    req.user = { _id: 'user-test', dbId: '1', nombre: 'Tester', role: 'test-role', extraPermissions: [], ...extra };
     next();
   },
   permit: (...perms) => (req, res, next) => {
@@ -624,6 +628,61 @@ describe('wiring hacia los servicios (happy path)', () => {
       .set(perms(PERMISSIONS.LOYALTY_READ));
     expect(res.status).toBe(200);
     expect(configService.listarReasons).toHaveBeenCalledWith({ soloActivos: true, categoria: 'bonificacion' });
+  });
+
+  // Visibilidad restringida por persona (2026-12-28, ver User.js) — SOLO cuando el caller manda
+  // `soloVisibles=true` (el selector de "Registrar ajuste" en movimiento-modal). El catálogo de
+  // administración (Configuración de Tuberos) y las lecturas de historial/reportes NUNCA lo mandan
+  // y deben seguir viendo el catálogo completo aunque el usuario tenga restricción.
+  describe('GET /reasons — visibilidad restringida por usuario (solo con soloVisibles=true)', () => {
+    const REASONS = [{ id: 1, nombre: 'Corrección', categoria: 'ajuste' }, { id: 2, nombre: 'Bono', categoria: 'bonificacion' }, { id: 3, nombre: 'Comisión por mora', categoria: 'ajuste' }];
+    const restringido = { todosLosAjustes: false, ajustesVisiblesIds: [1] };
+
+    test('sin soloVisibles (ej. catálogo de administración o historial): ve todo aunque el usuario esté restringido', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify(restringido));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('soloVisibles=true + categoria=ajuste + todosLosAjustes:false: filtra al Set de ajustesVisiblesIds', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify(restringido));
+      expect(res.body).toEqual([REASONS[0]]);
+    });
+
+    test('soloVisibles=true + categoria=bonificacion: sin columna propia todavía, no filtra (pasa todo)', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=bonificacion&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify(restringido));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('soloVisibles=true + todosLosAjustes:true explícito: ve todo sin importar ajustesVisiblesIds', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: true, ajustesVisiblesIds: [1] }));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('soloVisibles=true + ajustesVisiblesIds vacío: no ve ningún ajuste', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [] }));
+      expect(res.body).toEqual([]);
+    });
+
+    test('sin todosLosAjustes/ajustesVisiblesIds en req.user (default de los demás tests), incluso con soloVisibles=true: ve todo', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual(REASONS);
+    });
   });
 
   test('GET /config/conceptos-kore llama a listarConceptosKore con soloActivos', async () => {

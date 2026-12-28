@@ -166,6 +166,34 @@ async function updateSucursales(id, sucursalIds, todas = false) {
   return user;
 }
 
+/**
+ * Reemplaza la lista COMPLETA de ajustes de Lealtad (ids de LoyaltyAdjustmentReason) que puede VER
+ * este usuario (2026-12-28) — en Configuración de Tuberos y en el selector de motivo al aplicar un
+ * AJUSTE (mismo endpoint, ver loyalty.routes.js). Mismo criterio que updateSucursales: el caller
+ * manda la lista final deseada, no es add/remove incremental.
+ * todos=true → ve el catálogo completo (se limpia la lista); si no, solo ve los ids indicados.
+ */
+async function updateAjustesVisibles(id, ajustesVisiblesIds, todos = false) {
+  if (todos) {
+    const u = await userRepo.updateAjustesVisibles(id, [], true);
+    if (!u) throw new NotFoundError('Usuario');
+    return u;
+  }
+  const { LoyaltyAdjustmentReason } = require('../../../shared/models/postgres');
+  const { Op } = require('sequelize');
+  const ids = [...new Set((Array.isArray(ajustesVisiblesIds) ? ajustesVisiblesIds : []).map(Number))];
+  if (ids.some(n => !Number.isInteger(n) || n <= 0)) throw new BadRequestError('Ajuste no válido');
+  if (ids.length) {
+    const rows = await LoyaltyAdjustmentReason.findAll({ where: { id: { [Op.in]: ids } }, attributes: ['id'], raw: true });
+    const faltan = ids.filter(n => !rows.some(r => Number(r.id) === n));
+    if (faltan.length) throw new BadRequestError(`No existe el ajuste: ${faltan.join(', ')}`);
+  }
+  const user = await userRepo.updateAjustesVisibles(id, ids.sort((a, b) => a - b), false);
+  if (!user) throw new NotFoundError('Usuario');
+  return user;
+}
+
 module.exports = {
-  findOrCreate, findByAuth0Sub, listUsers, updateRole, toggleActive, updateEmpresas, updateExtraPermissions, updateSucursales,
+  findOrCreate, findByAuth0Sub, listUsers, updateRole, toggleActive, updateEmpresas, updateExtraPermissions,
+  updateSucursales, updateAjustesVisibles,
 };

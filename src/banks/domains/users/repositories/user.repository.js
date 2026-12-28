@@ -88,6 +88,11 @@ async function updateSucursales(id, sucursalIds, todasSucursales = false) {
   return User.findByPk(id);
 }
 
+async function updateAjustesVisibles(id, ajustesVisiblesIds, todosLosAjustes = false) {
+  await User.update({ ajustesVisiblesIds, todosLosAjustes }, { where: { id } });
+  return User.findByPk(id);
+}
+
 async function updateExtraPermissions(id, extraPermissions) {
   await User.update({ extraPermissions }, { where: { id } });
   return User.findByPk(id);
@@ -99,6 +104,7 @@ async function create(data) {
 
 module.exports = {
   updateSucursales,
+  updateAjustesVisibles,
   findByAuth0Sub,
   claimSeedUser,
   findOrCreate,

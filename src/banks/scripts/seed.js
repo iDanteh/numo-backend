@@ -107,10 +107,15 @@ const PERM_META = {
   // poblada, contabilidad/cobranza quedan con 403 hasta asignarlos a mano vía
   // /users → Roles. En una base nueva (findOrCreate), los roles ya nacen con
   // estos permisos porque rbac.js ya los declara en su arreglo `permissions`.
-  'loyalty:read':            { label: 'Ver tarjetas y movimientos de Lealtad', module: 'Lealtad' },
+  'loyalty:read':            { label: 'Ver y listar tarjetas de Lealtad',     module: 'Lealtad' },
   'loyalty:tarjetas:crear':  { label: 'Crear tarjetas de Lealtad',             module: 'Lealtad' },
   'loyalty:tarjetas:editar': { label: 'Editar/desactivar tarjetas de Lealtad', module: 'Lealtad' },
   'loyalty:movimientos':     { label: 'Registrar acumulación y canje',        module: 'Lealtad' },
+  // Separación de responsabilidades (2026-12-29, pedido explícito del usuario): loyalty:read
+  // antes también cubría ver movimientos de una tarjeta y generar cualquier reporte de Tuberos.
+  'loyalty:movimientos:ver': { label: 'Ver movimientos de una tarjeta',        module: 'Lealtad' },
+  'loyalty:reportes':        { label: 'Generar reportes de Tuberos (excepto Movimientos por centro y Anomalías)', module: 'Lealtad' },
+  'loyalty:reportes:por-centro': { label: 'Generar el reporte "Movimientos por centro"', module: 'Lealtad' },
   'loyalty:ajustes':         { label: 'Crear ajustes discrecionales',         module: 'Lealtad' },
   'loyalty:tarjetas:nivel':  { label: 'Cambiar nivel de una tarjeta',         module: 'Lealtad' },
   'loyalty:config':          { label: 'Configurar % por nivel, motivos y sucursales', module: 'Lealtad' },

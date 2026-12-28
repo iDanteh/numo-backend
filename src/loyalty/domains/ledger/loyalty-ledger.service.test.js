@@ -837,7 +837,7 @@ describe('listarMovimientosGlobal — reporte "Movimientos" (2026-10-29)', () =>
       where: {},
       include: [
         { model: LoyaltyCard, as: 'card', attributes: ['telefono', 'nombre'] },
-        { model: LoyaltyAdjustmentReason, as: 'reason', attributes: ['nombre'] },
+        { model: LoyaltyAdjustmentReason, as: 'reason', attributes: ['nombre', 'categoria'] },
         { model: CentroCosto, as: 'centroCosto', attributes: [['sucursal', 'nombre'], 'serieFacturacion'] },
       ],
       order: [['createdAt', 'DESC'], ['id', 'ASC']],
@@ -894,6 +894,31 @@ describe('listarMovimientosGlobal — reporte "Movimientos" (2026-10-29)', () =>
 
     const { where } = LoyaltyPointsLedger.findAll.mock.calls[0][0];
     expect(where.reasonId).toBe(7);
+  });
+
+  // "Movimientos por centro" mejorado (2026-12-29) — antes este endpoint siempre traía TODOS los
+  // centros; un gerente de sucursal que selecciona su propio centro no debe bajarse el ledger
+  // completo de la empresa.
+  test('centroCostoId filtra directo (reporte "Movimientos por centro" con un centro específico)', async () => {
+    await ledgerService.listarMovimientosGlobal({ centroCostoId: 3 });
+
+    const { where } = LoyaltyPointsLedger.findAll.mock.calls[0][0];
+    expect(where.centroCostoId).toBe(3);
+  });
+
+  test('centroCostoId ausente ("Todos"): no agrega la llave al where', async () => {
+    await ledgerService.listarMovimientosGlobal({});
+
+    const { where } = LoyaltyPointsLedger.findAll.mock.calls[0][0];
+    expect(where.centroCostoId).toBeUndefined();
+  });
+
+  test('include de reason trae también categoria (para separar Bonos de Cargos en el reporte)', async () => {
+    await ledgerService.listarMovimientosGlobal({});
+
+    const { include } = LoyaltyPointsLedger.findAll.mock.calls[0][0];
+    const reasonInclude = include.find((i) => i.as === 'reason');
+    expect(reasonInclude.attributes).toEqual(['nombre', 'categoria']);
   });
 
   test('usuarioNombre usa Op.iLike de substring (mismo criterio que search de cards)', async () => {

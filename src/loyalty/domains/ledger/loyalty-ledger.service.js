@@ -1180,9 +1180,17 @@ async function listarNiveles(cardId) {
 async function listarMovimientosGlobal(filtros = {}) {
   const {
     fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+    centroCostoId,
   } = filtros;
 
   const where = {};
+
+  // Filtro real por centro (2026-12-29, reporte "Movimientos por centro" mejorado) — antes este
+  // endpoint siempre traía TODOS los centros y el frontend agrupaba/filtraba en memoria; un
+  // gerente de sucursal que solo quiere ver su propio centro no necesita bajarse el ledger
+  // completo de la empresa al navegador. `if (centroCostoId)` (no `!= null`): '' del query string
+  // sin seleccionar nada ("Todos") debe comportarse igual que no mandar el filtro.
+  if (centroCostoId) where.centroCostoId = centroCostoId;
 
   if (fechaInicio || fechaFin) {
     where.createdAt = {};
@@ -1241,7 +1249,10 @@ async function listarMovimientosGlobal(filtros = {}) {
     where,
     include: [
       cardInclude,
-      { model: LoyaltyAdjustmentReason, as: 'reason', attributes: ['nombre'] },
+      // `categoria` (2026-12-29): el reporte "Movimientos por centro" mejorado separa los AJUSTE
+      // en secciones "Bonos" (categoria='bonificacion') vs "Cargos" (categoria='ajuste' o sin
+      // motivo resuelto) — ver _categoriaReporte en el frontend.
+      { model: LoyaltyAdjustmentReason, as: 'reason', attributes: ['nombre', 'categoria'] },
       // Discrepancia con el enunciado: CentroCosto NO tiene columna `nombre` (ver
       // shared/models/postgres/CentroCosto.js) — el nombre de la sucursal vive en `sucursal`.
       // `attributes: ['nombre']` tal cual rompería contra Postgres real (columna inexistente);

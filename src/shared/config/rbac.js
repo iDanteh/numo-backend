@@ -287,10 +287,31 @@ const PERMISSIONS = Object.freeze({
   // El split sigue el riesgo: trabajo rutinario de mostrador (crear, editar, acumular,
   // canjear) está separado de acciones que crean valor o cambian tarifa (ajustes,
   // cambio de nivel, configuración) — mismo criterio que banks:erp:link/cobro/unlink.
+  // loyalty:read (2026-12-29, pedido explícito del usuario — separar responsabilidades): acotado
+  // a LISTAR/ver tarjetas (GET /cards, /cards/:id, niveles, historial de cambios, catálogos de
+  // apoyo). Antes también gateaba ver los movimientos de una tarjeta Y generar cualquier reporte —
+  // ambos se separaron en permisos propios abajo. Roles que ya tenían loyalty:read en una base de
+  // datos real NO reciben los nuevos automáticamente (seed.js solo hace bulkCreate con ON CONFLICT
+  // DO NOTHING sobre la tabla de permisos; un rol ya existente conserva sus permisos actuales) —
+  // hay que asignarlos a mano vía /users → Roles tras desplegar esto.
   LOYALTY_READ:            'loyalty:read',
   LOYALTY_TARJETAS_CREAR:  'loyalty:tarjetas:crear',
   LOYALTY_TARJETAS_EDITAR: 'loyalty:tarjetas:editar',
   LOYALTY_MOVIMIENTOS:     'loyalty:movimientos',
+  // Ver el historial de movimientos de UNA tarjeta (2026-12-29) — GET /cards/:id/movimientos,
+  // antes bajo loyalty:read. Distinto de LOYALTY_MOVIMIENTOS (ese es REGISTRAR acumulación/canje,
+  // una acción de escritura; este es solo lectura del historial ya registrado).
+  LOYALTY_MOVIMIENTOS_VER: 'loyalty:movimientos:ver',
+  // Generar los reportes de Tuberos que NO son "Movimientos por centro" (2026-12-29): Movimientos,
+  // Transacciones por tarjeta, Tarjetas, Saldos totales, Clientes con saldo 0, Puntos que se
+  // vencieron. Antes bajo loyalty:read (GET /ledger/export y GET /cards?exportar=true).
+  LOYALTY_REPORTES:        'loyalty:reportes',
+  // Generar específicamente "Movimientos por centro" (2026-12-29) — permiso PROPIO y separado de
+  // LOYALTY_REPORTES a propósito: un gerente de sucursal puede necesitar ver el detalle de SU
+  // centro sin que eso implique acceso a los reportes de toda la empresa. Ruta propia
+  // (GET /reportes/movimientos-por-centro, nunca GET /ledger/export) — mismo criterio que
+  // LOYALTY_REPORTES_ANOMALIAS (su propia ruta /reportes/anomalias, nunca mezclada con el resto).
+  LOYALTY_REPORTES_POR_CENTRO: 'loyalty:reportes:por-centro',
   // Ajustes discrecionales (crean/quitan valor) y cambio manual de nivel (cambia la
   // tarifa de acumulación) quedan exclusivos de admin — extendibles por persona vía
   // extraPermissions (pantalla Usuarios), nunca por rol completo.
@@ -386,6 +407,11 @@ const ROLES = Object.freeze({
       PERMISSIONS.LOYALTY_TARJETAS_CREAR,
       PERMISSIONS.LOYALTY_TARJETAS_EDITAR,
       PERMISSIONS.LOYALTY_MOVIMIENTOS,
+      // Separación de responsabilidades (2026-12-29, pedido explícito del usuario): ver
+      // movimientos de una tarjeta y generar reportes eran parte de loyalty:read, ahora
+      // permisos propios — se agregan acá para no quitarle alcance a este rol de base.
+      PERMISSIONS.LOYALTY_MOVIMIENTOS_VER,
+      PERMISSIONS.LOYALTY_REPORTES,
       // solicitud-cobro-numo-shopify (2026-12-11): ambos permisos del feature — spec.md
       // "Permissions" default role grants.
       PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE,
@@ -416,6 +442,11 @@ const ROLES = Object.freeze({
       PERMISSIONS.LOYALTY_TARJETAS_CREAR,
       PERMISSIONS.LOYALTY_TARJETAS_EDITAR,
       PERMISSIONS.LOYALTY_MOVIMIENTOS,
+      // Separación de responsabilidades (2026-12-29, pedido explícito del usuario): ver
+      // movimientos de una tarjeta y generar reportes eran parte de loyalty:read, ahora
+      // permisos propios — se agregan acá para no quitarle alcance a este rol de base.
+      PERMISSIONS.LOYALTY_MOVIMIENTOS_VER,
+      PERMISSIONS.LOYALTY_REPORTES,
       // solicitud-cobro-numo-shopify (2026-12-11): ambos permisos del feature — spec.md
       // "Permissions" default role grants.
       PERMISSIONS.COLLECTIONS_SHOPIFY_WRITE,

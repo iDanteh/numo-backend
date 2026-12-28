@@ -15,6 +15,22 @@ const Role = sequelize.define('Role', {
   label:       { type: DataTypes.STRING(100), allowNull: false },
   permissions: { type: DataTypes.JSONB,       allowNull: false, defaultValue: [] },
   isSystem:    { type: DataTypes.BOOLEAN,     allowNull: false, defaultValue: false },
+  // Ajustes de Lealtad (ids de LoyaltyAdjustmentReason, categoria='ajuste') que ve cualquier
+  // usuario con este rol en el selector de "Registrar ajuste" (2026-12-28, ver
+  // loyalty.routes.js#_ajustesPermitidos, rbac-store.js#getAjustesVisibles). Se combina con
+  // User.ajustesVisiblesIds/todosLosAjustes de forma ADITIVA — mismo criterio que
+  // extraPermissions: el rol da la base, lo del usuario solo AMPLÍA, nunca revoca. Default false/[]
+  // a propósito: nadie ve nada hasta que un admin lo configure, ni por rol ni por persona.
+  ajustesVisiblesIds: {
+    type:         DataTypes.ARRAY(DataTypes.INTEGER),
+    allowNull:    false,
+    defaultValue: [],
+  },
+  todosLosAjustes: {
+    type:         DataTypes.BOOLEAN,
+    allowNull:    false,
+    defaultValue: false,
+  },
 }, {
   tableName:  'roles',
   timestamps: false,

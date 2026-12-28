@@ -19,6 +19,7 @@ const { authenticate, permit } = require('../shared/middleware/auth');
 const { asyncHandler } = require('../shared/middleware/error-handler');
 const { BadRequestError } = require('../shared/errors/AppError');
 const { PERMISSIONS } = require('../shared/config/rbac');
+const rbacStore = require('../shared/services/rbac-store');
 const cardService = require('./domains/cards/loyalty-card.service');
 const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
@@ -31,7 +32,7 @@ const router = express.Router();
 
 /**
  * Ajustes de Lealtad (ids de LoyaltyAdjustmentReason, categoria='ajuste') que puede APLICAR este
- * usuario (2026-12-28) — restricción acotada EXPRESAMENTE al selector de "Registrar ajuste"
+ * usuario (2026-12-28/29) — restricción acotada EXPRESAMENTE al selector de "Registrar ajuste"
  * (movimiento-modal), nunca al catálogo de administración (Configuración de Tuberos) ni a la
  * lectura de historial/reportes, que necesitan ver el catálogo completo para poder MOSTRAR el
  * nombre de un ajuste ya aplicado en el pasado sin importar lo que el usuario actual puede elegir
@@ -40,19 +41,26 @@ const router = express.Router();
  * `lealtad-reportes-panel` también pide `categoria=ajuste` para resolver un id sin hardcodear, y
  * ese caso NO debe filtrarse.
  *
- * Polaridad de `todosLosAjustes` invertida a propósito respecto a `_sucursalesPermitidas`: acá
- * `null` (sin filtro) es el caso POR DEFECTO (`todosLosAjustes !== false`) — el catálogo YA es
- * visible para todos hoy, así que ausencia de dato debe significar "ve todo", nunca "no ve nada".
+ * Combina DOS niveles, de forma ADITIVA (mismo criterio que extraPermissions — nunca se revoca,
+ * solo se amplía):
+ *   1. Role.ajustesVisiblesIds/todosLosAjustes (rbac-store.js#getAjustesVisibles) — la base que
+ *      da el ROL (ej. "contabilidad" = todos, "cobranza" = solo algunos).
+ *   2. User.ajustesVisiblesIds/todosLosAjustes — lo que un admin amplía POR PERSONA, además de lo
+ *      que ya da su rol.
+ * Default false/[] en ambos niveles (2026-12-29, pedido explícito del usuario): nadie ve nada
+ * hasta que se configure a mano, ni por rol ni por persona.
  *
  * Solo cubre categoria='ajuste' por ahora. Bonificaciones (categoria='bonificacion') no tiene
  * columna de visibilidad propia todavía — se deja pasar sin filtrar hasta que se pida replicar
  * esto mismo ahí (mismo patrón: un par `bonificacionesVisiblesIds`/`todasLasBonificaciones` nuevo,
  * una rama más acá, sin tocar lo de ajuste).
  */
-function _ajustesPermitidos(req, categoria) {
+async function _ajustesPermitidos(req, categoria) {
   if (categoria !== 'ajuste') return null;
-  if (req.user?.todosLosAjustes !== false) return null;
-  return new Set((req.user?.ajustesVisiblesIds ?? []).map(Number).filter(Number.isInteger));
+  const delRol = await rbacStore.getAjustesVisibles(req.user?.role);
+  if (delRol.todos || req.user?.todosLosAjustes === true) return null;
+  const ids = [...delRol.ids, ...(req.user?.ajustesVisiblesIds ?? [])].map(Number).filter(Number.isInteger);
+  return new Set(ids);
 }
 
 // Multer dedicado a la foto del cliente — mismo patrón que uploadFichaImagen en
@@ -489,7 +497,7 @@ router.get('/reasons', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHand
   // (Configuración de Tuberos) y las lecturas de historial/reportes nunca lo mandan, a propósito:
   // necesitan ver el catálogo completo para no perder la etiqueta de un ajuste ya aplicado antes.
   if (req.query.soloVisibles === 'true') {
-    const permitidos = _ajustesPermitidos(req, req.query.categoria);
+    const permitidos = await _ajustesPermitidos(req, req.query.categoria);
     if (permitidos) return res.json(reasons.filter(r => permitidos.has(r.id)));
   }
   res.json(reasons);

@@ -25,6 +25,12 @@ jest.mock('../shared/middleware/auth', () => ({
   },
 }));
 
+jest.mock('../shared/services/rbac-store', () => ({
+  // Default: rol sin ajustes configurados (2026-12-29) — ve nada por su cuenta, mismo default que
+  // un rol real recién creado. Cada test de "visibilidad por rol" lo sobreescribe con mockResolvedValue.
+  getAjustesVisibles: jest.fn().mockResolvedValue({ ids: [], todos: false }),
+}));
+
 jest.mock('./domains/cards/loyalty-card.service', () => ({
   crearTarjeta: jest.fn(),
   listar: jest.fn(),
@@ -98,6 +104,7 @@ jest.mock('./domains/ledger/loyalty-kore-congelamiento-auditoria.service', () =>
 const express = require('express');
 const request = require('supertest');
 const router = require('./loyalty.routes');
+const rbacStore = require('../shared/services/rbac-store');
 const cardService = require('./domains/cards/loyalty-card.service');
 const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
@@ -630,57 +637,69 @@ describe('wiring hacia los servicios (happy path)', () => {
     expect(configService.listarReasons).toHaveBeenCalledWith({ soloActivos: true, categoria: 'bonificacion' });
   });
 
-  // Visibilidad restringida por persona (2026-12-28, ver User.js) — SOLO cuando el caller manda
-  // `soloVisibles=true` (el selector de "Registrar ajuste" en movimiento-modal). El catálogo de
-  // administración (Configuración de Tuberos) y las lecturas de historial/reportes NUNCA lo mandan
-  // y deben seguir viendo el catálogo completo aunque el usuario tenga restricción.
-  describe('GET /reasons — visibilidad restringida por usuario (solo con soloVisibles=true)', () => {
+  // Visibilidad restringida por ROL + PERSONA (2026-12-28/29, ver User.js/Role.js) — SOLO cuando el
+  // caller manda `soloVisibles=true` (el selector de "Registrar ajuste" en movimiento-modal). El
+  // catálogo de administración (Configuración de Tuberos) y las lecturas de historial/reportes
+  // NUNCA lo mandan y deben seguir viendo el catálogo completo aunque el usuario esté restringido.
+  // Default false/[] en ambos niveles (2026-12-29, pedido explícito del usuario): sin configurar
+  // nada, no ve NINGÚN ajuste — al revés de como arrancó el 2026-12-28.
+  describe('GET /reasons — visibilidad restringida por rol + persona (solo con soloVisibles=true)', () => {
     const REASONS = [{ id: 1, nombre: 'Corrección', categoria: 'ajuste' }, { id: 2, nombre: 'Bono', categoria: 'bonificacion' }, { id: 3, nombre: 'Comisión por mora', categoria: 'ajuste' }];
-    const restringido = { todosLosAjustes: false, ajustesVisiblesIds: [1] };
+
+    afterEach(() => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [], todos: false });
+    });
 
     test('sin soloVisibles (ej. catálogo de administración o historial): ve todo aunque el usuario esté restringido', async () => {
       configService.listarReasons.mockResolvedValue(REASONS);
       const res = await request(app).get('/reasons?categoria=ajuste')
         .set(perms(PERMISSIONS.LOYALTY_READ))
-        .set('x-test-user-extra', JSON.stringify(restringido));
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [1] }));
       expect(res.body).toEqual(REASONS);
     });
 
-    test('soloVisibles=true + categoria=ajuste + todosLosAjustes:false: filtra al Set de ajustesVisiblesIds', async () => {
+    test('sin rol configurado y sin dato de usuario (default de los demás tests): no ve NINGÚN ajuste', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual([]);
+    });
+
+    test('rol con todosLosAjustes:true (ej. "contabilidad"): ve todo sin importar lo del usuario', async () => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [], todos: true });
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('rol con ajustesVisiblesIds:[1] (ej. "cobranza"), usuario sin extra: ve solo los del rol', async () => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [1], todos: false });
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual([REASONS[0]]);
+    });
+
+    test('rol con ajustesVisiblesIds:[1] + usuario con ajustesVisiblesIds:[3] extra: ve la UNIÓN (aditivo, nunca revoca)', async () => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [1], todos: false });
       configService.listarReasons.mockResolvedValue(REASONS);
       const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
         .set(perms(PERMISSIONS.LOYALTY_READ))
-        .set('x-test-user-extra', JSON.stringify(restringido));
-      expect(res.body).toEqual([REASONS[0]]);
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [3] }));
+      expect(res.body).toEqual([REASONS[0], REASONS[2]]);
+    });
+
+    test('rol sin nada pero usuario con todosLosAjustes:true: ve todo (el usuario también amplía, nunca restringe por debajo del rol)', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: true, ajustesVisiblesIds: [] }));
+      expect(res.body).toEqual(REASONS);
     });
 
     test('soloVisibles=true + categoria=bonificacion: sin columna propia todavía, no filtra (pasa todo)', async () => {
       configService.listarReasons.mockResolvedValue(REASONS);
       const res = await request(app).get('/reasons?categoria=bonificacion&soloVisibles=true')
         .set(perms(PERMISSIONS.LOYALTY_READ))
-        .set('x-test-user-extra', JSON.stringify(restringido));
-      expect(res.body).toEqual(REASONS);
-    });
-
-    test('soloVisibles=true + todosLosAjustes:true explícito: ve todo sin importar ajustesVisiblesIds', async () => {
-      configService.listarReasons.mockResolvedValue(REASONS);
-      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
-        .set(perms(PERMISSIONS.LOYALTY_READ))
-        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: true, ajustesVisiblesIds: [1] }));
-      expect(res.body).toEqual(REASONS);
-    });
-
-    test('soloVisibles=true + ajustesVisiblesIds vacío: no ve ningún ajuste', async () => {
-      configService.listarReasons.mockResolvedValue(REASONS);
-      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
-        .set(perms(PERMISSIONS.LOYALTY_READ))
-        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [] }));
-      expect(res.body).toEqual([]);
-    });
-
-    test('sin todosLosAjustes/ajustesVisiblesIds en req.user (default de los demás tests), incluso con soloVisibles=true: ve todo', async () => {
-      configService.listarReasons.mockResolvedValue(REASONS);
-      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [1] }));
       expect(res.body).toEqual(REASONS);
     });
   });

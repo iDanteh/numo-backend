@@ -655,6 +655,11 @@ async function previewPagoComisiones({ serieFolio, opcionBonificacion }) {
     total:              cuentaKore.total ?? null,
     bonificacionPuntos: fromCents(calcularPuntos(subtotalCents, porcentajePuntos)),
     efectivo:           fromCents(calcularPuntos(subtotalCents, porcentajeEfectivo)),
+    // Se devuelven también los % crudos (2026-12-28, fix de bug real: generarComprobantePreview
+    // los necesita para que la columna "%" del PDF refleje la Opción A/B elegida — antes solo
+    // viajaban los montos ya calculados y el PDF los mostraba hardcodeados a 8%/2%).
+    porcentajePuntos,
+    porcentajeEfectivo,
     centroCostoId,
     centroCostoNombre:  centroCosto.sucursal,
     puntosARetirar,
@@ -671,9 +676,10 @@ async function registrarPagoComisiones({
   if (justificacionTrim.length < 5) {
     throw new BadRequestError('La justificación del pago en efectivo es requerida (mínimo 5 caracteres).');
   }
-  // Input manual (2026-12-03, pedido explícito del usuario: todavía no hay vendedor/agente
-  // asociado a un cliente en el sistema) — opcional acá a nivel de dato (la UI sí lo exige antes
-  // de confirmar), nunca bloquea el registro del pago si llegara vacío por otra vía.
+  // Campo libre que manda el cliente (2026-12-28: el frontend lo precarga desde
+  // `LoyaltyCard.vendedorNombre`, pero el cajero puede corregirlo) — opcional acá a nivel de dato
+  // (la UI sí lo exige antes de confirmar), nunca bloquea el registro del pago si llegara vacío por
+  // otra vía.
   const agenteTrim = String(agente ?? '').trim() || null;
   // "Elaboró"/"Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración de
   // Tuberos") — YA NO se aceptan desde el cliente (ni el modal los manda más): se resuelven 100%
@@ -871,6 +877,10 @@ async function generarComprobantePreview({ cardId, serieFolio, opcionBonificacio
     subtotalVenta:      preview.subtotal,
     bonificacionPuntos: preview.bonificacionPuntos,
     efectivo:           preview.efectivo,
+    // Fix de bug real (2026-12-28): faltaban acá, el PDF mostraba "8%"/"2%" hardcodeado sin
+    // importar la opción elegida (ver pago-comisiones-comprobante.pdf.js).
+    porcentajeEfectivo: preview.porcentajeEfectivo,
+    porcentajePuntos:   preview.porcentajePuntos,
     recibe:             String(recibe ?? '').trim() || card.nombre,
     // "Elaboró"/"Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración
     // de Tuberos") — YA NO vienen del cliente, se leen de `empresaConfig` (spread abajo), igual que
@@ -930,6 +940,12 @@ async function generarComprobanteOficial({ cardId, movimientoId }) {
     subtotalVenta:      movimientoEfectivo.montoVenta,
     bonificacionPuntos: movimientoPuntos?.puntos ?? 0,
     efectivo:           movimientoEfectivo.montoAsociado,
+    // Fix de bug real (2026-12-28): mismo problema que generarComprobantePreview, acá leído del
+    // snapshot persistido por fila (`porcentajeAplicado`, agregado 2026-12-24 para auditoría) en
+    // vez de recalcular — un comprobante ya emitido nunca debe cambiar si la config por defecto
+    // cambia después. `movimientoPuntos` puede faltar (2% redondeó a $0, ver arriba) → '—' en el PDF.
+    porcentajeEfectivo: movimientoEfectivo.porcentajeAplicado,
+    porcentajePuntos:   movimientoPuntos?.porcentajeAplicado ?? null,
     // `...empresaConfig` primero (trae rfc/telefono/fax/correo EN VIVO, deseado) y recibe/elabora/
     // autoriza DESPUÉS, pisándolo a propósito: son snapshot (2026-12-03) — nunca recalculados ni
     // releídos de config, lo que se confirmó en su momento es lo que el comprobante oficial

@@ -60,8 +60,14 @@ function _fecha(valor) {
  * @param {string} data.serieFolio
  * @param {number} data.importeVenta - TOTAL con impuesto (solo este campo, nunca el subtotal).
  * @param {number} data.subtotalVenta - antes de impuesto, base de ambos % del desglose.
- * @param {number} data.bonificacionPuntos - 2%, en pesos (1 punto = $1.00 MXN).
- * @param {number} data.efectivo - 8%, en pesos.
+ * @param {number} data.bonificacionPuntos - en pesos (1 punto = $1.00 MXN), ya calculado con
+ *   `data.porcentajePuntos`.
+ * @param {number} data.efectivo - en pesos, ya calculado con `data.porcentajeEfectivo`.
+ * @param {number} [data.porcentajeEfectivo] - % real aplicado (Opción A/B, ver
+ *   Configuración de Tuberos) — solo para mostrar en la columna "%" del desglose, null/undefined
+ *   muestra "—" (nunca se asume 8% a propósito: ver bug real 2026-12-28, quedó hardcodeado cuando
+ *   se agregó la Opción B configurable).
+ * @param {number} [data.porcentajePuntos] - idem, para la fila "MONEDERO ELECTRÓNICO".
  * @param {string} data.recibe - firmante "RECIBO" (default: nombre de la tarjeta).
  * @param {string} [data.elabora] - firmante "ELABORÓ".
  * @param {string} [data.autoriza] - firmante "AUTORIZA" (puede venir vacío — sin dato real hoy).
@@ -174,9 +180,14 @@ function renderComprobantePagoComisiones(data) {
       x += c.w;
     });
 
+    // Bug real corregido (2026-12-28): esta columna estaba hardcodeada a '8%'/'2%'/'10%' desde
+    // antes de que existiera la Opción B (4%/1%, configurable) — los montos en pesos SÍ se
+    // recalculaban bien, pero el % mostrado nunca cambiaba. `_pct(null)` → '—' (nunca asumir un %
+    // que no llegó, ver docstring de arriba).
+    const _pct = (valor) => (valor != null ? `${valor}%` : '—');
     const dataRows = [
-      ['EFECTIVO',              '8%', _money(data.subtotalVenta), _money(data.efectivo)],
-      ['MONEDERO ELECTRÓNICO',  '2%', _money(data.subtotalVenta), _money(data.bonificacionPuntos)],
+      ['EFECTIVO',              _pct(data.porcentajeEfectivo), _money(data.subtotalVenta), _money(data.efectivo)],
+      ['MONEDERO ELECTRÓNICO',  _pct(data.porcentajePuntos), _money(data.subtotalVenta), _money(data.bonificacionPuntos)],
     ];
     dataRows.forEach((row, i) => {
       const rowY = tableTop + rowH * (i + 1);
@@ -194,7 +205,10 @@ function renderComprobantePagoComisiones(data) {
     x = left;
     doc.fontSize(8).font('Helvetica-Bold').text('TOTAL COMISIÓN', x + 4, totalY + 4, { width: cols[0].w - 8 });
     x += cols[0].w;
-    doc.text('10%', x + 4, totalY + 4, { width: cols[1].w - 8 });
+    const totalPct = (data.porcentajeEfectivo != null && data.porcentajePuntos != null)
+      ? _pct(Number(data.porcentajeEfectivo) + Number(data.porcentajePuntos))
+      : '—';
+    doc.text(totalPct, x + 4, totalY + 4, { width: cols[1].w - 8 });
     x += cols[1].w + cols[2].w;
     doc.text(_money(totalComision), x + 4, totalY + 4, { width: cols[3].w - 8 });
 

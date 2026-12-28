@@ -1084,6 +1084,19 @@ describe('previewPagoComisiones', () => {
     expect(preview.efectivo).toBe('40.00'); // 4% de 1000
   });
 
+  // Bug real corregido (2026-12-28): el PDF del comprobante mostraba "8%"/"2%" hardcodeado sin
+  // importar la opción elegida -- el preview debe devolver también el % crudo, no solo el monto ya
+  // calculado, para que generarComprobantePreview pueda pasárselo al PDF.
+  test('devuelve también el % crudo de cada opción (no solo los montos ya calculados), para el PDF', async () => {
+    const previewA = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'A' });
+    expect(previewA.porcentajeEfectivo).toBe(8);
+    expect(previewA.porcentajePuntos).toBe(2);
+
+    const previewB = await ledgerService.previewPagoComisiones({ serieFolio: 'A0-260605320', opcionBonificacion: 'B' });
+    expect(previewB.porcentajeEfectivo).toBe(4);
+    expect(previewB.porcentajePuntos).toBe(1);
+  });
+
   test('CxC con saldo pendiente en Kore → 422, no se puede pagar la comisión', async () => {
     erpSyncService.sincronizarCuentasPendientes.mockResolvedValue({
       raw: [makeCuentaKore({ subtotal: 1000, total: 1160, saldoActual: 160 })],
@@ -1311,6 +1324,19 @@ describe('generarComprobantePreview', () => {
 
     expect(sequelize.query).not.toHaveBeenCalled();
   });
+
+  // Bug real corregido (2026-12-28): el PDF mostraba "8%"/"2%" hardcodeado aunque se eligiera la
+  // Opción B -- acá se confirma que el % real de la opción elegida SÍ llega hasta el renderer.
+  test('Opción B: el % real (4/1) llega al renderer, no el histórico 8/2', async () => {
+    await ledgerService.generarComprobantePreview(
+      { cardId: 1, serieFolio: 'A0-260605320', opcionBonificacion: 'B', agente: 'Juan', recibe: 'Cliente de prueba' }, USER,
+    );
+
+    expect(renderComprobantePagoComisiones).toHaveBeenCalledWith(expect.objectContaining({
+      porcentajeEfectivo: 4,
+      porcentajePuntos:   1,
+    }));
+  });
 });
 
 describe('generarComprobanteOficial', () => {
@@ -1351,6 +1377,31 @@ describe('generarComprobanteOficial', () => {
     await expect(
       ledgerService.generarComprobanteOficial({ cardId: 1, movimientoId: 999 }),
     ).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  // Bug real corregido (2026-12-28): a diferencia del preview, el comprobante oficial nunca
+  // recalcula -- lee el % ya persistido por fila (`porcentajeAplicado`, snapshot al confirmar el
+  // pago), para que un comprobante emitido con la Opción B nunca muestre el % histórico 8/2.
+  test('lee el % real desde el snapshot persistido por fila, no recalcula', async () => {
+    LoyaltyPointsLedger.findOne
+      .mockResolvedValueOnce({
+        id: 42, cardId: 1, tipo: 'COMISION_EFECTIVO',
+        referenciaExterna: 'A0-260605320:COMISION_EFECTIVO', origen: 'manual',
+        folioComprobante: 7, montoAsociado: '40.00', montoVenta: 1000, montoVentaTotal: 1160,
+        recibe: 'Cliente de prueba', elabora: 'Ana Admin', autoriza: 'Carlos Jefe',
+        agente: 'Juan', centroCostoId: 10, createdAt: new Date('2026-12-03T10:00:00Z'),
+        porcentajeAplicado: 4,
+      })
+      .mockResolvedValueOnce({ puntos: '10.00', porcentajeAplicado: 1 }); // fila hermana :COMISION_PUNTOS
+    CentroCosto.findByPk.mockResolvedValue(makeCentroCosto());
+    LoyaltyCard.findByPk.mockResolvedValue(makeCard({ nombre: 'Cliente de prueba' }));
+
+    await ledgerService.generarComprobanteOficial({ cardId: 1, movimientoId: 42 });
+
+    expect(renderComprobantePagoComisiones).toHaveBeenCalledWith(expect.objectContaining({
+      porcentajeEfectivo: 4,
+      porcentajePuntos:   1,
+    }));
   });
 });
 

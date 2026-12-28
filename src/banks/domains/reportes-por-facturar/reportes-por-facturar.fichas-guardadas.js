@@ -314,6 +314,11 @@ async function cancelar({ rfc, id, motivo }, user) {
     VentaQuitada.find({ rfc, fichaAgregaId: doc._id, estado: 'agregada' }).lean(),
     VentaQuitada.find({ rfc, fichaQuitaId: doc._id, estado: 'agregada' }).lean(),
   ]).catch(() => [[], [], []]);
+  // Historial (2026-12-23): se guarda ANTES de borrar / limpiar las retiradas.
+  await require('./reportes-por-facturar.fichas-historial').registrarCancelacion({
+    ficha: doc, usuario: _usuario(user).nombre, motivo: doc.motivoCancelacion,
+    vuelvenASumar: vuelvenASumar ?? [], regresanAPendientes: regresanAPendientes ?? [],
+  });
   await VentaQuitada.deleteMany({ rfc, fichaQuitaId: doc._id, estado: 'quitada' });
   await VentaQuitada.updateMany({ rfc, fichaAgregaId: doc._id, estado: 'agregada' }, {
     $set: { estado: 'quitada', agregadaDia: null, agregadaSerie: null, agregadaEn: null, fichaAgregaId: null, fichaAgregaFolio: null, agregadaMotivo: null },
@@ -335,7 +340,7 @@ async function _registrarAjustes({ rfc, doc, ficha, user }) {
     await VentaQuitada.insertMany(quitados.map(d => ({
       rfc, centroCostoId: doc.centroCostoId, sucursal: doc.sucursal, serie: d.serie, dia: d.dia, concepto: d.concepto,
       remision: d.remision ?? null, factura: d.factura ?? null, cobro: d.cobro ?? null, cliente: d.cliente ?? null,
-      fecha: d.fecha ?? null, importe: d.importe, motivo: d.motivo, quitadaPor: por, quitadaEn: new Date(),
+      fecha: d.fecha ?? null, cobradoEl: d.cobradoEl ?? null, importe: d.importe, motivo: d.motivo, quitadaPor: por, quitadaEn: new Date(),
       fichaQuitaId: doc._id, fichaQuitaFolio: doc.folio,
     })), { ordered: false });
   }
@@ -345,6 +350,11 @@ async function _registrarAjustes({ rfc, doc, ficha, user }) {
       agregadaMotivo: ficha._ajustes.motivoAgregar ?? null,
       fichaAgregaId: doc._id, fichaAgregaFolio: doc.folio,
     } });
+  }
+  // Historial (2026-12-23): retiradas y agregadas de esta ficha.
+  if (quitados.length || agregados.length) {
+    const movidas = await VentaQuitada.find({ rfc, $or: [{ fichaQuitaId: doc._id }, { fichaAgregaId: doc._id }] }).lean().catch(() => []);
+    await require('./reportes-por-facturar.fichas-historial').registrar(movidas);
   }
 }
 

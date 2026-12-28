@@ -564,6 +564,43 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS todas_sucursales BOOLEAN NOT NULL DEFAULT false
   `).catch(e => console.warn('[syncModels] ADD COLUMN todas_sucursales (users):', e.message));
 
+  // Ajustes de Lealtad visibles por usuario (2026-12-28) — ver User.js.
+  await User.sequelize.query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS ajustes_visibles_ids INTEGER[] NOT NULL DEFAULT '{}'
+  `).catch(e => console.warn('[syncModels] ADD COLUMN ajustes_visibles_ids (users):', e.message));
+  await User.sequelize.query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS todos_los_ajustes BOOLEAN NOT NULL DEFAULT false
+  `).catch(e => console.warn('[syncModels] ADD COLUMN todos_los_ajustes (users):', e.message));
+  // Si la columna de arriba ya existía (desplegada el 2026-12-28 con default TRUE), el ADD COLUMN
+  // IF NOT EXISTS de arriba fue un no-op y las filas existentes se quedaron en TRUE heredado del
+  // default viejo. 2026-12-29 (pedido explícito del usuario): nadie debe arrancar con "Todos los
+  // ajustes" marcado — eso ahora se asigna a mano, por rol (Role.todosLosAjustes, ver abajo) o por
+  // persona. Reseteo UNA SOLA VEZ, igual que la migración de loyalty_cards.id más abajo: se detecta
+  // si las columnas nuevas de `roles` (creadas en el mismo cambio) ya existían ANTES de este boot —
+  // si ya existían, este bloque entero ya corrió en un boot anterior y es un no-op seguro de dejar
+  // para siempre; si es la primera vez, ambas cosas (columnas de roles + reseteo de users) nacen
+  // juntas, así que el reseteo nunca se repite después de ese primer boot.
+  const [rolesAjustesColRows] = await Role.sequelize.query(`
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'roles' AND column_name = 'todos_los_ajustes'
+  `);
+  const rolesAjustesColumnYaExistia = rolesAjustesColRows.length > 0;
+  await Role.sequelize.query(`
+    ALTER TABLE roles
+      ADD COLUMN IF NOT EXISTS ajustes_visibles_ids INTEGER[] NOT NULL DEFAULT '{}'
+  `).catch(e => console.warn('[syncModels] ADD COLUMN ajustes_visibles_ids (roles):', e.message));
+  await Role.sequelize.query(`
+    ALTER TABLE roles
+      ADD COLUMN IF NOT EXISTS todos_los_ajustes BOOLEAN NOT NULL DEFAULT false
+  `).catch(e => console.warn('[syncModels] ADD COLUMN todos_los_ajustes (roles):', e.message));
+  if (!rolesAjustesColumnYaExistia) {
+    await User.sequelize.query(`UPDATE users SET todos_los_ajustes = false WHERE todos_los_ajustes = true`)
+      .then(() => console.warn('[syncModels] Reseteo único de todos_los_ajustes (users) a false — ver User.js/Role.js (2026-12-29).'))
+      .catch(e => console.warn('[syncModels] Reseteo único todos_los_ajustes (users):', e.message));
+  }
+
   // Configuraciones Globales (ver ConfigSection/GlobalConfig/ConfigAuditLog) — tablas
   // nuevas, force:false para solo crearlas si no existen. Orden: ConfigSection primero
   // (GlobalConfig tiene FK a ella), GlobalConfig antes que ConfigAuditLog (FK a GlobalConfig).

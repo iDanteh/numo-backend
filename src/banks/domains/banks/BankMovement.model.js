@@ -298,6 +298,17 @@ const bankMovementSchema = new mongoose.Schema({
   fichaDriveWebViewLink: { type: String, default: null },
   fichaDriveMimeType:    { type: String, default: null },
 
+  // Justificación manual (pedido explícito del usuario, 2026-12-22): nota de auditoría
+  // libre para un retiro que YA es "conciliado" en Fase A (ver conciliacion-matching.pure.js,
+  // `cand.retiro > 0` siempre da 'conciliado' sin mirar erpLinks/ficha) pero que no tiene
+  // ninguna CxC ni ficha que lo respalde -- el equipo lo revisó contra sus registros físicos
+  // y deja constancia de contra qué lo identificó. NO cambia `status` ni `resultado` de
+  // ninguna manera: es puramente aditiva, igual que `ficha` pero sin implicar vínculo real.
+  justificacionManual:        { type: String, default: null },
+  justificacionManualBy:      { type: String, default: null },   // userId que la registró
+  justificacionManualNombre:  { type: String, default: null },   // nombre display del usuario
+  justificacionManualAt:      { type: Date,   default: null },
+
   // Timestamp INMUTABLE: se setea una sola vez, la primera vez que status pasa de
   // no_identificado a identificado (ver resolvePrimeraIdentificacion(), llamado desde
   // todos los call-sites que pueden hacer esa transición). NUNCA se sobreescribe ni se

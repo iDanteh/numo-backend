@@ -17,15 +17,51 @@ const express = require('express');
 const multer  = require('multer');
 const { authenticate, permit } = require('../shared/middleware/auth');
 const { asyncHandler } = require('../shared/middleware/error-handler');
-const { BadRequestError } = require('../shared/errors/AppError');
+const { BadRequestError, ForbiddenError } = require('../shared/errors/AppError');
 const { PERMISSIONS } = require('../shared/config/rbac');
+const rbacStore = require('../shared/services/rbac-store');
 const cardService = require('./domains/cards/loyalty-card.service');
 const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
 const configService = require('./domains/config/loyalty-config.service');
 const securityEventService = require('./domains/security/loyalty-security-event.service');
+const congelamientoAuditoriaService = require('./domains/ledger/loyalty-kore-congelamiento-auditoria.service');
+const anomaliasService = require('./domains/reportes/loyalty-anomalias.service');
 
 const router = express.Router();
+
+/**
+ * Ajustes de Lealtad (ids de LoyaltyAdjustmentReason, categoria='ajuste') que puede APLICAR este
+ * usuario (2026-12-28/29) — restricción acotada EXPRESAMENTE al selector de "Registrar ajuste"
+ * (movimiento-modal), nunca al catálogo de administración (Configuración de Tuberos) ni a la
+ * lectura de historial/reportes, que necesitan ver el catálogo completo para poder MOSTRAR el
+ * nombre de un ajuste ya aplicado en el pasado sin importar lo que el usuario actual puede elegir
+ * hoy. Por eso el filtro solo se activa cuando el caller lo pide a propósito (`?soloVisibles=true`,
+ * ver GET /reasons más abajo) — nunca de forma implícita por tener `categoria` en la query, porque
+ * `lealtad-reportes-panel` también pide `categoria=ajuste` para resolver un id sin hardcodear, y
+ * ese caso NO debe filtrarse.
+ *
+ * Combina DOS niveles, de forma ADITIVA (mismo criterio que extraPermissions — nunca se revoca,
+ * solo se amplía):
+ *   1. Role.ajustesVisiblesIds/todosLosAjustes (rbac-store.js#getAjustesVisibles) — la base que
+ *      da el ROL (ej. "contabilidad" = todos, "cobranza" = solo algunos).
+ *   2. User.ajustesVisiblesIds/todosLosAjustes — lo que un admin amplía POR PERSONA, además de lo
+ *      que ya da su rol.
+ * Default false/[] en ambos niveles (2026-12-29, pedido explícito del usuario): nadie ve nada
+ * hasta que se configure a mano, ni por rol ni por persona.
+ *
+ * Solo cubre categoria='ajuste' por ahora. Bonificaciones (categoria='bonificacion') no tiene
+ * columna de visibilidad propia todavía — se deja pasar sin filtrar hasta que se pida replicar
+ * esto mismo ahí (mismo patrón: un par `bonificacionesVisiblesIds`/`todasLasBonificaciones` nuevo,
+ * una rama más acá, sin tocar lo de ajuste).
+ */
+async function _ajustesPermitidos(req, categoria) {
+  if (categoria !== 'ajuste') return null;
+  const delRol = await rbacStore.getAjustesVisibles(req.user?.role);
+  if (delRol.todos || req.user?.todosLosAjustes === true) return null;
+  const ids = [...delRol.ids, ...(req.user?.ajustesVisiblesIds ?? [])].map(Number).filter(Number.isInteger);
+  return new Set(ids);
+}
 
 // Multer dedicado a la foto del cliente — mismo patrón que uploadFichaImagen en
 // bank.routes.js, sin el tipo application/pdf (acá siempre es una foto tomada con cámara).
@@ -39,9 +75,18 @@ const uploadFotoCliente = multer({
 });
 
 // ── Tarjetas ──────────────────────────────────────────────────────────────────
+// `exportar=true` reusa esta MISMA ruta para los reportes "Tarjetas"/"Saldos totales"/"Clientes
+// con saldo 0" (trae TODAS las tarjetas sin paginar) — eso es GENERAR UN REPORTE, no simple
+// listado, así que requiere también loyalty:reportes (2026-12-29, separación de
+// responsabilidades). Chequeo en el HANDLER (no un segundo permit() de router, que correría
+// SIEMPRE): `permit(LOYALTY_READ)` ya es la base para listar, acá solo se exige el extra cuando
+// de verdad se pide exportar.
 router.get('/cards', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
   const { search, nivel, activa, origen, page, limit, sort, sortDir, fechaAltaInicio, fechaAltaFin } = req.query;
   const exportar = req.query.exportar === 'true';
+  if (exportar && !(await rbacStore.hasPermission(req.user.role, PERMISSIONS.LOYALTY_REPORTES, req.user.extraPermissions))) {
+    throw new ForbiddenError('No tenés permiso para generar reportes de Lealtad.');
+  }
   const revisionPendiente = req.query.revisionPendiente === 'true'
     ? true
     : (req.query.revisionPendiente === 'false' ? false : undefined);
@@ -74,7 +119,10 @@ router.get('/cards/pendientes-revision-kore', authenticate, permit(PERMISSIONS.L
   res.json(await cardService.listarPendientesRevisionKore({ page, limit, search }));
 }));
 
-router.get('/cards/:id/movimientos', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+// Ver el historial de movimientos de UNA tarjeta (2026-12-29, separación de responsabilidades) —
+// permiso PROPIO, ya no loyalty:read. Antes cualquiera con loyalty:read (solo "listar tarjetas"
+// de ahora en más) también veía esto.
+router.get('/cards/:id/movimientos', authenticate, permit(PERMISSIONS.LOYALTY_MOVIMIENTOS_VER), asyncHandler(async (req, res) => {
   const { page, limit } = req.query;
   res.json(await ledgerService.listarMovimientos(req.params.id, { page, limit }));
 }));
@@ -90,14 +138,36 @@ router.get('/cards/:id/historial', authenticate, permit(PERMISSIONS.LOYALTY_READ
 }));
 
 // Reporte "Movimientos" (2026-10-29) — ledger completo del programa (todas las tarjetas), sin
-// paginar, para exportar/auditar. Mismo permiso que el resto de lectura de ledger (loyalty:read).
-// Ruta estática, agrupada junto al resto de rutas de /cards/:id/* de este dominio.
-router.get('/ledger/export', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+// paginar, para exportar/auditar. También alimenta "Transacciones por tarjeta" y "Puntos que se
+// vencieron" (agregan/filtran en memoria del lado del cliente sobre esta misma respuesta). Permiso
+// loyalty:reportes (2026-12-29, separación de responsabilidades: antes loyalty:read) — NUNCA
+// centroCostoId acá: ese filtro es exclusivo de GET /reportes/movimientos-por-centro, abajo, que
+// tiene su propio permiso más acotado. Ruta estática, agrupada junto al resto de rutas de
+// /cards/:id/* de este dominio.
+router.get('/ledger/export', authenticate, permit(PERMISSIONS.LOYALTY_REPORTES), asyncHandler(async (req, res) => {
   const {
     fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
   } = req.query;
   const movimientos = await ledgerService.listarMovimientosGlobal({
     fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+  });
+  res.json({ movimientos });
+}));
+
+// Reporte "Movimientos por centro" (2026-11-20, mejorado 2026-12-29 con selector de centro +
+// secciones por categoría) — RUTA PROPIA y permiso PROPIO (loyalty:reportes:por-centro), separado
+// a propósito de GET /ledger/export de arriba: un gerente de sucursal puede necesitar generar este
+// reporte sin que eso implique acceso a los reportes de toda la empresa (mismo criterio que
+// GET /reportes/anomalias, su propia ruta/permiso). Llama al MISMO listarMovimientosGlobal — el
+// dato es idéntico, lo único que cambia es qué permiso lo habilita.
+router.get('/reportes/movimientos-por-centro', authenticate, permit(PERMISSIONS.LOYALTY_REPORTES_POR_CENTRO), asyncHandler(async (req, res) => {
+  const {
+    fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+    centroCostoId,
+  } = req.query;
+  const movimientos = await ledgerService.listarMovimientosGlobal({
+    fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+    centroCostoId,
   });
   res.json({ movimientos });
 }));
@@ -192,16 +262,16 @@ router.post('/cards/:id/ajustes', authenticate, permit(PERMISSIONS.LOYALTY_AJUST
 // ACUMULACION/CANJE — ver docstring de previewPagoComisiones): permite mostrar el monto ANTES de
 // confirmar. El POST nunca confía en lo que el preview mostró — recalcula todo desde cero.
 router.get('/cards/:id/comisiones/preview', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
-  const { serieFolio } = req.query ?? {};
-  res.json(await ledgerService.previewPagoComisiones({ serieFolio }));
+  const { serieFolio, opcionBonificacion } = req.query ?? {};
+  res.json(await ledgerService.previewPagoComisiones({ serieFolio, opcionBonificacion }));
 }));
 
 router.post('/cards/:id/comisiones', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
   // `elabora`/`autoriza` (2026-12-03) YA NO se aceptan del cliente — se resuelven server-side
   // desde Configuración de Tuberos (ver registrarPagoComisiones), por eso ni se desestructuran acá.
-  const { serieFolio, justificacionEfectivo, agente, recibe } = req.body ?? {};
+  const { serieFolio, opcionBonificacion, justificacionEfectivo, agente, recibe } = req.body ?? {};
   const resultado = await ledgerService.registrarPagoComisiones(
-    { cardId: req.params.id, serieFolio, justificacionEfectivo, agente, recibe }, req.user,
+    { cardId: req.params.id, serieFolio, opcionBonificacion, justificacionEfectivo, agente, recibe }, req.user,
   );
   res.status(201).json(resultado);
 }));
@@ -212,9 +282,9 @@ router.post('/cards/:id/comisiones', authenticate, permit(PERMISSIONS.LOYALTY_CO
 // no confirmada). `inline` (no `attachment`): el frontend decide cómo mostrarlo/descargarlo —
 // preview se abre en una pestaña nueva, el oficial se fuerza a disco ahí mismo con un <a download>.
 router.get('/cards/:id/comisiones/preview/comprobante', authenticate, permit(PERMISSIONS.LOYALTY_COMISIONES), asyncHandler(async (req, res) => {
-  const { serieFolio, agente, recibe } = req.query ?? {};
+  const { serieFolio, opcionBonificacion, agente, recibe } = req.query ?? {};
   const pdf = await ledgerService.generarComprobantePreview(
-    { cardId: req.params.id, serieFolio, agente, recibe }, req.user,
+    { cardId: req.params.id, serieFolio, opcionBonificacion, agente, recibe }, req.user,
   );
   res.set('Content-Type', 'application/pdf');
   res.set('Content-Disposition', 'inline; filename="pago-comision-vista-previa.pdf"');
@@ -378,6 +448,25 @@ router.get('/auditoria/eventos-seguridad', authenticate, permit(PERMISSIONS.LOYA
   res.json(await securityEventService.listarEventosSeguridad({ telefono, tipo, resultado, desde, hasta, limit, offset }));
 }));
 
+// Auditoría del webhook de congelamiento por inactividad de Kore (2026-12-22, Opción C de la
+// investigación cerrada con el usuario) — combina, SIN migración ni modelo nuevo, lo que
+// `desactivacion_tarjeta` (LoyaltyCardAuditLog) y `cancelacion_puntos` (LoyaltyPointsLedger) ya
+// persisten (ver loyalty-kore-congelamiento-auditoria.service.js). Mismo permiso LOYALTY_AUDITORIA
+// que el resto de esta pantalla — igual de sensible (expone cardId/puntos movidos por tarjeta).
+router.get('/auditoria/congelamiento-kore', authenticate, permit(PERMISSIONS.LOYALTY_AUDITORIA), asyncHandler(async (req, res) => {
+  const { desde, hasta, limit, offset, search } = req.query ?? {};
+  res.json(await congelamientoAuditoriaService.listarAuditoriaCongelamientoKore({ desde, hasta, limit, offset, search }));
+}));
+
+// Reporte "Anomalías" (2026-12-21, pedido explícito del usuario) — a diferencia del resto de
+// Reportes de Tuberos (agregan en memoria sobre /ledger/export y /cards/export), este corre su
+// propia detección server-side (ver loyalty-anomalias.service.js). desde/hasta OBLIGATORIOS.
+// Permiso propio, nunca loyalty:read — ver rbac.js#LOYALTY_REPORTES_ANOMALIAS.
+router.get('/reportes/anomalias', authenticate, permit(PERMISSIONS.LOYALTY_REPORTES_ANOMALIAS), asyncHandler(async (req, res) => {
+  const { desde, hasta } = req.query ?? {};
+  res.json(await anomaliasService.generarReporteAnomalias({ desde, hasta }));
+}));
+
 // Especialidades (2026-10-23) — catálogo de referencia, mismo criterio de permisos que arriba:
 // LOYALTY_READ para leer, LOYALTY_CONFIG para editar. Fusionado acá (en vez del config:manage
 // genérico) para que toda la configuración de Lealtad viva en una sola pantalla.
@@ -411,6 +500,16 @@ router.put('/config/comprobante-comisiones', authenticate, permit(PERMISSIONS.LO
   res.json(await configService.guardarComprobanteComisionesConfig(req.body, req.user));
 }));
 
+// Bonificación de Pago de comisiones (2026-12-24, pedido explícito del usuario: "hazlo
+// completamente configurable") — Opción A/B de % efectivo+puntos, mismo permiso que el resto.
+router.get('/config/comision-bonificacion', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+  res.json(await configService.obtenerComisionBonificacionConfig());
+}));
+
+router.put('/config/comision-bonificacion', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {
+  res.json(await configService.guardarComisionBonificacionConfig(req.body, req.user));
+}));
+
 // Historial de un valor de configuración de Lealtad (2026-10-29) — el audit log YA se escribe en
 // cada guardado (ver global-config.service.js#setValue), esto solo expone la UI para verlo desde
 // Lealtad sin pedirle config:manage al staff. Mismo permiso que YA gatea guardar estos valores
@@ -423,10 +522,19 @@ router.get('/config/historial/:clave', authenticate, permit(PERMISSIONS.LOYALTY_
 // bonificaciones" — ver loyalty-config.service.js#listarReasons. Query param opcional, sin él
 // trae ambas categorías (ej. el selector de un AJUSTE nuevo en movimiento-modal).
 router.get('/reasons', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
-  res.json(await configService.listarReasons({
+  const reasons = await configService.listarReasons({
     soloActivos: req.query.soloActivos === 'true',
     categoria:   req.query.categoria,
-  }));
+  });
+  // `soloVisibles=true` (2026-12-28, ver User.js): SOLO lo manda el selector de "Registrar
+  // ajuste"/"Registrar bonificación" (movimiento-modal) — el catálogo de administración
+  // (Configuración de Tuberos) y las lecturas de historial/reportes nunca lo mandan, a propósito:
+  // necesitan ver el catálogo completo para no perder la etiqueta de un ajuste ya aplicado antes.
+  if (req.query.soloVisibles === 'true') {
+    const permitidos = await _ajustesPermitidos(req, req.query.categoria);
+    if (permitidos) return res.json(reasons.filter(r => permitidos.has(r.id)));
+  }
+  res.json(reasons);
 }));
 
 router.post('/reasons', authenticate, permit(PERMISSIONS.LOYALTY_CONFIG), asyncHandler(async (req, res) => {

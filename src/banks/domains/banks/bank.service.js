@@ -532,41 +532,66 @@ async function listMovements(filters) {
   }
 
   // Variables de búsqueda — se populan si search está activo y se reutilizan
-  // tanto en el $match (filter.$or) como en el $addFields de scoring.
+  // tanto en el $match (filter.$or / filter.$and) como en el $addFields de scoring.
   let _searchEscaped = null;
   let _amountLo      = null;
   let _amountHi      = null;
 
   if (search) {
-    _searchEscaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re        = new RegExp(_searchEscaped, 'i');
-    const orClauses = [
+    const raw = search.trim();
+    // Combinar monto + texto en el mismo término (2026-12-29, pedido explícito del usuario):
+    // "10000 santander" antes NO filtraba por banco — parseFloat("10000santander") igual
+    // extraía el 10000 (ignora el resto), pero el texto completo "10000 santander" no matcheaba
+    // ningún campo de texto, así que el banco escrito quedaba sin efecto. Ahora se separa el
+    // término en un token numérico + el resto como texto, y si hay AMBOS se exige monto Y texto
+    // ($and), no uno u otro — así escribir el banco/concepto junto al monto REFINA la búsqueda
+    // en vez de ignorarse. Con un solo token (monto puro o texto puro) el comportamiento es
+    // idéntico al de siempre: cualquier campo que matchee alcanza ($or).
+    const numMatch = raw.match(/\d[\d,]*\.?\d*/);
+    const textoRestante = numMatch
+      ? (raw.slice(0, numMatch.index) + raw.slice(numMatch.index + numMatch[0].length)).trim()
+      : '';
+    const huboTextoAdemas = !!numMatch && textoRestante.length > 0;
+
+    _searchEscaped = (huboTextoAdemas ? textoRestante : raw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(_searchEscaped, 'i');
+    const textClauses = [
       { concepto: re }, { numeroAutorizacion: re },
       { referenciaNumerica: re }, { folio: re }, { uuidXML: re },
+      { banco: re }, // 2026-12-29: antes no se podía refinar por nombre de banco en este buscador.
     ];
 
     // Búsqueda por monto — tolerancia basada en los decimales ingresados:
     // sin decimales → rango de 1 peso completo; 1 decimal → ±0.05; 2 decimales → ±0.005
     // `montoTolerancia === 'amplia'`: mismo criterio que el matching de comprobantes OCR
     // (max($0.50, monto*0.5%)) — ver comentario en la desestructuración de filters arriba.
-    const cleanNum = search.replace(/[$,\s]/g, '');
-    const num      = parseFloat(cleanNum);
-    if (!isNaN(num) && num > 0) {
-      if (montoTolerancia === 'amplia') {
-        const tol = Math.max(0.50, num * 0.005);
-        _amountLo = num - tol;
-        _amountHi = num + tol;
-      } else {
-        const decimalPlaces = (cleanNum.split('.')[1] || '').length;
-        const tolerance = decimalPlaces === 0 ? 1 : decimalPlaces === 1 ? 0.05 : 0.005;
-        _amountLo = decimalPlaces === 0 ? num             : num - tolerance;
-        _amountHi = decimalPlaces === 0 ? num + tolerance : num + tolerance;
+    const amountClauses = [];
+    if (numMatch) {
+      const cleanNum = numMatch[0].replace(/,/g, '');
+      const num      = parseFloat(cleanNum);
+      if (!isNaN(num) && num > 0) {
+        if (montoTolerancia === 'amplia') {
+          const tol = Math.max(0.50, num * 0.005);
+          _amountLo = num - tol;
+          _amountHi = num + tol;
+        } else {
+          const decimalPlaces = (cleanNum.split('.')[1] || '').length;
+          const tolerance = decimalPlaces === 0 ? 1 : decimalPlaces === 1 ? 0.05 : 0.005;
+          _amountLo = decimalPlaces === 0 ? num             : num - tolerance;
+          _amountHi = decimalPlaces === 0 ? num + tolerance : num + tolerance;
+        }
+        amountClauses.push({ deposito: { $gte: _amountLo, $lte: _amountHi } });
+        amountClauses.push({ retiro:   { $gte: _amountLo, $lte: _amountHi } });
       }
-      orClauses.push({ deposito: { $gte: _amountLo, $lte: _amountHi } });
-      orClauses.push({ retiro:   { $gte: _amountLo, $lte: _amountHi } });
     }
 
-    filter.$or = orClauses;
+    if (huboTextoAdemas && amountClauses.length) {
+      filter.$and = filter.$and ?? [];
+      filter.$and.push({ $or: amountClauses });
+      filter.$and.push({ $or: textClauses });
+    } else {
+      filter.$or = [...textClauses, ...amountClauses];
+    }
   }
 
   const SORTABLE  = ['fecha', 'banco', 'deposito', 'retiro', 'saldo', 'saldo-erp', 'diferencia'];
@@ -607,11 +632,13 @@ async function listMovements(filters) {
         });
       }
 
-      // Score 2: número de autorización o referencia numérica
+      // Score 2: número de autorización, referencia numérica o nombre de banco
+      // (banco agregado 2026-12-29: refinar "10000 santander" debe rankear ese banco primero).
       scoreBranches.push({
         case: { $or: [
           { $regexMatch: { input: { $ifNull: ['$numeroAutorizacion', ''] }, regex: _searchEscaped, options: 'i' } },
           { $regexMatch: { input: { $ifNull: ['$referenciaNumerica',  ''] }, regex: _searchEscaped, options: 'i' } },
+          { $regexMatch: { input: { $ifNull: ['$banco',  ''] }, regex: _searchEscaped, options: 'i' } },
         ]},
         then: 2,
       });
@@ -1753,6 +1780,86 @@ async function updateErpIds(id, action, erpId, user) {
     // algo ya desvinculado" (ver comentario 2026-09-01 arriba, linkRemovido undefined) para
     // que el frontend no crea haber revertido algo cuando en realidad no había nada que quitar.
     vinculoRemovido: Boolean(linkRemovido),
+  };
+  emitToBanco(mov.banco, 'bank:movement:updated', updated);
+
+  return updated;
+}
+
+// Vincular UNA sola CxC resuelta por serie+folio (pedido explícito del usuario,
+// 2026-12-22: "vincular/desvincular desde Conciliación Manual" sin reusar erp-modal.
+// component.ts -- demasiado pesado/riesgoso para esa vista). A propósito NO reusa
+// setErpIds: ese endpoint REEMPLAZA erpLinks completo confiando en el arreglo que manda
+// el cliente -- funciona en erp-modal porque ahí el cliente tiene el BankMovement
+// COMPLETO en memoria, pero la vista de Conciliación Manual solo tiene la proyección de
+// solo lectura (conciliacion-real.service.js#obtenerCruceConPolizas), que no trae
+// saldoActual/total/tipoPago/desglosePorFormaPago/etc. de las CxC YA vinculadas --
+// reconstruir el arreglo completo desde ahí y llamar setErpIds borraría esos campos en
+// silencio para las demás CxC del movimiento. Esta función es quirúrgica, igual que
+// updateErpIds('remove') ya lo es: relee el movimiento fresco y solo hace un push() de
+// UN link nuevo, sin tocar ni un byte de los que ya existían.
+// `erpCxc` es el mismo shape que ya devuelve GET /erp/cuenta-por-serie-folio (resuelto en
+// vivo contra Kore por el frontend justo antes de confirmar, mismo patrón que erp-modal
+// usa para CFDIs) -- acá solo se toman los campos relevantes para un alta simple, sin
+// cobro parcial (saldoPagado/desglosePorFormaPago/aporteFuente quedan vacíos a propósito,
+// ninguno aplica fuera de un flujo de cobro).
+async function vincularCxcPorSerieFolio(id, erpCxc, user) {
+  const erpId = String(erpCxc?.erpId || '').trim();
+  if (!erpId) throw new BadRequestError('erpId inválido o vacío');
+
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  if ((mov.erpLinks || []).some(l => l.erpId === erpId)) {
+    throw new ConflictError('Esta CxC ya está vinculada a este movimiento.');
+  }
+
+  const nuevoLink = {
+    erpId,
+    saldoActual:      erpCxc.saldoActual != null ? Number(erpCxc.saldoActual) : null,
+    saldoPagado:      null,
+    saldoPagadoTotal: null,
+    folioFiscal:  erpCxc.folioFiscal ? String(erpCxc.folioFiscal).trim().toUpperCase() : null,
+    total:        erpCxc.total != null ? Number(erpCxc.total) : null,
+    serie:        erpCxc.serie ? String(erpCxc.serie).trim() : null,
+    folioExterno: erpCxc.folioExterno ? String(erpCxc.folioExterno).trim() : null,
+    tipoPago:     erpCxc.tipoPago ? String(erpCxc.tipoPago).trim().toUpperCase() : null,
+    origen:       erpCxc.origen ? String(erpCxc.origen).trim() : null,
+    desglosePorFormaPago: [],
+    aporteFuente: null,
+    saldoErpAportado: null,
+    abonosSeleccionadosKore: [],
+  };
+
+  mov.erpLinks = [...(mov.erpLinks || []), nuevoLink];
+  mov.erpIds   = [...(mov.erpIds   || []), erpId];
+  mov.identificadoPor = [
+    ...(mov.identificadoPor || []).filter(e => e.userId !== 'erp-auto'),
+    { userId: user?._id ?? null, nombre: user?.nombre || user?.email || null, fechaId: new Date(), erpId },
+  ];
+  mov.historialVinculacion = [...(mov.historialVinculacion || []), {
+    at: new Date(), accion: 'vinculado', erpId, origen: 'manual',
+    userId: user?._id ?? null, userNombre: user?.nombre || user?.email || null, snapshot: nuevoLink,
+  }];
+
+  const { saldoErp, uuidXML, status } = aplicarLogicaErp(mov);
+  mov.saldoErp = saldoErp;
+  mov.uuidXML  = uuidXML;
+  mov.status   = status;
+  const primeraId = resolvePrimeraIdentificacion(
+    mov.status,
+    { primeraIdentificacionAt: mov.primeraIdentificacionAt, primeraIdentificacionPor: mov.primeraIdentificacionPor },
+    user,
+  );
+  mov.primeraIdentificacionAt  = primeraId.primeraIdentificacionAt;
+  mov.primeraIdentificacionPor = primeraId.primeraIdentificacionPor;
+
+  await mov.save();
+
+  const updated = {
+    _id: mov._id, banco: mov.banco, erpIds: mov.erpIds, erpLinks: mov.erpLinks,
+    historialVinculacion: mov.historialVinculacion,
+    saldoErp: mov.saldoErp, uuidXML: mov.uuidXML, status: mov.status, identificadoPor: mov.identificadoPor,
   };
   emitToBanco(mov.banco, 'bank:movement:updated', updated);
 
@@ -3025,6 +3132,94 @@ async function deleteFicha(id, user) {
 }
 
 /**
+ * Justificación manual (pedido explícito del usuario, 2026-12-22): nota de auditoría para
+ * un RETIRO que Fase A ya clasifica como 'conciliado' automáticamente (ver
+ * conciliacion-matching.pure.js, `cand.retiro > 0` nunca mira erpLinks/ficha) pero que no
+ * tiene ninguna CxC ni ficha que lo respalde en el ERP — deja constancia de contra qué se
+ * identificó al revisarlo contra los registros físicos. A propósito NO toca `status` ni
+ * `saldoErp`: es aditiva, nunca cambia la clasificación de Fase A/C.
+ *
+ * Acotada a retiros sin ningún vínculo (mismo criterio que la UI de Conciliación Manual
+ * usa para mostrar "Sin CxC vinculadas"): si el movimiento ya tiene erpLinks/ficha/
+ * fichaEfectivoLinks, ya existe el flujo normal (erp-modal) para eso, esto no aplica.
+ */
+async function setJustificacionManual(id, nota, user) {
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  if (!(mov.retiro > 0)) {
+    throw new BadRequestError('La justificación manual solo aplica a retiros');
+  }
+  if ((mov.erpLinks || []).length || mov.ficha || (mov.fichaEfectivoLinks || []).length) {
+    throw new BadRequestError('Este movimiento ya tiene una CxC o ficha vinculada');
+  }
+
+  const notaLimpia = (nota ?? '').toString().trim();
+  if (!notaLimpia) throw new BadRequestError('La justificación no puede estar vacía');
+
+  mov.justificacionManual       = notaLimpia;
+  mov.justificacionManualBy     = user._id ?? user.auth0Sub ?? null;
+  mov.justificacionManualNombre = user.nombre ?? null;
+  mov.justificacionManualAt     = new Date();
+
+  const updated = await mov.save();
+
+  emitToBanco(mov.banco, 'bank:movement:updated', {
+    _id:                       updated._id,
+    justificacionManual:       updated.justificacionManual,
+    justificacionManualBy:     updated.justificacionManualBy,
+    justificacionManualNombre: updated.justificacionManualNombre,
+    justificacionManualAt:     updated.justificacionManualAt,
+  });
+
+  return {
+    _id:                       updated._id,
+    justificacionManual:       updated.justificacionManual,
+    justificacionManualBy:     updated.justificacionManualBy,
+    justificacionManualNombre: updated.justificacionManualNombre,
+    justificacionManualAt:     updated.justificacionManualAt,
+  };
+}
+
+async function deleteJustificacionManual(id, user) {
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  if (!mov.justificacionManual) throw new BadRequestError('Este movimiento no tiene justificación manual registrada');
+
+  // Mismo criterio de autoría que deleteFicha(): admin o el propio autor.
+  const userId = user._id ?? user.auth0Sub ?? null;
+  const esAdmin = user?.role === 'admin';
+  const esAutor = mov.justificacionManualBy && userId && mov.justificacionManualBy === userId;
+  if (!esAdmin && !esAutor) {
+    throw new ForbiddenError('Solo el usuario que la registró o un administrador puede eliminarla');
+  }
+
+  mov.justificacionManual       = null;
+  mov.justificacionManualBy     = null;
+  mov.justificacionManualNombre = null;
+  mov.justificacionManualAt     = null;
+
+  const updated = await mov.save();
+
+  emitToBanco(mov.banco, 'bank:movement:updated', {
+    _id:                       updated._id,
+    justificacionManual:       null,
+    justificacionManualBy:     null,
+    justificacionManualNombre: null,
+    justificacionManualAt:     null,
+  });
+
+  return {
+    _id:                       updated._id,
+    justificacionManual:       null,
+    justificacionManualBy:     null,
+    justificacionManualNombre: null,
+    justificacionManualAt:     null,
+  };
+}
+
+/**
  * Quita el documento de respaldo del depósito, sin tocar el folio/ficha — para
  * corregir un archivo adjuntado por error sin tener que borrar y volver a
  * registrar la ficha entera (pedido explícito del usuario, 2026-09-04).
@@ -3781,9 +3976,10 @@ async function revertirConciliacion(runId, userId) {
 
 module.exports = {
   getCards, listMovements, getSummary, getStatusStats, getAvailableYears,
-  importFile, updateStatus, updateErpIds, setErpIds,
+  importFile, updateStatus, updateErpIds, setErpIds, vincularCxcPorSerieFolio,
   updateFichaEfectivoIds, setFichaEfectivoIds,
   setFicha, deleteFicha, adjuntarImagenFicha,
+  setJustificacionManual, deleteJustificacionManual,
   quitarImagenFicha, obtenerImagenFicha,
   registerErpUnlinkHook, _clearErpUnlinkHooksParaTests,
   getConfig, saveConfig, setSaldoInicial, listCategories, listIdentificadores, importIndividual,

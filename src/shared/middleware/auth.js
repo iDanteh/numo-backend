@@ -87,6 +87,12 @@ async function resolveUser(payload, req, res, next) {
       // todasSucursales = todas; si no, solo sucursalIds ([] = ninguna, 2026-11-06).
       sucursalIds: userDoc.sucursalIds ?? [],
       todasSucursales: userDoc.todasSucursales === true,
+      // Ajustes de Lealtad visibles por PERSONA (ids de LoyaltyAdjustmentReason) — puramente
+      // aditivo sobre lo que ya da el rol (Role.ajustesVisiblesIds/todosLosAjustes, ver
+      // rbac-store.js#getAjustesVisibles), mismo criterio que extraPermissions. Ver
+      // loyalty.routes.js#_ajustesPermitidos, donde se combinan ambos.
+      ajustesVisiblesIds: userDoc.ajustesVisiblesIds ?? [],
+      todosLosAjustes: userDoc.todosLosAjustes === true,
     };
 
     next();

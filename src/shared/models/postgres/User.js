@@ -88,6 +88,26 @@ const User = sequelize.define('User', {
     allowNull:    false,
     defaultValue: false,
   },
+  // Ajustes de Lealtad (ids de LoyaltyAdjustmentReason, categoria='ajuste') que puede VER este
+  // usuario en el selector de "Registrar ajuste" (ver loyalty.routes.js#_ajustesPermitidos). Solo
+  // el administrador los asigna (PATCH /users/:id/ajustes-visibles).
+  //
+  // 2026-12-29 (pedido explícito del usuario): default FALSE — nadie tiene "Todos los ajustes"
+  // marcado hasta que se configure a mano. Se combina de forma ADITIVA con Role.ajustesVisiblesIds
+  // /todosLosAjustes (ver Role.js): el rol da la base (ej. "contabilidad" = todos, "cobranza" =
+  // algunos), esto solo AMPLÍA por persona, nunca revoca lo que ya da su rol — mismo criterio que
+  // extraPermissions. (Entre el 2026-12-28 y el 2026-12-29 el default fue TRUE mientras esto era
+  // puramente per-user sin rol; ver migración en index.js que resetea las filas existentes.)
+  ajustesVisiblesIds: {
+    type:         DataTypes.ARRAY(DataTypes.INTEGER),
+    allowNull:    false,
+    defaultValue: [],
+  },
+  todosLosAjustes: {
+    type:         DataTypes.BOOLEAN,
+    allowNull:    false,
+    defaultValue: false,
+  },
 }, {
   tableName:  'users',
   underscored: true,

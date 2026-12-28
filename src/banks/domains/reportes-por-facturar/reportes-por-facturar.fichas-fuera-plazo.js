@@ -16,6 +16,7 @@ const { BadRequestError, ConflictError } = require('../../shared/errors/AppError
 const VentaQuitada = require('./VentaQuitadaFicha.model');
 const alertas = require('./reportes-por-facturar.fichas-alertas');
 const Counter = require('../../shared/models/Counter');
+const historial = require('./reportes-por-facturar.fichas-historial');
 
 /**
  * Liberar sin agregar (2026-12-17, pedido del usuario): quien desbloquea decide si las ventas se agregan
@@ -106,6 +107,7 @@ async function autorizadasPendientes({ rfc, centroCostoId }) {
 async function exigirSinBloqueo({ rfc, centroCostoId }) {
   const bloq = await _bloqueantes({ rfc, centroCostoId });
   if (!bloq.length) return;
+  await historial.registrarBloqueo(bloq);
   await avisarBloqueo(bloq).catch(() => {});
   const total = bloq.reduce((s, v) => s + (Number(v.importe) || 0), 0);
   const err = new ConflictError(
@@ -151,6 +153,7 @@ async function avisarBloqueosNuevos() {
   const desde = await _desde();
   if (!desde) return 0;
   const docs = await VentaQuitada.find({ estado: 'quitada', dia: { $lt: desde }, bloqueoAvisadoEn: null, ..._sinAutorizar }).lean();
+  await historial.registrarBloqueo(docs);
   return avisarBloqueo(docs);
 }
 
@@ -185,6 +188,7 @@ async function autorizar({ rfc, ids, motivo, centroCostoIds = null }, user) {
   await VentaQuitada.updateMany({ _id: { $in: docs.map(d => d._id) }, estado: 'quitada', ..._sinAutorizar },
     { $set: { fueraPlazo: { autorizadaPor: quien, autorizadaEn: en, motivo: m.slice(0, 500) } } });
   const hechas = await VentaQuitada.find({ _id: { $in: docs.map(d => d._id) } }).lean();
+  await historial.registrar(hechas);
   for (const [, grupo] of _porSucursal(hechas)) {
     const restantes = await _bloqueantes({ rfc, centroCostoId: grupo[0].centroCostoId });
     alertas.notificarDesbloqueo({
@@ -228,6 +232,7 @@ async function liberar({ rfc, ids, motivo, formato, centroCostoIds = null }, use
     throw new ConflictError('Alguna venta cambió mientras llenabas el formato; actualiza la lista y vuelve a intentarlo');
   }
   const hechas = await VentaQuitada.find({ _id: { $in: docs.map(d => d._id) } }).lean();
+  await historial.registrar(hechas);
   const vistas = hechas.map(d => _vista(d, desde));
   const restantes = await _bloqueantes({ rfc, centroCostoId: hechas[0].centroCostoId });
   alertas.notificarDesbloqueo({
@@ -272,6 +277,7 @@ async function revertirLiberacion({ rfc, numero, motivo, centroCostoIds = null }
       },
     },
   })));
+  await historial.registrar(await VentaQuitada.find({ _id: { $in: docs.map(d => d._id) } }).lean());
   const desde = await _desde();
   const restantes = await _bloqueantes({ rfc, centroCostoId: docs[0].centroCostoId });
   return { numero: num, revertidas: r.modifiedCount, sucursal: docs[0].sucursal, bloqueada: restantes.length > 0, bloqueantes: restantes.length, desde };

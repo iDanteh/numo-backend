@@ -90,6 +90,16 @@ const _puedeFueraPlazo = req => rbacStore.hasPermission(req.user?.role, PERM_FUE
 const fueraPlazo = require('./reportes-por-facturar.fichas-fuera-plazo');
 const PERM_DEPOSITOS = 'reportes:fichas-efectivo:depositos';
 const _puedeDepositos = req => rbacStore.hasPermission(req.user?.role, PERM_DEPOSITOS, req.user?.extraPermissions);
+// Mover ventas de una ficha guardada a otra (2026-12-28, pedido del usuario): permiso propio.
+const PERM_MOVER_FICHA = 'reportes:fichas-efectivo:mover-ficha';
+const fichasMover = require('./reportes-por-facturar.fichas-mover');
+/** 403 sin el permiso; 404 si la ficha no es de sus sucursales. */
+async function _exigirMoverFicha(req, rfc) {
+  if (!(await rbacStore.hasPermission(req.user?.role, PERM_MOVER_FICHA, req.user?.extraPermissions))) throw new ForbiddenError('No tienes permiso para mover ventas a otra ficha');
+  const ficha = await fichasGuardadas.obtener({ rfc, id: req.params.id });
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.has(Number(ficha.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
+}
 const fichasDepositos = require('./reportes-por-facturar.fichas-depositos');
 /**
  * Sucursales que puede consultar el usuario en Fichas de efectivo (2026-11-05):
@@ -208,6 +218,16 @@ router.post('/fichas/fuera-plazo/liberar/revertir', authenticate, permit(PERM_FI
   res.json(await fueraPlazo.revertirLiberacion({ rfc, numero, motivo, centroCostoIds: permitidas }, req.user));
 }));
 
+// GET /fichas/ventas-historial?rfc=&ventaId=|q= (2026-12-23): movimientos de una venta retirada (o de las que
+// coincidan con la remisión, factura o cobro). Con el permiso de Fuera de plazo o el de Ventas.
+router.get('/fichas/ventas-historial', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeFueraPlazo(req)) && !(await _puedeVentas(req))) throw new ForbiddenError('No tienes permiso para ver el historial de las ventas retiradas');
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.size) throw new ForbiddenError('No tienes sucursales asignadas; pide al administrador que te asigne');
+  const { rfc, ventaId, q } = req.query;
+  res.json(await require('./reportes-por-facturar.fichas-historial').consultar({ rfc, ventaId, q, centroCostoIds: permitidas }));
+}));
+
 // Alertas de efectivo (2026-12-17): configuración que solo el administrador ve y cambia (Central de
 // configuración): días de las ventas en "Agregar", correos (Brevo) y avisos de quitar / agregar.
 const fichasAlertas = require('./reportes-por-facturar.fichas-alertas');
@@ -298,6 +318,25 @@ router.post('/fichas/guardadas/:id/actualizar', authenticate, permit(PERM_FICHAS
 router.post('/fichas/guardadas/:id/cancelar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
   const { rfc, motivo } = req.body ?? {};
   res.json(await _sinAnexoSiNoPuede(req, await fichasGuardadas.cancelar({ rfc, id: req.params.id, motivo }, req.user)));
+}));
+
+// Mover ventas a otra ficha guardada de la misma sucursal (2026-12-28):
+// GET  /fichas/guardadas/:id/mover?rfc= — ventas que se pueden mover y fichas a las que pueden ir
+router.get('/fichas/guardadas/:id/mover', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  await _exigirMoverFicha(req, req.query.rfc);
+  res.json(await fichasMover.opciones({ rfc: req.query.rfc, id: req.params.id }));
+}));
+// POST /fichas/guardadas/:id/mover/vista-previa { rfc, destinoId, ventas } — cómo quedan las dos fichas; no guarda
+router.post('/fichas/guardadas/:id/mover/vista-previa', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  const { rfc, destinoId, ventas } = req.body ?? {};
+  await _exigirMoverFicha(req, rfc);
+  res.json(await fichasMover.vistaPrevia({ rfc, id: req.params.id, destinoId, ventas }));
+}));
+// POST /fichas/guardadas/:id/mover { rfc, destinoId, ventas, motivo }
+router.post('/fichas/guardadas/:id/mover', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  const { rfc, destinoId, ventas, motivo } = req.body ?? {};
+  await _exigirMoverFicha(req, rfc);
+  res.json(await fichasMover.mover({ rfc, id: req.params.id, destinoId, ventas, motivo }, req.user));
 }));
 
 // GET /api/reportes-por-facturar/:id — reporte con sus tablas

@@ -144,6 +144,8 @@ async function _obtenerCuentaKorePorSerieFolio(serie, folio) {
       }
     }
   } catch (err) {
+    const { logger } = require('../../../shared/utils/logger');
+    logger.error(`[loyalty-ledger] Fallo al consultar /cuentas-pendientes en Kore para ${serie}-${folio}: ${err.message}`);
     throw new UnprocessableError('No se pudo consultar la venta en Kore. Intenta de nuevo.');
   }
 
@@ -518,9 +520,10 @@ async function registrarAjuste({ cardId, puntos, reasonId, justificacion }, user
 // protegida por el mismo índice único parcial (origen, referencia_externa) — el mismo folio no
 // puede pagar la comisión dos veces. Ambos inserts van en UNA sola transacción (atomicidad): si
 // cualquiera falla, no queda nada aplicado a medias.
-const PORCENTAJE_COMISION_PUNTOS    = 2;
-const PORCENTAJE_COMISION_EFECTIVO  = 8;
 const REASON_CLAVE_COMISION_PUNTOS  = 'comision_puntos';
+// Tolerancia de punto flotante para "saldo en $0" -- mismo criterio ya usado en
+// erp-sync.service.js (`Math.abs(saldoActual) >= 0.005`) para la misma decisión de negocio.
+const TOLERANCIA_SALDO_CERO = 0.005;
 
 function _parseSerieFolio(serieFolioRaw) {
   const serieFolio = String(serieFolioRaw ?? '').trim();
@@ -533,19 +536,83 @@ function _parseSerieFolio(serieFolioRaw) {
 }
 
 /**
- * Blindaje cruzado (mismo criterio que ACUMULACION/CANJE): si el webhook automático de Kore ya
- * tocó esta venta en CUALQUIER movimiento, o si ya se pagó una comisión manual sobre ella antes,
- * no se vuelve a capturar. Se revisa ANTES de consultar a Kore (falla rápido).
+ * Pago de comisiones (2026-12-24, pedido explícito del usuario): la CxC de la venta debe estar
+ * completamente cobrada en Kore antes de poder pagar la comisión -- si queda saldo pendiente, no
+ * se continúa. Validado SOLO en los 2 call-sites de Pago de comisiones (preview/registrar), nunca
+ * dentro de `_obtenerCuentaKorePorSerieFolio`: ACUMULACION/CANJE (los otros 2 callers de esa
+ * función) no deben exigir saldo cero.
  */
-async function _validarFolioLibreDeComision(referenciaExterna) {
-  const yaProcesadaPorKore = await LoyaltyPointsLedger.findOne({
-    where: { origen: 'kore', referenciaExterna: { [Op.like]: `${referenciaExterna}%` } },
-  });
-  if (yaProcesadaPorKore) {
-    throw new ConflictError(
-      `Esta venta ya fue utilizada: el folio "${referenciaExterna}" ya fue acreditado automáticamente por Kore. No se puede pagar una comisión manual sobre ella.`,
+function _validarCxcCompletamenteCobrada(cuentaKore) {
+  const saldoActual = Number(cuentaKore.saldoActual) || 0;
+  if (Math.abs(saldoActual) >= TOLERANCIA_SALDO_CERO) {
+    throw new UnprocessableError(
+      `La venta todavía tiene saldo pendiente de $${saldoActual.toFixed(2)} en Kore. No se puede pagar la comisión hasta que esté completamente cobrada.`,
     );
   }
+}
+
+function _esReversionKore(referenciaExterna) {
+  return !!referenciaExterna?.includes(':REVERSION:');
+}
+
+/**
+ * Retiro de los puntos que Kore ya haya acreditado sobre esta venta (2026-12-24, pedido explícito
+ * del usuario: "si la CxC acumuló puntos al cliente deberán retirarse... al momento de liquidar").
+ * MISMO cálculo de "retiro total" que ya usa
+ * loyalty-kore-venta-retiro.service.js#procesarVentaRetiroKore (rama tipoRetiro:'total') --
+ * DUPLICADO a propósito, NO reusado vía require: ese archivo ya importa `_aplicarMovimiento` DE
+ * ESTE archivo, un require en sentido contrario sería circular. Mismo criterio de duplicación
+ * intencional ya aplicado en este archivo (ver SERIE_FOLIO_RE arriba) para evitar acoplamiento
+ * entre dominios por una pieza chica de lógica.
+ *
+ * Misma convención de referencia (`:REVERSION:<id>`, ver `_refReversion` del otro archivo) para
+ * que un futuro webhook de retiro de Kore sobre el MISMO folio calcule bien el remanente (vea esta
+ * fila como una reversión previa, no como un nuevo acreditado) -- el id sintético 'COMISION'
+ * identifica que el retiro se disparó desde este flujo, no desde un aviso real de Kore.
+ *
+ * Devuelve `null` si Kore nunca acreditó nada sobre este folio (nada que retirar).
+ */
+async function _calcularRemanentePuntosVenta(referenciaExterna, { transaction } = {}) {
+  const filas = await LoyaltyPointsLedger.findAll({
+    where: { origen: 'kore', referenciaExterna: { [Op.like]: `${referenciaExterna}:%` } },
+    transaction,
+  });
+  const originales = filas.filter((f) => !_esReversionKore(f.referenciaExterna));
+  if (!originales.length) return null;
+
+  const reversionesPrevias = filas.filter((f) => _esReversionKore(f.referenciaExterna));
+  const netoOriginalCents = originales.reduce((acc, f) => acc + toCents(f.puntos), 0);
+  const yaRevertidoCents = reversionesPrevias.reduce((acc, f) => acc + toCents(f.puntos), 0);
+
+  return { cardId: originales[0].cardId, remanenteCents: netoOriginalCents + yaRevertidoCents };
+}
+
+/**
+ * Opción de bonificación elegida por el cajero al pagar la comisión (2026-12-24, pedido explícito
+ * del usuario): solo 2 combinaciones posibles, configurables en Configuración de Tuberos
+ * (`loyalty-config.service.js#obtenerComisionBonificacionConfig`) -- nunca un valor intermedio.
+ */
+async function _resolverBonificacionComision(opcionBonificacion) {
+  if (opcionBonificacion !== 'A' && opcionBonificacion !== 'B') {
+    throw new BadRequestError('opcionBonificacion debe ser "A" o "B".');
+  }
+  const config = await configService.obtenerComisionBonificacionConfig();
+  return opcionBonificacion === 'A'
+    ? { porcentajePuntos: config.opcionAPuntos, porcentajeEfectivo: config.opcionAEfectivo }
+    : { porcentajePuntos: config.opcionBPuntos, porcentajeEfectivo: config.opcionBEfectivo };
+}
+
+/**
+ * Blindaje de idempotencia (mismo criterio que ACUMULACION/CANJE): si ya se pagó una comisión
+ * manual sobre este folio antes, no se vuelve a capturar. Se revisa ANTES de consultar a Kore
+ * (falla rápido).
+ *
+ * AJUSTE 2026-12-24 (pedido explícito del usuario): antes esta función TAMBIÉN bloqueaba por
+ * completo si Kore ya había acreditado puntos automáticamente sobre el folio -- ahora ese caso ya
+ * no se bloquea: esos puntos se retiran al confirmar el pago (ver _calcularRemanentePuntosVenta,
+ * usado dentro de registrarPagoComisiones).
+ */
+async function _validarFolioLibreDeComision(referenciaExterna) {
   const yaTieneComision = await LoyaltyPointsLedger.findOne({
     where: { origen: 'manual', referenciaExterna: { [Op.like]: `${referenciaExterna}:COMISION\\_%` } },
   });
@@ -561,8 +628,9 @@ async function _validarFolioLibreDeComision(referenciaExterna) {
  * confirme ANTES de aplicar nada. El backend nunca confía en estos números de vuelta — al
  * confirmar, registrarPagoComisiones() los recalcula desde cero.
  */
-async function previewPagoComisiones({ serieFolio }) {
+async function previewPagoComisiones({ serieFolio, opcionBonificacion }) {
   const { serie, folio, referenciaExterna } = _parseSerieFolio(serieFolio);
+  const { porcentajePuntos, porcentajeEfectivo } = await _resolverBonificacionComision(opcionBonificacion);
   await _validarFolioLibreDeComision(referenciaExterna);
 
   // Resuelto también acá (no solo en registrarPagoComisiones) para que el preview del comprobante
@@ -572,31 +640,46 @@ async function previewPagoComisiones({ serieFolio }) {
   const centroCosto = await _obtenerCentroCosto(centroCostoId);
 
   const cuentaKore = await _obtenerCuentaKorePorSerieFolio(serie, folio);
+  _validarCxcCompletamenteCobrada(cuentaKore);
   const subtotalCents = toCents(cuentaKore.subtotal);
+
+  // Informativo (2026-12-24, pedido explícito del usuario): si Kore ya acreditó puntos sobre esta
+  // venta, se le avisa al cajero ANTES de confirmar que se van a retirar al liquidar.
+  const remanenteVenta = await _calcularRemanentePuntosVenta(referenciaExterna);
+  const puntosARetirar = remanenteVenta && remanenteVenta.remanenteCents > 0
+    ? fromCents(remanenteVenta.remanenteCents) : null;
 
   return {
     serieFolio:         referenciaExterna,
     subtotal:           cuentaKore.subtotal,
     total:              cuentaKore.total ?? null,
-    bonificacionPuntos: fromCents(calcularPuntos(subtotalCents, PORCENTAJE_COMISION_PUNTOS)),
-    efectivo:           fromCents(calcularPuntos(subtotalCents, PORCENTAJE_COMISION_EFECTIVO)),
+    bonificacionPuntos: fromCents(calcularPuntos(subtotalCents, porcentajePuntos)),
+    efectivo:           fromCents(calcularPuntos(subtotalCents, porcentajeEfectivo)),
+    // Se devuelven también los % crudos (2026-12-28, fix de bug real: generarComprobantePreview
+    // los necesita para que la columna "%" del PDF refleje la Opción A/B elegida — antes solo
+    // viajaban los montos ya calculados y el PDF los mostraba hardcodeados a 8%/2%).
+    porcentajePuntos,
+    porcentajeEfectivo,
     centroCostoId,
     centroCostoNombre:  centroCosto.sucursal,
+    puntosARetirar,
   };
 }
 
 async function registrarPagoComisiones({
-  cardId, serieFolio, justificacionEfectivo, agente, recibe,
+  cardId, serieFolio, opcionBonificacion, justificacionEfectivo, agente, recibe,
 }, user) {
   const { serie, folio, referenciaExterna } = _parseSerieFolio(serieFolio);
+  const { porcentajePuntos, porcentajeEfectivo } = await _resolverBonificacionComision(opcionBonificacion);
 
   const justificacionTrim = String(justificacionEfectivo ?? '').trim();
   if (justificacionTrim.length < 5) {
     throw new BadRequestError('La justificación del pago en efectivo es requerida (mínimo 5 caracteres).');
   }
-  // Input manual (2026-12-03, pedido explícito del usuario: todavía no hay vendedor/agente
-  // asociado a un cliente en el sistema) — opcional acá a nivel de dato (la UI sí lo exige antes
-  // de confirmar), nunca bloquea el registro del pago si llegara vacío por otra vía.
+  // Campo libre que manda el cliente (2026-12-28: el frontend lo precarga desde
+  // `LoyaltyCard.vendedorNombre`, pero el cajero puede corregirlo) — opcional acá a nivel de dato
+  // (la UI sí lo exige antes de confirmar), nunca bloquea el registro del pago si llegara vacío por
+  // otra vía.
   const agenteTrim = String(agente ?? '').trim() || null;
   // "Elaboró"/"Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración de
   // Tuberos") — YA NO se aceptan desde el cliente (ni el modal los manda más): se resuelven 100%
@@ -623,9 +706,10 @@ async function registrarPagoComisiones({
   const centroCostoId = await _resolverCentroCostoIdPorSerie(serie);
 
   const cuentaKore = await _obtenerCuentaKorePorSerieFolio(serie, folio);
+  _validarCxcCompletamenteCobrada(cuentaKore);
   const subtotalCents = toCents(cuentaKore.subtotal);
-  const puntosBonificacionCents = calcularPuntos(subtotalCents, PORCENTAJE_COMISION_PUNTOS);
-  const montoEfectivoCents = calcularPuntos(subtotalCents, PORCENTAJE_COMISION_EFECTIVO);
+  const puntosBonificacionCents = calcularPuntos(subtotalCents, porcentajePuntos);
+  const montoEfectivoCents = calcularPuntos(subtotalCents, porcentajeEfectivo);
 
   const { usuarioId, usuarioNombre } = _userLabel(user);
 
@@ -646,6 +730,12 @@ async function registrarPagoComisiones({
           puntos:            fromCents(puntosBonificacionCents),
           montoVenta:        cuentaKore.subtotal,
           montoVentaTotal:   cuentaKore.total ?? null,
+          // Snapshot del % realmente aplicado (2026-12-24, mismo campo/criterio que ACUMULACION) --
+          // sin esto, el gotcha ya conocido de caché de GlobalConfig por-worker (ver
+          // loyalty-config.service.js#obtenerComisionBonificacionConfig) dejaría sin forma de
+          // auditar después qué porcentaje se cobró realmente si preview y confirmar tomaron
+          // config distinta en workers distintos.
+          porcentajeAplicado: porcentajePuntos,
           reasonId:          reason.id,
           centroCostoId,
           referenciaExterna: `${referenciaExterna}:COMISION_PUNTOS`,
@@ -674,6 +764,9 @@ async function registrarPagoComisiones({
         montoAsociado:      fromCents(montoEfectivoCents),
         montoVenta:         cuentaKore.subtotal,
         montoVentaTotal:    cuentaKore.total ?? null,
+        // Snapshot del % realmente aplicado (2026-12-24) -- ver comentario análogo en
+        // movimientoPuntos arriba.
+        porcentajeAplicado: porcentajeEfectivo,
         justificacion:      justificacionTrim,
         agente:             agenteTrim,
         recibe:             recibeTrim,
@@ -687,10 +780,45 @@ async function registrarPagoComisiones({
         usuarioNombre,
       });
 
+      // Retiro de los puntos que Kore ya haya acreditado sobre esta venta (2026-12-24, pedido
+      // explícito del usuario). Decisión de negocio confirmada: si el saldo no alcanza para
+      // retirar el remanente completo (el cliente ya gastó parte), se retira lo que haya
+      // disponible y la comisión se paga igual -- nunca bloquea (mismo criterio que
+      // procesarVentaRetiroKore usa para sus propios retiros).
+      let movimientoRetiroPuntos = null;
+      let puntosRetirados = fromCents(0);
+      let remanentePuntosNoRecuperado = fromCents(0);
+      const remanenteVenta = await _calcularRemanentePuntosVenta(referenciaExterna, { transaction: t });
+      if (remanenteVenta && remanenteVenta.remanenteCents > 0) {
+        const saldoActualCents = toCents(card.saldoPuntos);
+        const deseadoRetirarCents = -remanenteVenta.remanenteCents;
+        const faltanteCents = (saldoActualCents + deseadoRetirarCents) < 0
+          ? -(saldoActualCents + deseadoRetirarCents) : 0;
+        const montoRetirarCents = deseadoRetirarCents + faltanteCents;
+
+        if (montoRetirarCents !== 0) {
+          movimientoRetiroPuntos = await _aplicarMovimiento(t, card, {
+            tipo:              'AJUSTE',
+            puntos:            fromCents(montoRetirarCents),
+            justificacion:     `Retiro de puntos acreditados por Kore sobre ${referenciaExterna} al liquidar Pago de comisiones.`,
+            centroCostoId,
+            referenciaExterna: `${referenciaExterna}:REVERSION:COMISION`,
+            origen:            'kore',
+            usuarioId,
+            usuarioNombre,
+          });
+          puntosRetirados = fromCents(-montoRetirarCents);
+        }
+        remanentePuntosNoRecuperado = fromCents(faltanteCents);
+      }
+
       return {
         movimientoPuntos,
         movimientoEfectivo,
-        saldoPuntos: (movimientoPuntos ?? movimientoEfectivo).saldoResultante,
+        movimientoRetiroPuntos,
+        puntosRetirados,
+        remanentePuntosNoRecuperado,
+        saldoPuntos: (movimientoRetiroPuntos ?? movimientoPuntos ?? movimientoEfectivo).saldoResultante,
       };
     });
   } catch (err) {
@@ -721,7 +849,7 @@ async function registrarPagoComisiones({
  * EN VIVO de GlobalConfig en cada generación (nunca snapshot: es dato de la empresa, no de la
  * operación — si cambia, debe reflejarse incluso al reimprimir un comprobante viejo).
  */
-async function generarComprobantePreview({ cardId, serieFolio, agente, recibe }, user) {
+async function generarComprobantePreview({ cardId, serieFolio, opcionBonificacion, agente, recibe }, user) {
   // Require perezoso (mismo criterio que shared/middleware/auth.js, ver comentario de arriba):
   // `pdfkit` arrastra `fontkit`, que distribuye un archivo ESM (`import` top-level) que Jest no
   // puede parsear sin transformIgnorePatterns — un require top-level acá rompía CUALQUIER test que
@@ -733,7 +861,7 @@ async function generarComprobantePreview({ cardId, serieFolio, agente, recibe },
   const card = await LoyaltyCard.findByPk(cardId);
   if (!card) throw new NotFoundError('Tarjeta');
 
-  const preview = await previewPagoComisiones({ serieFolio });
+  const preview = await previewPagoComisiones({ serieFolio, opcionBonificacion });
   const empresaConfig = await configService.obtenerComprobanteComisionesConfig();
 
   return renderComprobantePagoComisiones({
@@ -749,6 +877,10 @@ async function generarComprobantePreview({ cardId, serieFolio, agente, recibe },
     subtotalVenta:      preview.subtotal,
     bonificacionPuntos: preview.bonificacionPuntos,
     efectivo:           preview.efectivo,
+    // Fix de bug real (2026-12-28): faltaban acá, el PDF mostraba "8%"/"2%" hardcodeado sin
+    // importar la opción elegida (ver pago-comisiones-comprobante.pdf.js).
+    porcentajeEfectivo: preview.porcentajeEfectivo,
+    porcentajePuntos:   preview.porcentajePuntos,
     recibe:             String(recibe ?? '').trim() || card.nombre,
     // "Elaboró"/"Autoriza" (2026-12-03, pedido explícito del usuario: "debe vivir en Configuración
     // de Tuberos") — YA NO vienen del cliente, se leen de `empresaConfig` (spread abajo), igual que
@@ -808,6 +940,12 @@ async function generarComprobanteOficial({ cardId, movimientoId }) {
     subtotalVenta:      movimientoEfectivo.montoVenta,
     bonificacionPuntos: movimientoPuntos?.puntos ?? 0,
     efectivo:           movimientoEfectivo.montoAsociado,
+    // Fix de bug real (2026-12-28): mismo problema que generarComprobantePreview, acá leído del
+    // snapshot persistido por fila (`porcentajeAplicado`, agregado 2026-12-24 para auditoría) en
+    // vez de recalcular — un comprobante ya emitido nunca debe cambiar si la config por defecto
+    // cambia después. `movimientoPuntos` puede faltar (2% redondeó a $0, ver arriba) → '—' en el PDF.
+    porcentajeEfectivo: movimientoEfectivo.porcentajeAplicado,
+    porcentajePuntos:   movimientoPuntos?.porcentajeAplicado ?? null,
     // `...empresaConfig` primero (trae rfc/telefono/fax/correo EN VIVO, deseado) y recibe/elabora/
     // autoriza DESPUÉS, pisándolo a propósito: son snapshot (2026-12-03) — nunca recalculados ni
     // releídos de config, lo que se confirmó en su momento es lo que el comprobante oficial
@@ -1042,9 +1180,17 @@ async function listarNiveles(cardId) {
 async function listarMovimientosGlobal(filtros = {}) {
   const {
     fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+    centroCostoId,
   } = filtros;
 
   const where = {};
+
+  // Filtro real por centro (2026-12-29, reporte "Movimientos por centro" mejorado) — antes este
+  // endpoint siempre traía TODOS los centros y el frontend agrupaba/filtraba en memoria; un
+  // gerente de sucursal que solo quiere ver su propio centro no necesita bajarse el ledger
+  // completo de la empresa al navegador. `if (centroCostoId)` (no `!= null`): '' del query string
+  // sin seleccionar nada ("Todos") debe comportarse igual que no mandar el filtro.
+  if (centroCostoId) where.centroCostoId = centroCostoId;
 
   if (fechaInicio || fechaFin) {
     where.createdAt = {};
@@ -1103,7 +1249,10 @@ async function listarMovimientosGlobal(filtros = {}) {
     where,
     include: [
       cardInclude,
-      { model: LoyaltyAdjustmentReason, as: 'reason', attributes: ['nombre'] },
+      // `categoria` (2026-12-29): el reporte "Movimientos por centro" mejorado separa los AJUSTE
+      // en secciones "Bonos" (categoria='bonificacion') vs "Cargos" (categoria='ajuste' o sin
+      // motivo resuelto) — ver _categoriaReporte en el frontend.
+      { model: LoyaltyAdjustmentReason, as: 'reason', attributes: ['nombre', 'categoria'] },
       // Discrepancia con el enunciado: CentroCosto NO tiene columna `nombre` (ver
       // shared/models/postgres/CentroCosto.js) — el nombre de la sucursal vive en `sucursal`.
       // `attributes: ['nombre']` tal cual rompería contra Postgres real (columna inexistente);

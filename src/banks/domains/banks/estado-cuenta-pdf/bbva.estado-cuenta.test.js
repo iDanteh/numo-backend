@@ -77,6 +77,36 @@ function aviso(page, y, texto) {
   return linea(page, y, tokens);
 }
 
+// Bloque de encabezado repetido de página (verificación empírica 2026-12-22
+// contra el PDF real, 244/244 páginas, ver comentario "Encabezado repetido de
+// página" en bbva.estado-cuenta.js): título + alias de cuenta (texto libre,
+// distinto por cliente) + "PAGINA n / m" + "No. Cuenta" + "No. Cliente", todo
+// con X a la derecha de la banda de descripción (x>300 en el documento real).
+function encabezadoRepetidoDePagina(page, yInicio = 773) {
+  return [
+    linea(page, yInicio, [tok('Estado', 496), tok('de', 530), tok('Cuenta', 550)]),
+    linea(page, yInicio - 12, [tok('ALIAS', 411), tok('DE', 460), tok('CUENTA', 480)]),
+    linea(page, yInicio - 23, [tok(`PAGINA ${page} / 244`, 523)]),
+    linea(page, yInicio - 61, [tok('No.', 338), tok('Cuenta', 360), tok('0109031014', 400)]),
+    linea(page, yInicio - 78, [tok('No.', 338), tok('Cliente', 360), tok('B7022027', 400)]),
+  ];
+}
+
+// Aviso transitorio de cambio de formato (verificación empírica 2026-12-22,
+// ver RE_AVISO_INICIO/RE_AVISO_FIN en bbva.estado-cuenta.js): párrafo de 5
+// líneas, con X DENTRO de la banda de descripción (a diferencia de `aviso()`
+// de arriba, que simula el caso YA cubierto por el filtro de banda-X).
+function avisoModificacion(page, yInicio) {
+  const PARRAFO = [
+    'Estimado Cliente,',
+    'Su Estado de Cuenta ha sido modificado.',
+    'También le informamos que su Contrato ha sido modificado,',
+    'el cual puede consultarlo en cualquier sucursal.',
+    'Con BBVA adelante.',
+  ];
+  return PARRAFO.map((texto, i) => continuacion(page, yInicio - i * 14, texto));
+}
+
 function continuacion(page, y, texto) {
   let x = 55;
   const tokens = texto.split(' ').map((palabra) => {
@@ -163,9 +193,15 @@ describe('parseEstadoCuentaBBVA', () => {
         page: 1, y: 740, fecha: '05/DIC', descripcion: 'TRANSFERENCIA SPEI', montoStr: '500.00', montoXEnd: X_ABONOS_END,
       }),
       continuacion(1, 730, 'Ref. 0000099999'),
-      // Página 2: sigue el MISMO movimiento (sin línea de inicio nueva) antes
-      // de cerrarse con el marcador de fin.
-      continuacion(2, 790, 'CLAVE RASTREO XYZ987'),
+      // Página 2: BBVA repite el encabezado de columnas ANTES de que reanude
+      // el detalle (verificación empírica 2026-12-22 contra el PDF real,
+      // 244/244 páginas) — el fixture original (PR3c, sintético, nunca
+      // probado contra un PDF real) omitía este repetido y saltaba directo a
+      // la continuación, algo que nunca ocurre en el documento real. Sigue el
+      // MISMO movimiento (sin línea de inicio nueva) antes de cerrarse con el
+      // marcador de fin.
+      lineaEncabezadoColumnas(2, 790),
+      continuacion(2, 770, 'CLAVE RASTREO XYZ987'),
       lineaFin(0, '0.00', 1, '500.00', 2, 700),
     ];
 
@@ -176,6 +212,45 @@ describe('parseEstadoCuentaBBVA', () => {
       'TRANSFERENCIA SPEI | Ref. 0000099999 | CLAVE RASTREO XYZ987',
     );
     expect(movimientos[0].deposito).toBe(500.00);
+  });
+
+  test('aviso transitorio de cambio de formato ("Estimado Cliente,"..."Con BBVA adelante.") no se absorbe como concepto (Caso real 2026-12-22, estado BBVA 10/2026)', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({
+        y: 740, fecha: '01/DIC', descripcion: 'INTERESES GANADOS', montoStr: '54.37', montoXEnd: X_ABONOS_END,
+      }),
+      ...avisoModificacion(1, 700),
+      lineaFin(0, '0.00', 1, '54.37'),
+    ];
+
+    const { lineas: movimientos } = parseEstadoCuentaBBVA(lineas);
+
+    expect(movimientos).toHaveLength(1);
+    expect(movimientos[0].concepto).toBe('INTERESES GANADOS');
+    expect(movimientos[0].deposito).toBe(54.37);
+  });
+
+  test('encabezado repetido de página (título/alias de cuenta/No. de página/No. Cuenta/No. Cliente) no se absorbe como concepto al cruzar un salto de página (Caso real 2026-12-22, estado BBVA 10/2026)', () => {
+    const lineas = [
+      ...preambulo(),
+      inicioMovimiento({
+        page: 1, y: 740, fecha: '01/DIC', descripcion: 'DEPOSITO EN EFECTIVO', montoStr: '1,192.00', montoXEnd: X_ABONOS_END,
+      }),
+      ...encabezadoRepetidoDePagina(2),
+      lineaEncabezadoColumnas(2, 661),
+      inicioMovimiento({
+        page: 2, y: 635, fecha: '02/DIC', descripcion: 'OTRO MOVIMIENTO', montoStr: '10.00', montoXEnd: X_CARGOS_END,
+      }),
+      lineaFin(1, '10.00', 1, '1,192.00', 2, 600),
+    ];
+
+    const { lineas: movimientos } = parseEstadoCuentaBBVA(lineas);
+
+    expect(movimientos).toHaveLength(2);
+    expect(movimientos[0].concepto).toBe('DEPOSITO EN EFECTIVO');
+    expect(movimientos[0].deposito).toBe(1192.00);
+    expect(movimientos[1].concepto).toBe('OTRO MOVIMIENTO');
   });
 
   test('el saldo solo se imprime en el último movimiento del día y se propaga hacia atrás, sin cruzar a otro día', () => {

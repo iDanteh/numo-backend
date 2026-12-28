@@ -109,14 +109,17 @@ function _clasificarCandidato(cand) {
   if (cand.retiro > 0) {
     return { resultado: 'conciliado', conciliado: true, diferencia };
   }
-  // Identificado por FICHA física (ticket de depósito, BankMovement.model.js#ficha)
-  // en vez de por CxC/erpLinks — vía de identificación real que erpDiferencia()
-  // no puede evaluar (erpLinks vacío -> diferencia:null, ver erp-cuadre.util.js).
-  // Una ficha nunca trae folioFiscal, así que esto nunca es 'conciliado'
-  // (facturado) — es 'registrado', mismo espíritu que "identificado pero no
-  // facturado todavía". Caso real 2026-12-16, Ref. 297530: identificado por
-  // ficha, caía en 'diferencia' aunque estuviera perfectamente resuelto.
-  if (cand.status === 'identificado' && !(cand.erpLinks || []).length && cand.ficha) {
+  // Identificado por FICHA (ticket de depósito, BankMovement.model.js#ficha legacy, O
+  // fichaEfectivoLinks[] de "Fichas de efectivo ↔ Depósito en efectivo") en vez de por
+  // CxC/erpLinks. Una ficha nunca trae folioFiscal, así que esto nunca es 'conciliado'
+  // (facturado) — es 'registrado', mismo espíritu que "identificado pero no facturado
+  // todavía". Caso real 2026-12-16, Ref. 297530: identificado por ficha legacy, caía en
+  // 'diferencia' aunque estuviera perfectamente resuelto. Mismo bug, caso real
+  // 2026-12-22, Ref. 301314: identificado por fichaEfectivoLinks (vinculado() en
+  // bank.service.js tolera hasta ERP_TOLERANCE=$1, pero _esDiferenciaCero solo perdona
+  // $0.005) — faltaba extender este mismo bypass al campo nuevo.
+  if (cand.status === 'identificado' && !(cand.erpLinks || []).length
+      && (cand.ficha || (cand.fichaEfectivoLinks || []).length)) {
     return { resultado: 'registrado', conciliado: false, diferencia };
   }
   if (!(cand.status === 'identificado' && _esDiferenciaCero(diferencia))) {

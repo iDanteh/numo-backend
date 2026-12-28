@@ -9,6 +9,7 @@ const rbacStore                    = require('../../../shared/services/rbac-stor
 const { PERMISSIONS, MOVEMENT_SCOPE, getMovementScope } = require('../../../shared/config/rbac');
 const service                      = require('./bank.service');
 const conciliacionRealService       = require('./conciliacion-real.service');
+const conciliacionManualPolizaNiService = require('./conciliacion-manual-poliza-ni.service');
 const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
 const {
   registrarAuditoriaEstadoCuenta,
@@ -635,6 +636,27 @@ router.delete('/movements/:id/ficha',
   }),
 );
 
+// PATCH /api/banks/movements/:id/justificacion-manual — nota de auditoría para un retiro ya
+// 'conciliado' en Fase A sin CxC/ficha que lo respalde (pedido explícito del usuario,
+// 2026-12-22). Mismo permiso que ficha (banks:ficha): misma audiencia que ya deja
+// constancia manual sobre un movimiento.
+router.patch('/movements/:id/justificacion-manual',
+  authenticate,
+  permit('banks:ficha'),
+  asyncHandler(async (req, res) => {
+    res.json(await service.setJustificacionManual(req.params.id, req.body.nota, req.user));
+  }),
+);
+
+// DELETE /api/banks/movements/:id/justificacion-manual — el service valida autoría (admin o autor)
+router.delete('/movements/:id/justificacion-manual',
+  authenticate,
+  permit('banks:ficha'),
+  asyncHandler(async (req, res) => {
+    res.json(await service.deleteJustificacionManual(req.params.id, req.user));
+  }),
+);
+
 // POST /api/banks/movements/:id/ficha/imagen — adjunta la foto/documento de respaldo del
 // depósito a Drive. CORRECCIÓN 2026-09-04 (pedido explícito del usuario): independiente de
 // la ficha — ya no exige que exista una ficha registrada primero (el nombre en Drive usa
@@ -758,6 +780,26 @@ router.patch('/movements/:id/erp-ids',
   permit('banks:erp:unlink'),
   asyncHandler(async (req, res) => {
     res.json(await service.updateErpIds(req.params.id, req.body.action, req.body.erpId, req.user));
+  }),
+);
+
+// POST /api/banks/movements/:id/erp-ids/vincular  (alta de UNA sola CxC, quirúrgico)
+// Pedido explícito del usuario (2026-12-22): "vincular/desvincular CxC desde Conciliación
+// Manual", sin reusar erp-modal.component.ts (demasiado pesado/acoplado para esa vista) ni
+// el PUT de arriba (reemplaza erpLinks completo -- inseguro desde una vista que solo tiene
+// la proyección trimmed de conciliacion-real.service.js, ver comentario de
+// vincularCxcPorSerieFolio en bank.service.js). Mismo criterio de permiso que el alta de
+// setErpIds: 'banks:erp:link' O 'banks:cobro' (bug 2026-07-31) habilitan un alta.
+router.post('/movements/:id/erp-ids/vincular',
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const puedeVincular =
+      (await rbacStore.hasPermission(req.user?.role, 'banks:erp:link', req.user?.extraPermissions)) ||
+      (await rbacStore.hasPermission(req.user?.role, 'banks:cobro', req.user?.extraPermissions));
+    if (!puedeVincular) {
+      return res.status(403).json({ error: 'No tienes permiso para vincular una CxC a este movimiento.' });
+    }
+    res.json(await service.vincularCxcPorSerieFolio(req.params.id, req.body.erpCxc, req.user));
   }),
 );
 
@@ -1340,6 +1382,32 @@ router.get('/conciliacion-real/corridas',
   }),
 );
 
+// GET /api/banks/conciliacion-real/cruce-sin-estado-cuenta?banco=&year=&month=  —
+// Conciliación Manual SIN estado de cuenta cargado (decisión de sesión 2026-12-24,
+// "Opción B"): proyección de solo lectura, EN VIVO, sobre los BankMovement del
+// banco+mes, sin pasar por ConciliacionRealRun -- no hay corrida: sin el extracto
+// bancario real no hay Capa A posible. Mismo permiso que el resto de "Conciliación
+// contra el estado de cuenta real", es otra vista de lectura del mismo dominio.
+// Ruta FIJA antes de '/conciliacion-real/corridas/:runId' más abajo a propósito
+// (si fuera después, Express no la confundiría de todos modos por el segmento
+// distinto, pero se agrupa junto a /corridas por legibilidad, mismo criterio que
+// el resto de este bloque).
+router.get('/conciliacion-real/cruce-sin-estado-cuenta',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const banco = req.query.banco !== undefined ? String(req.query.banco) : undefined;
+    const year = req.query.year !== undefined ? String(req.query.year) : undefined;
+    const month = req.query.month !== undefined ? String(req.query.month) : undefined;
+    // CRITICAL de riesgo (mismo criterio que POST /conciliacion-real/correr, más
+    // arriba): solo banks:admin o banks:ocultar-roles:bypass ven candidatos
+    // ocultos-por-rol para otros roles.
+    const hasAdminAccess = await hasOcultoRolesBypass(req.user);
+    const rolActual = hasAdminAccess ? null : req.user.role;
+    res.json(await conciliacionRealService.obtenerCruceSinEstadoCuenta(banco, year, month, rolActual));
+  }),
+);
+
 // GET /api/banks/conciliacion-real/corridas/:runId  — detalle de una corrida puntual
 router.get('/conciliacion-real/corridas/:runId',
   authenticate,
@@ -1360,6 +1428,26 @@ router.get('/conciliacion-real/corridas/:runId/cruce-polizas',
   permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
   asyncHandler(async (req, res) => {
     res.json(await conciliacionRealService.obtenerCruceConPolizas(req.params.runId));
+  }),
+);
+
+// GET /api/banks/conciliacion-real/corridas/:runId/export-poliza-ni?folio=123 — Excel de
+// Póliza NI (Depósitos No Identificados) de esta corrida: formato CONTPAQ con IVA
+// desglosado + 2 pestañas de detalle (Conciliados/Sin conciliar), pedido explícito del
+// usuario 2026-12-22. Deliberadamente separado de /polizas/dni/* (polizas-dni.service.js)
+// -- ver cabecera de conciliacion-manual-poliza-ni.service.js. Sin estado: no persiste
+// nada, el folio se manda por querystring (capturado a mano en el frontend). Mismo
+// permiso que cruce-polizas: es otra vista de lectura sobre la misma corrida.
+router.get('/conciliacion-real/corridas/:runId/export-poliza-ni',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const { buffer, nombre } = await conciliacionManualPolizaNiService.generarPolizaNiExcel({
+      runId: req.params.runId, folioInicial: req.query.folio,
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${nombre}"`);
+    res.send(buffer);
   }),
 );
 

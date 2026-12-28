@@ -263,6 +263,10 @@ async function procesarVentaRetiroKore(payload) {
   if (tipoRetiro === 'total') {
     // Revierte TODO lo que quede sin revertir — soporta tanto un retiro total directo como
     // un retiro total después de uno o más parciales previos.
+    // DUPLICADO a propósito en loyalty-ledger.service.js#_calcularRemanentePuntosVenta (Pago de
+    // comisiones, 2026-12-24) — este archivo ya importa `_aplicarMovimiento` DE ese archivo, un
+    // require en sentido contrario sería circular. Si se toca esta fórmula, actualizar también la
+    // copia de allá.
     const remanenteCents = netoOriginalCents + yaRevertidoCents;
     montoRevertirCents = -remanenteCents;
   } else {

@@ -89,6 +89,7 @@ const PERM_META = {
   'reportes:fichas-efectivo:anexo': { label: 'Fichas de efectivo: ver el anexo de ventas (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:ventas': { label: 'Fichas de efectivo: retirar y agregar ventas (botón Ventas; solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:mover': { label: 'Fichas de efectivo: mover ventas de categoría (botón Ventas; solo el administrador puede asignarlo)', module: 'Visor' },
+  'reportes:fichas-efectivo:mover-ficha': { label: 'Fichas de efectivo: mover ventas a otra ficha guardada (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:fuera-plazo': { label: 'Fichas de efectivo: ventas fuera de plazo, desbloquear fichas (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:depositos': { label: 'Fichas de efectivo: ver los depósitos de cada ficha (solo el administrador puede asignarlo)', module: 'Visor' },
   'visor:cierre-mes:revertir': { label: 'Revertir cierre de mes',   module: 'Visor' },
@@ -107,10 +108,15 @@ const PERM_META = {
   // poblada, contabilidad/cobranza quedan con 403 hasta asignarlos a mano vía
   // /users → Roles. En una base nueva (findOrCreate), los roles ya nacen con
   // estos permisos porque rbac.js ya los declara en su arreglo `permissions`.
-  'loyalty:read':            { label: 'Ver tarjetas y movimientos de Lealtad', module: 'Lealtad' },
+  'loyalty:read':            { label: 'Ver y listar tarjetas de Lealtad',     module: 'Lealtad' },
   'loyalty:tarjetas:crear':  { label: 'Crear tarjetas de Lealtad',             module: 'Lealtad' },
   'loyalty:tarjetas:editar': { label: 'Editar/desactivar tarjetas de Lealtad', module: 'Lealtad' },
   'loyalty:movimientos':     { label: 'Registrar acumulación y canje',        module: 'Lealtad' },
+  // Separación de responsabilidades (2026-12-29, pedido explícito del usuario): loyalty:read
+  // antes también cubría ver movimientos de una tarjeta y generar cualquier reporte de Tuberos.
+  'loyalty:movimientos:ver': { label: 'Ver movimientos de una tarjeta',        module: 'Lealtad' },
+  'loyalty:reportes':        { label: 'Generar reportes de Tuberos (excepto Movimientos por centro y Anomalías)', module: 'Lealtad' },
+  'loyalty:reportes:por-centro': { label: 'Generar el reporte "Movimientos por centro"', module: 'Lealtad' },
   'loyalty:ajustes':         { label: 'Crear ajustes discrecionales',         module: 'Lealtad' },
   'loyalty:tarjetas:nivel':  { label: 'Cambiar nivel de una tarjeta',         module: 'Lealtad' },
   'loyalty:config':          { label: 'Configurar % por nivel, motivos y sucursales', module: 'Lealtad' },
@@ -120,6 +126,7 @@ const PERM_META = {
   // Lealtad como el resto del bloque de arriba.
   'loyalty:importar':        { label: 'Migración de clientes legados (Club Tuberos)', module: 'Lealtad' },
   'loyalty:comisiones':      { label: 'Pago de comisiones', module: 'Lealtad' },
+  'loyalty:reportes:anomalias': { label: 'Ver reporte de Anomalías', module: 'Lealtad' },
   'kiosco:admin':            { label: 'Entrar al panel del Kiosco de facturación', module: 'Kiosco' },
 };
 

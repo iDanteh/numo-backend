@@ -20,7 +20,13 @@ async function _load() {
   // módulo se evalúa por primera vez (bootstrap circular con sequelize).
   const Role = require('../models/postgres/Role');
   const rows = await Role.findAll({ raw: true });
-  return new Map(rows.map(r => [r.value, { label: r.label, permissions: r.permissions }]));
+  return new Map(rows.map(r => [r.value, {
+    label: r.label, permissions: r.permissions,
+    // Ajustes de Lealtad visibles por rol (2026-12-29, ver Role.js) — base aditiva que se combina
+    // con los de User (extraPermissions-style): el rol da el piso, el usuario solo amplía.
+    ajustesVisiblesIds: r.ajustesVisiblesIds ?? [],
+    todosLosAjustes:    r.todosLosAjustes === true,
+  }]));
 }
 
 async function _get() {
@@ -69,4 +75,15 @@ async function roleExists(role) {
   return map.has(role);
 }
 
-module.exports = { hasPermission, hasAllPermissions, invalidate, getPermissions, roleExists };
+/**
+ * Ajustes de Lealtad (categoria='ajuste') que ve cualquier usuario con `role` en el selector de
+ * "Registrar ajuste" (2026-12-29, ver Role.js/User.js). `todos: true` = sin filtro (ve todo);
+ * si no, `ids` es la base que el llamador debe combinar (unión) con lo propio del usuario.
+ */
+async function getAjustesVisibles(role) {
+  const map    = await _get();
+  const config = map.get(role);
+  return { ids: config?.ajustesVisiblesIds ?? [], todos: config?.todosLosAjustes === true };
+}
+
+module.exports = { hasPermission, hasAllPermissions, invalidate, getPermissions, roleExists, getAjustesVisibles };

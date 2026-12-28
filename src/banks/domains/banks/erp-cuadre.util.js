@@ -13,13 +13,15 @@ const ERP_TOLERANCE = 1.00; // $1 MXN de tolerancia para cuadre
 
 /**
  * Diferencia (con signo) entre el importe bancario del movimiento y el
- * saldoErp acumulado de sus erpLinks. `null` si no hay saldoErp calculado o no
- * hay erpLinks vinculados (en vez de tratarlos como 0, que producía una
- * "diferencia" fantasma igual al depósito completo). Misma fórmula y gate que
- * `erpDiferencia()` en el frontend.
+ * saldoErp acumulado de sus erpLinks y/o fichaEfectivoLinks. `null` si no hay
+ * saldoErp calculado o no hay ningún vínculo (CxC o Ficha de efectivo) — en
+ * vez de tratarlos como 0, que producía una "diferencia" fantasma igual al
+ * depósito completo. Misma fórmula y gate que `erpDiferencia()` en el
+ * frontend.
  */
 function erpDiferencia(mov) {
-  if (mov.saldoErp == null || !(mov.erpLinks || []).length) return null;
+  const tieneVinculos = (mov.erpLinks || []).length > 0 || (mov.fichaEfectivoLinks || []).length > 0;
+  if (mov.saldoErp == null || !tieneVinculos) return null;
   const bankAmount = mov.deposito ?? mov.retiro ?? 0;
   return bankAmount - mov.saldoErp;
 }
@@ -46,7 +48,10 @@ const ERP_DIFERENCIA_AGG_EXPR = {
   $cond: [
     { $and: [
       { $ne: ['$saldoErp', null] },
-      { $gt: [{ $size: { $ifNull: ['$erpLinks', []] } }, 0] },
+      { $or: [
+        { $gt: [{ $size: { $ifNull: ['$erpLinks', []] } }, 0] },
+        { $gt: [{ $size: { $ifNull: ['$fichaEfectivoLinks', []] } }, 0] },
+      ] },
     ] },
     { $subtract: [
       { $ifNull: ['$deposito', { $ifNull: ['$retiro', 0] }] },

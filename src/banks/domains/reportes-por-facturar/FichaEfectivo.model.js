@@ -109,6 +109,8 @@ const detalleSchema = new mongoose.Schema({
   // Venta agregada: por qué se agregó (2026-12-17).
   motivoAgregar:         String,
   conceptoOriginal:      String,
+  // Venta retirada: el renglón de "Recibí efectivo" que tenía, por si regresa a su ficha (2026-12-28).
+  recibiOriginal:        String,
   ventaQuitadaId:        String,
   // 2026-12-22 (permiso mover): venta movida de categoría — de cuál, por qué, quién y cuándo.
   conceptoMovidoDe:      String,

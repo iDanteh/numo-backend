@@ -1543,6 +1543,13 @@ async function aplicarAjustesACalculo({ rfc, ficha, ajustes = null }) {
 
 // Renglones de "Recibí efectivo" que se ajustan al retirar una venta (el mostrador sale de las globales).
 const RECIBI_AJUSTABLE = new Set(['recibidoCobranza', 'recibidoOtrasSucursales', 'contadoFacturadoEfectivo']);
+/**
+ * ¿La ficha ya cuenta este cobro en "Recibí efectivo"? (2026-12-28, N0-261201447 / CCE-261200149: cobrado el
+ * 21-dic en CEDIS sin factura, facturado el 24 y movido a la ficha del 21): agregarla ahí no lo suma otra vez.
+ */
+const _yaRecibido = (detalle, r) => !!r.cobro && detalle.some(d => d.recibi && d.concepto !== 'ventaAgregada' && d.cobro === r.cobro && (d.remision ?? '') === (r.remision ?? ''));
+/** Cobrado un día anterior y facturado hoy: está en "Cobrado en días anteriores, facturado hoy" (recibidoDiasAnteriores). */
+const _deDiasAnteriores = d => !!d.cobradoEl && !d.saldoFavorDe && d.concepto !== 'ventaAgregada';
 // Categorías entre las que se puede mover una venta (2026-12-22): los renglones que suman, menos las agregadas.
 const CATEGORIAS_MOVIBLES = ENTRADAS.filter(k => k !== 'ventaAgregada');
 const _claveMovida = d => [d.serie, d.dia, d.remision ?? '', d.cobro ?? ''].join('|');
@@ -1624,6 +1631,7 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
       d.recibiOriginal = d.recibi;
       delete d.recibi;
     }
+    if (_deDiasAnteriores(d) && fila.recibidoDiasAnteriores != null) fila.recibidoDiasAnteriores = _r2(fila.recibidoDiasAnteriores - (Number(d.importe) || 0));
     d.conceptoOriginal = d.concepto;
     d.concepto = 'ventaQuitada';
     d.motivo = nueva ? motivoNuevo : motivoDe.get(k);
@@ -1651,12 +1659,12 @@ async function _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes 
     fila.totalEntregar = _r2(fila.totalEntregar + r.importe);
     // Lo agregado sí se recibió con esta ficha (2026-12-21): en "Recibí efectivo" va en Cobranza
     // (cobro de otra sucursal → Sucursales).
-    const recibi = r.concepto === 'cobroOtraSucursal' ? 'recibidoOtrasSucursales' : 'recibidoCobranza';
-    fila[recibi] = _r2((fila[recibi] || 0) + r.importe);
+    const recibi = _yaRecibido(detalle, r) ? null : r.concepto === 'cobroOtraSucursal' ? 'recibidoOtrasSucursales' : 'recibidoCobranza';
+    if (recibi) fila[recibi] = _r2((fila[recibi] || 0) + r.importe);
     detalle.push({
-      recibi,
+      ...(recibi ? { recibi } : {}),
       dia: fila.dia, serie: fila.serie, concepto: 'ventaAgregada', remision: r.remision, factura: r.factura, cobro: r.cobro,
-      cliente: r.cliente, fecha: r.fecha, importe: r.importe, facturado: r.importe, cobradoEl: r.dia, motivo: r.motivo,
+      cliente: r.cliente, fecha: r.fecha, importe: r.importe, facturado: r.importe, cobradoEl: r.cobradoEl ?? r.dia, motivo: r.motivo,
       motivoAgregar: ajustes?.motivoAgregar || r.agregadaMotivo || null,
       ventaQuitadaId: String(r._id),
     });
@@ -1730,4 +1738,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { _vigentesPorUuid, _diaFactura, _pendienteFacturar, _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { _vigentesPorUuid, _diaFactura, _pendienteFacturar, _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, _ordenarDetalle, _yaRecibido, _deDiasAnteriores, RECIBI_AJUSTABLE, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

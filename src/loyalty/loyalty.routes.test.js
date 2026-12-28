@@ -7,8 +7,12 @@
 // permisos exigida por specs/loyalty-permissions/spec.md — cada uno de los 7
 // `loyalty:*` debe gatear SOLO su propia acción.
 jest.mock('../shared/middleware/auth', () => ({
+  // 'x-test-user-extra' (2026-12-28): header opcional con JSON para simular campos reales de
+  // auth.js que este mock no setea por defecto (ej. ajustesVisiblesIds/todosLosAjustes) — mezcla
+  // encima del req.user de siempre, así los tests existentes (que no lo mandan) no cambian.
   authenticate: (req, _res, next) => {
-    req.user = { _id: 'user-test', dbId: '1', nombre: 'Tester', role: 'test-role', extraPermissions: [] };
+    const extra = JSON.parse(req.headers['x-test-user-extra'] || '{}');
+    req.user = { _id: 'user-test', dbId: '1', nombre: 'Tester', role: 'test-role', extraPermissions: [], ...extra };
     next();
   },
   permit: (...perms) => (req, res, next) => {
@@ -19,6 +23,19 @@ jest.mock('../shared/middleware/auth', () => ({
     }
     next();
   },
+}));
+
+jest.mock('../shared/services/rbac-store', () => ({
+  // Default: rol sin ajustes configurados (2026-12-29) — ve nada por su cuenta, mismo default que
+  // un rol real recién creado. Cada test de "visibilidad por rol" lo sobreescribe con mockResolvedValue.
+  getAjustesVisibles: jest.fn().mockResolvedValue({ ids: [], todos: false }),
+  // GET /cards?exportar=true (2026-12-29, separación de responsabilidades) exige loyalty:reportes
+  // además de loyalty:read, chequeado EN EL HANDLER (no vía permit(), que no puede condicionar en
+  // un query param) — el resto de este archivo usa permit()/authenticate mockeados arriba, que
+  // ignoran rbacStore por completo; esta ÚNICA ruta llama al rbacStore real, así que necesita su
+  // propio mock. Default `true` para no romper los demás tests de /cards que no exportan ni les
+  // importa este gate; los 2 tests específicos de abajo lo sobreescriben.
+  hasPermission: jest.fn().mockResolvedValue(true),
 }));
 
 jest.mock('./domains/cards/loyalty-card.service', () => ({
@@ -87,15 +104,20 @@ jest.mock('./domains/config/loyalty-config.service', () => ({
 jest.mock('./domains/security/loyalty-security-event.service', () => ({
   listarEventosSeguridad: jest.fn(),
 }));
+jest.mock('./domains/ledger/loyalty-kore-congelamiento-auditoria.service', () => ({
+  listarAuditoriaCongelamientoKore: jest.fn(),
+}));
 
 const express = require('express');
 const request = require('supertest');
 const router = require('./loyalty.routes');
+const rbacStore = require('../shared/services/rbac-store');
 const cardService = require('./domains/cards/loyalty-card.service');
 const cardAuditService = require('./domains/cards/loyalty-card-audit.service');
 const ledgerService = require('./domains/ledger/loyalty-ledger.service');
 const configService = require('./domains/config/loyalty-config.service');
 const securityEventService = require('./domains/security/loyalty-security-event.service');
+const congelamientoAuditoriaService = require('./domains/ledger/loyalty-kore-congelamiento-auditoria.service');
 const { PERMISSIONS } = require('../shared/config/rbac');
 
 function perms(...list) {
@@ -105,6 +127,10 @@ function perms(...list) {
 let app;
 beforeEach(() => {
   jest.clearAllMocks();
+  // jest.clearAllMocks() NO resetea la implementación (solo historial de llamadas) — si un test
+  // deja hasPermission en `false` (ver 'rechaza con solo loyalty:read'), ese valor sobreviviría a
+  // los tests siguientes sin este reset explícito acá.
+  rbacStore.hasPermission.mockResolvedValue(true);
   // Default sano para la matriz de permisos genérica de abajo — a diferencia del resto de rutas
   // mockeadas (que solo hacen res.json(await ...), inofensivo con undefined), GET /cards/:id/foto
   // desestructura { data, mimetype } del resultado.
@@ -131,10 +157,11 @@ describe('matriz de permisos — independencia (specs/loyalty-permissions)', () 
     { metodo: 'patch', ruta: '/cards/1/marcar-revisada',  permiso: PERMISSIONS.LOYALTY_TARJETAS_EDITAR },
     { metodo: 'post',  ruta: '/cards',                     permiso: PERMISSIONS.LOYALTY_TARJETAS_CREAR, body: { telefono: '5512345678', nombre: 'Ana' } },
     { metodo: 'get',   ruta: '/cards/1',                   permiso: PERMISSIONS.LOYALTY_READ },
-    { metodo: 'get',   ruta: '/cards/1/movimientos',       permiso: PERMISSIONS.LOYALTY_READ },
+    { metodo: 'get',   ruta: '/cards/1/movimientos',       permiso: PERMISSIONS.LOYALTY_MOVIMIENTOS_VER },
     { metodo: 'get',   ruta: '/cards/1/niveles',           permiso: PERMISSIONS.LOYALTY_READ },
     { metodo: 'get',   ruta: '/cards/1/historial',         permiso: PERMISSIONS.LOYALTY_READ },
-    { metodo: 'get',   ruta: '/ledger/export',             permiso: PERMISSIONS.LOYALTY_READ },
+    { metodo: 'get',   ruta: '/ledger/export',             permiso: PERMISSIONS.LOYALTY_REPORTES },
+    { metodo: 'get',   ruta: '/reportes/movimientos-por-centro', permiso: PERMISSIONS.LOYALTY_REPORTES_POR_CENTRO },
     { metodo: 'patch', ruta: '/cards/1',                   permiso: PERMISSIONS.LOYALTY_TARJETAS_EDITAR, body: { nombre: 'Ana' } },
     { metodo: 'post',  ruta: '/cards/1/nip',                permiso: PERMISSIONS.LOYALTY_TARJETAS_EDITAR },
     { metodo: 'get',   ruta: '/cards/1/foto',               permiso: PERMISSIONS.LOYALTY_READ },
@@ -180,6 +207,7 @@ describe('matriz de permisos — independencia (specs/loyalty-permissions)', () 
     { metodo: 'post',  ruta: '/config/niveles-kore/sync',      permiso: PERMISSIONS.LOYALTY_CONFIG },
     { metodo: 'patch', ruta: '/config/niveles-kore/1',         permiso: PERMISSIONS.LOYALTY_CONFIG, body: { esInicial: true } },
     { metodo: 'get',   ruta: '/auditoria/eventos-seguridad',   permiso: PERMISSIONS.LOYALTY_AUDITORIA },
+    { metodo: 'get',   ruta: '/auditoria/congelamiento-kore',  permiso: PERMISSIONS.LOYALTY_AUDITORIA },
   ];
 
   const TODOS = Object.values(PERMISSIONS).filter((p) => p.startsWith('loyalty:'));
@@ -268,7 +296,7 @@ describe('wiring hacia los servicios (happy path)', () => {
 
   test('GET /cards/:id/movimientos llama a listarMovimientos con el id', async () => {
     ledgerService.listarMovimientos.mockResolvedValue({ movimientos: [] });
-    const res = await request(app).get('/cards/42/movimientos').set(perms(PERMISSIONS.LOYALTY_READ));
+    const res = await request(app).get('/cards/42/movimientos').set(perms(PERMISSIONS.LOYALTY_MOVIMIENTOS_VER));
     expect(res.status).toBe(200);
     expect(ledgerService.listarMovimientos).toHaveBeenCalledWith('42', expect.any(Object));
   });
@@ -287,7 +315,7 @@ describe('wiring hacia los servicios (happy path)', () => {
     const res = await request(app).get(
       '/ledger/export?fechaInicio=2026-10-01&fechaFin=2026-10-29&tipo=ACUMULACION,CANJE'
       + '&nivelAplicado=Oro&origen=kore&reasonId=7&usuarioNombre=Ana&puntosMin=-50&puntosMax=100',
-    ).set(perms(PERMISSIONS.LOYALTY_READ));
+    ).set(perms(PERMISSIONS.LOYALTY_REPORTES));
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ movimientos: [{ id: 1 }, { id: 2 }] });
@@ -303,12 +331,43 @@ describe('wiring hacia los servicios (happy path)', () => {
     ledgerService.listarMovimientosGlobal.mockResolvedValue([]);
 
     const res = await request(app).get('/ledger/export?telefono=5551234567')
-      .set(perms(PERMISSIONS.LOYALTY_READ));
+      .set(perms(PERMISSIONS.LOYALTY_REPORTES));
 
     expect(res.status).toBe(200);
     expect(ledgerService.listarMovimientosGlobal).toHaveBeenCalledWith(
       expect.objectContaining({ telefono: '5551234567' }),
     );
+  });
+
+  test('GET /ledger/export nunca manda centroCostoId al servicio (exclusivo de /reportes/movimientos-por-centro)', async () => {
+    ledgerService.listarMovimientosGlobal.mockResolvedValue([]);
+
+    await request(app).get('/ledger/export?centroCostoId=5').set(perms(PERMISSIONS.LOYALTY_REPORTES));
+
+    const llamada = ledgerService.listarMovimientosGlobal.mock.calls[0][0];
+    expect(llamada).not.toHaveProperty('centroCostoId');
+  });
+
+  // Reporte "Movimientos por centro" (2026-11-20, mejorado 2026-12-29) — ruta y permiso PROPIOS,
+  // separados de /ledger/export (separación de responsabilidades, pedido explícito del usuario).
+  describe('GET /reportes/movimientos-por-centro', () => {
+    test('pasa los mismos filtros + centroCostoId a listarMovimientosGlobal', async () => {
+      ledgerService.listarMovimientosGlobal.mockResolvedValue([]);
+
+      const res = await request(app).get('/reportes/movimientos-por-centro?centroCostoId=5&fechaInicio=2026-10-01')
+        .set(perms(PERMISSIONS.LOYALTY_REPORTES_POR_CENTRO));
+
+      expect(res.status).toBe(200);
+      expect(ledgerService.listarMovimientosGlobal).toHaveBeenCalledWith(
+        expect.objectContaining({ centroCostoId: '5', fechaInicio: '2026-10-01' }),
+      );
+    });
+
+    test('loyalty:reportes (el general) NO alcanza para esta ruta', async () => {
+      const res = await request(app).get('/reportes/movimientos-por-centro')
+        .set(perms(PERMISSIONS.LOYALTY_REPORTES));
+      expect(res.status).toBe(403);
+    });
   });
 
   // Reporte "Tarjetas" (2026-10-29).
@@ -317,12 +376,28 @@ describe('wiring hacia los servicios (happy path)', () => {
 
     const res = await request(app).get(
       '/cards?exportar=true&fechaAltaInicio=2026-10-01&fechaAltaFin=2026-10-29&revisionPendiente=true',
-    ).set(perms(PERMISSIONS.LOYALTY_READ));
+    ).set(perms(PERMISSIONS.LOYALTY_READ, PERMISSIONS.LOYALTY_REPORTES));
 
     expect(res.status).toBe(200);
     expect(cardService.listar).toHaveBeenCalledWith(expect.objectContaining({
       exportar: true, fechaAltaInicio: '2026-10-01', fechaAltaFin: '2026-10-29', revisionPendiente: true,
     }));
+  });
+
+  // Separación de responsabilidades (2026-12-29, pedido explícito del usuario): exportar=true
+  // (reportes "Tarjetas"/"Saldos totales"/"Clientes con saldo 0") exige loyalty:reportes ADEMÁS de
+  // loyalty:read — un simple listado SIGUE solo necesitando loyalty:read.
+  test('GET /cards?exportar=true rechaza con solo loyalty:read (sin loyalty:reportes)', async () => {
+    rbacStore.hasPermission.mockResolvedValue(false);
+    const res = await request(app).get('/cards?exportar=true').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(res.status).toBe(403);
+    expect(cardService.listar).not.toHaveBeenCalled();
+  });
+
+  test('GET /cards sin exportar: solo loyalty:read alcanza (no exige loyalty:reportes)', async () => {
+    cardService.listar.mockResolvedValue({ total: 0, cards: [] });
+    const res = await request(app).get('/cards').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(res.status).toBe(200);
   });
 
   test('GET /cards con revisionPendiente=false pasa false explícito (no undefined)', async () => {
@@ -621,6 +696,73 @@ describe('wiring hacia los servicios (happy path)', () => {
     expect(configService.listarReasons).toHaveBeenCalledWith({ soloActivos: true, categoria: 'bonificacion' });
   });
 
+  // Visibilidad restringida por ROL + PERSONA (2026-12-28/29, ver User.js/Role.js) — SOLO cuando el
+  // caller manda `soloVisibles=true` (el selector de "Registrar ajuste" en movimiento-modal). El
+  // catálogo de administración (Configuración de Tuberos) y las lecturas de historial/reportes
+  // NUNCA lo mandan y deben seguir viendo el catálogo completo aunque el usuario esté restringido.
+  // Default false/[] en ambos niveles (2026-12-29, pedido explícito del usuario): sin configurar
+  // nada, no ve NINGÚN ajuste — al revés de como arrancó el 2026-12-28.
+  describe('GET /reasons — visibilidad restringida por rol + persona (solo con soloVisibles=true)', () => {
+    const REASONS = [{ id: 1, nombre: 'Corrección', categoria: 'ajuste' }, { id: 2, nombre: 'Bono', categoria: 'bonificacion' }, { id: 3, nombre: 'Comisión por mora', categoria: 'ajuste' }];
+
+    afterEach(() => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [], todos: false });
+    });
+
+    test('sin soloVisibles (ej. catálogo de administración o historial): ve todo aunque el usuario esté restringido', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [1] }));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('sin rol configurado y sin dato de usuario (default de los demás tests): no ve NINGÚN ajuste', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual([]);
+    });
+
+    test('rol con todosLosAjustes:true (ej. "contabilidad"): ve todo sin importar lo del usuario', async () => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [], todos: true });
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('rol con ajustesVisiblesIds:[1] (ej. "cobranza"), usuario sin extra: ve solo los del rol', async () => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [1], todos: false });
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true').set(perms(PERMISSIONS.LOYALTY_READ));
+      expect(res.body).toEqual([REASONS[0]]);
+    });
+
+    test('rol con ajustesVisiblesIds:[1] + usuario con ajustesVisiblesIds:[3] extra: ve la UNIÓN (aditivo, nunca revoca)', async () => {
+      rbacStore.getAjustesVisibles.mockResolvedValue({ ids: [1], todos: false });
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [3] }));
+      expect(res.body).toEqual([REASONS[0], REASONS[2]]);
+    });
+
+    test('rol sin nada pero usuario con todosLosAjustes:true: ve todo (el usuario también amplía, nunca restringe por debajo del rol)', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=ajuste&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: true, ajustesVisiblesIds: [] }));
+      expect(res.body).toEqual(REASONS);
+    });
+
+    test('soloVisibles=true + categoria=bonificacion: sin columna propia todavía, no filtra (pasa todo)', async () => {
+      configService.listarReasons.mockResolvedValue(REASONS);
+      const res = await request(app).get('/reasons?categoria=bonificacion&soloVisibles=true')
+        .set(perms(PERMISSIONS.LOYALTY_READ))
+        .set('x-test-user-extra', JSON.stringify({ todosLosAjustes: false, ajustesVisiblesIds: [1] }));
+      expect(res.body).toEqual(REASONS);
+    });
+  });
+
   test('GET /config/conceptos-kore llama a listarConceptosKore con soloActivos', async () => {
     configService.listarConceptosKore.mockResolvedValue([]);
     const res = await request(app).get('/config/conceptos-kore?soloActivos=true')
@@ -848,6 +990,54 @@ describe('GET /auditoria/eventos-seguridad (2026-11-13, pedido explícito del us
     expect(res.body).toEqual({ total: 2, eventos: [{ id: 1 }, { id: 2 }] });
     expect(securityEventService.listarEventosSeguridad).toHaveBeenCalledWith(expect.objectContaining({
       telefono: '5512345678', tipo: 'solicitud_codigo_canje', resultado: 'fallo', limit: '10',
+    }));
+  });
+});
+
+describe('GET /auditoria/congelamiento-kore (2026-12-22, Opción C de la investigación cerrada con el usuario)', () => {
+  test('exige loyalty:auditoria, no loyalty:config ni loyalty:read', async () => {
+    congelamientoAuditoriaService.listarAuditoriaCongelamientoKore.mockResolvedValue({ total: 0, eventos: [] });
+
+    const sinPermiso = await request(app).get('/auditoria/congelamiento-kore').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(sinPermiso.status).toBe(403);
+
+    const conConfigNoAlcanza = await request(app).get('/auditoria/congelamiento-kore').set(perms(PERMISSIONS.LOYALTY_CONFIG));
+    expect(conConfigNoAlcanza.status).toBe(403);
+
+    const res = await request(app).get('/auditoria/congelamiento-kore').set(perms(PERMISSIONS.LOYALTY_AUDITORIA));
+    expect(res.status).toBe(200);
+  });
+
+  test('pasa los filtros de querystring tal cual al service', async () => {
+    congelamientoAuditoriaService.listarAuditoriaCongelamientoKore.mockResolvedValue({
+      total: 2,
+      eventos: [{ tipoEvento: 'desactivacion_tarjeta' }, { tipoEvento: 'cancelacion_puntos' }],
+    });
+
+    const res = await request(app).get('/auditoria/congelamiento-kore')
+      .query({ desde: '2026-12-01', hasta: '2026-12-22', limit: '10', offset: '0' })
+      .set(perms(PERMISSIONS.LOYALTY_AUDITORIA));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      total: 2,
+      eventos: [{ tipoEvento: 'desactivacion_tarjeta' }, { tipoEvento: 'cancelacion_puntos' }],
+    });
+    expect(congelamientoAuditoriaService.listarAuditoriaCongelamientoKore).toHaveBeenCalledWith(expect.objectContaining({
+      desde: '2026-12-01', hasta: '2026-12-22', limit: '10', offset: '0',
+    }));
+  });
+
+  // 2026-12-22, pedido explícito del usuario: buscador por teléfono/nombre en esta pestaña.
+  test('pasa `search` al service tal cual', async () => {
+    congelamientoAuditoriaService.listarAuditoriaCongelamientoKore.mockResolvedValue({ total: 0, eventos: [] });
+
+    await request(app).get('/auditoria/congelamiento-kore')
+      .query({ search: '9511771923' })
+      .set(perms(PERMISSIONS.LOYALTY_AUDITORIA));
+
+    expect(congelamientoAuditoriaService.listarAuditoriaCongelamientoKore).toHaveBeenCalledWith(expect.objectContaining({
+      search: '9511771923',
     }));
   });
 });

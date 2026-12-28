@@ -468,6 +468,77 @@ async function listarCorridas({ banco, year, month }) {
  *   cxcs:Array<{erpId:string, serie:?string, folioExterno:?string, folioFiscal:?string,
  *   polizas:Array<{polizaId:number, polizaNumero:number, folioContpaq:?number}>}>}>}>}>}
  */
+// Lista plana de CxC deduplicados por Serie-Folio (misma clave que arma
+// internamente poliza-busqueda-por-cxc.repository.js) — Fase B se consulta UNA
+// sola vez para todos los movimientos recibidos, nunca una vez por
+// movimiento/línea. Extraído de obtenerCruceConPolizas() (sin cambio de
+// comportamiento) para reusarlo también en obtenerCruceSinEstadoCuenta().
+async function _armarPolizasPorSerieFolio(movimientos) {
+  const cxcsPorSerieFolio = new Map();
+  for (const mov of movimientos) {
+    for (const link of mov.erpLinks || []) {
+      const serieFolio = construirSerieFolio(link);
+      if (serieFolio && !cxcsPorSerieFolio.has(serieFolio)) {
+        cxcsPorSerieFolio.set(serieFolio, { serie: link.serie ?? null, folioExterno: link.folioExterno ?? null });
+      }
+    }
+  }
+  return cxcsPorSerieFolio.size
+    ? buscarPolizaPorCxcs([...cxcsPorSerieFolio.values()])
+    : new Map();
+}
+
+// Arma un `MovimientoConCxcs` (cxcs+pólizas cruzadas contra Fase B, ficha,
+// fichaEfectivoLinks, justificación manual) a partir de un BankMovement YA
+// TRAÍDO. Extraído de obtenerCruceConPolizas() (sin cambio de comportamiento)
+// para reusarlo también en obtenerCruceSinEstadoCuenta(). `mov` puede ser
+// `undefined` (línea sin match real, caso ya existente de
+// obtenerCruceConPolizas()) -- todos los campos caen a su default.
+function _construirMovimientoConCxcs(mov, movId, polizasPorSerieFolio) {
+  const cxcs = (mov?.erpLinks || []).map((link) => {
+    const serieFolio = construirSerieFolio(link);
+    return {
+      // Pedido explícito del usuario (2026-12-22, "vincular/desvincular CxC desde
+      // Conciliación Manual"): sin esto, el frontend no tiene con qué llamar a
+      // removeErpId(movementId, erpId) -- antes esta proyección era deliberadamente
+      // de solo lectura y nunca necesitó exponer el id real de la CxC.
+      erpId: link.erpId ?? null,
+      serie: link.serie ?? null,
+      folioExterno: link.folioExterno ?? null,
+      folioFiscal: link.folioFiscal ?? null,
+      polizas: serieFolio ? (polizasPorSerieFolio.get(serieFolio) ?? []) : [],
+    };
+  });
+  return {
+    movementId: String(movId),
+    folioNumo: mov?.folio ?? null,
+    // Identificado por ficha física (BankMovement.model.js#ficha) en vez de CxC --
+    // sin esto, la UI no podía distinguir "sin CxC vinculadas" de "identificado,
+    // pero con ficha" (ver conciliacion-matching.pure.js, misma noción de ficha).
+    ficha: mov?.ficha ?? null,
+    // Identificado por Ficha de efectivo (fichaEfectivoLinks[], "Fichas de efectivo ↔
+    // Depósito en efectivo") -- mismo motivo que `ficha` arriba: sin esto la UI
+    // mostraba "Sin CxC vinculadas" para movimientos que SÍ estaban identificados,
+    // solo que por esta vía en vez de ficha legacy o CxC (caso real 2026-12-22,
+    // Ref. 301314).
+    fichaEfectivoLinks: (mov?.fichaEfectivoLinks || []).map((l) => ({
+      // Mismo motivo que `erpId` en cxcs arriba: hace falta para
+      // removeFichaEfectivoId(movementId, fichaEfectivoId) desde el modal simplificado.
+      fichaEfectivoId: l.fichaEfectivoId ? String(l.fichaEfectivoId) : null,
+      folio: l.folio ?? null, anio: l.anio ?? null, sucursal: l.sucursal ?? null, importe: l.importe ?? null,
+    })),
+    saldoErp: mov?.saldoErp ?? null,
+    // Nota de auditoría para un retiro ya 'conciliado' sin CxC/ficha que lo respalde
+    // (pedido explícito del usuario, 2026-12-22) -- ver BankMovement.model.js y
+    // bank.service.js#setJustificacionManual. Puramente informativa: no afecta
+    // `resultado` ni el clasificador puro.
+    justificacionManual: mov?.justificacionManual ?? null,
+    justificacionManualNombre: mov?.justificacionManualNombre ?? null,
+    justificacionManualAt: mov?.justificacionManualAt ?? null,
+    cxcs,
+  };
+}
+
 async function obtenerCruceConPolizas(runId) {
   const run = await obtenerCorrida(runId);
   const lineas = run.lineas || [];
@@ -485,68 +556,12 @@ async function obtenerCruceConPolizas(runId) {
     : [];
   const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
 
-  // Lista plana de CxC deduplicados por Serie-Folio (misma clave que arma
-  // internamente poliza-busqueda-por-cxc.repository.js) — Fase B se consulta UNA
-  // sola vez para toda la corrida, nunca una vez por movimiento/línea.
-  const cxcsPorSerieFolio = new Map();
-  for (const mov of movimientos) {
-    for (const link of mov.erpLinks || []) {
-      const serieFolio = construirSerieFolio(link);
-      if (serieFolio && !cxcsPorSerieFolio.has(serieFolio)) {
-        cxcsPorSerieFolio.set(serieFolio, { serie: link.serie ?? null, folioExterno: link.folioExterno ?? null });
-      }
-    }
-  }
-  const polizasPorSerieFolio = cxcsPorSerieFolio.size
-    ? await buscarPolizaPorCxcs([...cxcsPorSerieFolio.values()])
-    : new Map();
+  const polizasPorSerieFolio = await _armarPolizasPorSerieFolio(movimientos);
 
   const lineasConCruce = lineas.map((linea) => {
-    const movimientos = (linea.movementIds || []).map((movId) => {
-      const mov = movimientoPorId.get(String(movId));
-      const cxcs = (mov?.erpLinks || []).map((link) => {
-        const serieFolio = construirSerieFolio(link);
-        return {
-          // Pedido explícito del usuario (2026-12-22, "vincular/desvincular CxC desde
-          // Conciliación Manual"): sin esto, el frontend no tiene con qué llamar a
-          // removeErpId(movementId, erpId) -- antes esta proyección era deliberadamente
-          // de solo lectura y nunca necesitó exponer el id real de la CxC.
-          erpId: link.erpId ?? null,
-          serie: link.serie ?? null,
-          folioExterno: link.folioExterno ?? null,
-          folioFiscal: link.folioFiscal ?? null,
-          polizas: serieFolio ? (polizasPorSerieFolio.get(serieFolio) ?? []) : [],
-        };
-      });
-      return {
-        movementId: String(movId),
-        folioNumo: mov?.folio ?? null,
-        // Identificado por ficha física (BankMovement.model.js#ficha) en vez de CxC --
-        // sin esto, la UI no podía distinguir "sin CxC vinculadas" de "identificado,
-        // pero con ficha" (ver conciliacion-matching.pure.js, misma noción de ficha).
-        ficha: mov?.ficha ?? null,
-        // Identificado por Ficha de efectivo (fichaEfectivoLinks[], "Fichas de efectivo ↔
-        // Depósito en efectivo") -- mismo motivo que `ficha` arriba: sin esto la UI
-        // mostraba "Sin CxC vinculadas" para movimientos que SÍ estaban identificados,
-        // solo que por esta vía en vez de ficha legacy o CxC (caso real 2026-12-22,
-        // Ref. 301314).
-        fichaEfectivoLinks: (mov?.fichaEfectivoLinks || []).map((l) => ({
-          // Mismo motivo que `erpId` en cxcs arriba: hace falta para
-          // removeFichaEfectivoId(movementId, fichaEfectivoId) desde el modal simplificado.
-          fichaEfectivoId: l.fichaEfectivoId ? String(l.fichaEfectivoId) : null,
-          folio: l.folio ?? null, anio: l.anio ?? null, sucursal: l.sucursal ?? null, importe: l.importe ?? null,
-        })),
-        saldoErp: mov?.saldoErp ?? null,
-        // Nota de auditoría para un retiro ya 'conciliado' sin CxC/ficha que lo respalde
-        // (pedido explícito del usuario, 2026-12-22) -- ver BankMovement.model.js y
-        // bank.service.js#setJustificacionManual. Puramente informativa: no afecta
-        // `resultado` ni el clasificador puro.
-        justificacionManual: mov?.justificacionManual ?? null,
-        justificacionManualNombre: mov?.justificacionManualNombre ?? null,
-        justificacionManualAt: mov?.justificacionManualAt ?? null,
-        cxcs,
-      };
-    });
+    const movimientos = (linea.movementIds || []).map((movId) => _construirMovimientoConCxcs(
+      movimientoPorId.get(String(movId)), movId, polizasPorSerieFolio,
+    ));
 
     // Downgrade presentacional 'conciliado' -> 'registrado' (pedido explícito del
     // usuario, NO un bug): el snapshot persistido de _clasificarCandidato
@@ -583,6 +598,94 @@ async function obtenerCruceConPolizas(runId) {
     year: run.year,
     month: run.month,
     lineas: lineasConCruce,
+  };
+}
+
+// ── obtenerCruceSinEstadoCuenta ──────────────────────────────────────────────
+
+/**
+ * Proyección de SOLO LECTURA, EN VIVO, de "Conciliación Manual" para un banco+mes
+ * que TODAVÍA no tiene estado de cuenta real cargado. A diferencia de
+ * obtenerCruceConPolizas(), NO lee `ConciliacionRealRun` -- sin estado de cuenta
+ * no hay línea bancaria contra la cual correr Capa A, así que no hay corrida que
+ * leer. No persiste nada: se recalcula en cada llamada, siempre refleja el
+ * estado actual de Numo (decisión de diseño "Opción B", sesión 2026-12-24 --
+ * cero cambios de schema/índices de ConciliacionRealRun, que ya es la pieza más
+ * blindada del módulo).
+ *
+ * Clasifica cada BankMovement del mes directo por Capa B
+ * (_clasificarCandidato(), conciliacion-matching.pure.js -- ya opera 100% sobre
+ * datos propios de Numo, sin mirar el estado de cuenta) y aplica un cap
+ * INCONDICIONAL 'conciliado' -> 'registrado' (regla de negocio confirmada por el
+ * usuario): sin verificar contra el banco real, NINGÚN movimiento puede
+ * declararse 'conciliado' todavía. A diferencia del downgrade presentacional de
+ * obtenerCruceConPolizas() (condicional a si falta la póliza CONTPAQ), este cap
+ * es SIEMPRE -- incluyendo el camino de retiros, que _clasificarCandidato()
+ * declara 'conciliado' sin mirar ERP en absoluto (ver su comentario de
+ * cabecera: "conciliado únicamente por Capa A"). Cuando más adelante se cargue
+ * el estado de cuenta real (correrConciliacion(), sin tocar) y el movimiento
+ * empate contra el banco, recién ahí puede pasar a 'conciliado' de verdad.
+ *
+ * `runId` viaja `null` en la respuesta -- mismo contrato de forma que
+ * obtenerCruceConPolizas() (el frontend distingue el modo por este campo).
+ *
+ * @param {string} banco
+ * @param {number|string} year
+ * @param {number|string} month - 1-12
+ * @param {string|null} [rolActual] - mismo criterio que correrConciliacion: si
+ *   viene, excluye de los candidatos los BankMovement ocultos-por-regla para
+ *   ese rol.
+ * @returns {Promise<{runId:null, banco:string, year:number, month:number, lineas:Array}>}
+ */
+async function obtenerCruceSinEstadoCuenta(banco, year, month, rolActual = null) {
+  if (!banco) throw new BadRequestError('banco es requerido');
+  const y = parseInt(year, 10);
+  const m = parseInt(month, 10);
+  if (!y || !m || m < 1 || m > 12) throw new BadRequestError('year y month (1-12) son requeridos');
+
+  // Rango EXACTO del mes -- a diferencia de correrConciliacion(), acá no hace
+  // falta la ventana ampliada de ±7 días: esa ventana solo existe para que Capa A
+  // pueda matchear una línea del estado de cuenta contra un BankMovement de un
+  // mes calendario distinto (cross-date). Sin estado de cuenta no hay Capa A.
+  const rangoMes = _rangoAnioMesMexico(y, m);
+
+  // Mismo filtro base de candidatos que correrConciliacion() (oculto/ocultoRoles),
+  // CRITICAL de riesgo ya documentado para ese flujo: esta proyección en vivo
+  // nunca debe mostrar a un rol movimientos ocultos-por-regla para ese rol.
+  const candidatoFilter = { banco, isActive: true, fecha: rangoMes, oculto: { $ne: true } };
+  if (rolActual) candidatoFilter.ocultoRoles = { $ne: rolActual };
+
+  const movimientos = await BankMovement.find(
+    candidatoFilter,
+    'fecha concepto deposito retiro status erpLinks folio ficha fichaEfectivoLinks saldoErp'
+      + ' justificacionManual justificacionManualNombre justificacionManualAt',
+  ).sort({ fecha: 1, _id: 1 }).lean();
+
+  const polizasPorSerieFolio = await _armarPolizasPorSerieFolio(movimientos);
+
+  const lineas = movimientos.map((mov, idx) => {
+    const movimientoConCxcs = _construirMovimientoConCxcs(mov, mov._id, polizasPorSerieFolio);
+    const { resultado: resultadoBase, diferencia } = _clasificarCandidato(mov);
+    const resultado = resultadoBase === 'conciliado' ? 'registrado' : resultadoBase;
+
+    return {
+      idx,
+      resultado,
+      fecha: mov.fecha ?? null,
+      concepto: mov.concepto ?? null,
+      deposito: mov.deposito ?? null,
+      retiro: mov.retiro ?? null,
+      diferencia,
+      movimientos: [movimientoConCxcs],
+    };
+  });
+
+  return {
+    runId: null,
+    banco,
+    year: y,
+    month: m,
+    lineas,
   };
 }
 
@@ -892,6 +995,7 @@ module.exports = {
   revertirCorrida,
   exportarNoConciliados,
   obtenerCruceConPolizas,
+  obtenerCruceSinEstadoCuenta,
   // Exportado para los tests del clasificador (RED, Fase 4.1) — función pura, sin I/O.
   _clasificarCandidato,
 };

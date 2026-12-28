@@ -1382,6 +1382,32 @@ router.get('/conciliacion-real/corridas',
   }),
 );
 
+// GET /api/banks/conciliacion-real/cruce-sin-estado-cuenta?banco=&year=&month=  —
+// Conciliación Manual SIN estado de cuenta cargado (decisión de sesión 2026-12-24,
+// "Opción B"): proyección de solo lectura, EN VIVO, sobre los BankMovement del
+// banco+mes, sin pasar por ConciliacionRealRun -- no hay corrida: sin el extracto
+// bancario real no hay Capa A posible. Mismo permiso que el resto de "Conciliación
+// contra el estado de cuenta real", es otra vista de lectura del mismo dominio.
+// Ruta FIJA antes de '/conciliacion-real/corridas/:runId' más abajo a propósito
+// (si fuera después, Express no la confundiría de todos modos por el segmento
+// distinto, pero se agrupa junto a /corridas por legibilidad, mismo criterio que
+// el resto de este bloque).
+router.get('/conciliacion-real/cruce-sin-estado-cuenta',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const banco = req.query.banco !== undefined ? String(req.query.banco) : undefined;
+    const year = req.query.year !== undefined ? String(req.query.year) : undefined;
+    const month = req.query.month !== undefined ? String(req.query.month) : undefined;
+    // CRITICAL de riesgo (mismo criterio que POST /conciliacion-real/correr, más
+    // arriba): solo banks:admin o banks:ocultar-roles:bypass ven candidatos
+    // ocultos-por-rol para otros roles.
+    const hasAdminAccess = await hasOcultoRolesBypass(req.user);
+    const rolActual = hasAdminAccess ? null : req.user.role;
+    res.json(await conciliacionRealService.obtenerCruceSinEstadoCuenta(banco, year, month, rolActual));
+  }),
+);
+
 // GET /api/banks/conciliacion-real/corridas/:runId  — detalle de una corrida puntual
 router.get('/conciliacion-real/corridas/:runId',
   authenticate,

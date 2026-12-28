@@ -564,6 +564,19 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS todas_sucursales BOOLEAN NOT NULL DEFAULT false
   `).catch(e => console.warn('[syncModels] ADD COLUMN todas_sucursales (users):', e.message));
 
+  // Ajustes de Lealtad visibles por usuario (2026-12-28) — ver User.js. A diferencia de
+  // sucursal_ids/todas_sucursales, `todos_los_ajustes` arranca en TRUE: el catálogo ya es visible
+  // para todos hoy, este default evita romper esa visibilidad hasta que el administrador
+  // restrinja a alguien a propósito.
+  await User.sequelize.query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS ajustes_visibles_ids INTEGER[] NOT NULL DEFAULT '{}'
+  `).catch(e => console.warn('[syncModels] ADD COLUMN ajustes_visibles_ids (users):', e.message));
+  await User.sequelize.query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS todos_los_ajustes BOOLEAN NOT NULL DEFAULT true
+  `).catch(e => console.warn('[syncModels] ADD COLUMN todos_los_ajustes (users):', e.message));
+
   // Configuraciones Globales (ver ConfigSection/GlobalConfig/ConfigAuditLog) — tablas
   // nuevas, force:false para solo crearlas si no existen. Orden: ConfigSection primero
   // (GlobalConfig tiene FK a ella), GlobalConfig antes que ConfigAuditLog (FK a GlobalConfig).

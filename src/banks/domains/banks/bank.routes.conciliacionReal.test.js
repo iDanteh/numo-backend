@@ -49,12 +49,13 @@ jest.mock('../../shared/middleware/auth.real', () => ({
 }));
 
 jest.mock('./conciliacion-real.service', () => ({
-  correrConciliacion:     jest.fn(),
-  obtenerCorrida:         jest.fn(),
-  listarCorridas:         jest.fn(),
-  revertirCorrida:        jest.fn(),
-  exportarNoConciliados:  jest.fn(),
-  obtenerCruceConPolizas: jest.fn(),
+  correrConciliacion:          jest.fn(),
+  obtenerCorrida:              jest.fn(),
+  listarCorridas:              jest.fn(),
+  revertirCorrida:             jest.fn(),
+  exportarNoConciliados:       jest.fn(),
+  obtenerCruceConPolizas:      jest.fn(),
+  obtenerCruceSinEstadoCuenta: jest.fn(),
 }));
 
 jest.mock('./estado-cuenta-pdf', () => ({
@@ -290,6 +291,65 @@ describe('GET /conciliacion-real/corridas', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual([{ runId: 'run-1', estado: 'aplicada' }]);
     expect(conciliacionRealService.listarCorridas).toHaveBeenCalledWith({ banco: 'BBVA', year: '2026', month: '10' });
+  });
+});
+
+// GET /conciliacion-real/cruce-sin-estado-cuenta — decisión de sesión 2026-12-24
+// ("Opción B"): Conciliación Manual sin estado de cuenta cargado, proyección en
+// vivo sobre BankMovement, mismo permiso que /corridas (lectura del mismo dominio).
+describe('GET /conciliacion-real/cruce-sin-estado-cuenta', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    rbacStore.hasPermission = jest.fn().mockResolvedValue(false); // sin banks:admin/bypass por defecto
+    app = appConRouter();
+  });
+
+  test('403 sin ningún permiso otorgado (simula no autenticado)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/cruce-sin-estado-cuenta')
+      .query({ banco: 'BBVA', year: 2026, month: 10 });
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCruceSinEstadoCuenta).not.toHaveBeenCalled();
+  });
+
+  test('403 con banks:read pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/cruce-sin-estado-cuenta')
+      .query({ banco: 'BBVA', year: 2026, month: 10 })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(403);
+    expect(conciliacionRealService.obtenerCruceSinEstadoCuenta).not.toHaveBeenCalled();
+  });
+
+  test('happy path: delega en obtenerCruceSinEstadoCuenta con banco/year/month y rolActual = rol real', async () => {
+    const cruce = { runId: null, banco: 'BBVA', year: 2026, month: 10, lineas: [] };
+    conciliacionRealService.obtenerCruceSinEstadoCuenta.mockResolvedValue(cruce);
+
+    const res = await request(app)
+      .get('/conciliacion-real/cruce-sin-estado-cuenta')
+      .query({ banco: 'BBVA', year: '2026', month: '10' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(cruce);
+    expect(conciliacionRealService.obtenerCruceSinEstadoCuenta).toHaveBeenCalledWith('BBVA', '2026', '10', 'test-role');
+  });
+
+  test('CRITICAL (mismo criterio que /correr y /export): con banks:admin (bypass de oculto-por-rol), rolActual viaja null', async () => {
+    rbacStore.hasPermission.mockImplementation(async (_role, perm) => perm === PERMISSIONS.BANKS_ADMIN);
+    conciliacionRealService.obtenerCruceSinEstadoCuenta.mockResolvedValue({ runId: null, banco: 'BBVA', year: 2026, month: 10, lineas: [] });
+
+    await request(app)
+      .get('/conciliacion-real/cruce-sin-estado-cuenta')
+      .query({ banco: 'BBVA', year: '2026', month: '10' })
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    const [, , , rolActualArg] = conciliacionRealService.obtenerCruceSinEstadoCuenta.mock.calls[0];
+    expect(rolActualArg).toBeNull();
   });
 });
 

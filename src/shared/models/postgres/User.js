@@ -88,6 +88,26 @@ const User = sequelize.define('User', {
     allowNull:    false,
     defaultValue: false,
   },
+  // Ajustes de Lealtad (ids de LoyaltyAdjustmentReason) que puede VER este usuario — en
+  // Configuración de Tuberos (catálogo completo) y en el selector de motivo al aplicar un AJUSTE
+  // (mismo endpoint GET /loyalty/reasons, ver loyalty.routes.js). Solo el administrador los asigna
+  // (PATCH /users/:id/ajustes-visibles).
+  //
+  // Default DISTINTO de sucursalIds/todasSucursales a propósito: el catálogo de ajustes YA es
+  // visible hoy para todo el mundo con loyalty:read, así que `todosLosAjustes` arranca en TRUE
+  // (preserva el comportamiento actual) — nadie queda bloqueado hasta que el administrador
+  // restrinja a alguien explícitamente, al revés del criterio de sucursales (feature nueva, sin
+  // nadie dependiendo de ver todo, ahí sí tenía sentido arrancar en "ninguna").
+  ajustesVisiblesIds: {
+    type:         DataTypes.ARRAY(DataTypes.INTEGER),
+    allowNull:    false,
+    defaultValue: [],
+  },
+  todosLosAjustes: {
+    type:         DataTypes.BOOLEAN,
+    allowNull:    false,
+    defaultValue: true,
+  },
 }, {
   tableName:  'users',
   underscored: true,

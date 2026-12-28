@@ -88,16 +88,16 @@ const User = sequelize.define('User', {
     allowNull:    false,
     defaultValue: false,
   },
-  // Ajustes de Lealtad (ids de LoyaltyAdjustmentReason) que puede VER este usuario — en
-  // Configuración de Tuberos (catálogo completo) y en el selector de motivo al aplicar un AJUSTE
-  // (mismo endpoint GET /loyalty/reasons, ver loyalty.routes.js). Solo el administrador los asigna
-  // (PATCH /users/:id/ajustes-visibles).
+  // Ajustes de Lealtad (ids de LoyaltyAdjustmentReason, categoria='ajuste') que puede VER este
+  // usuario en el selector de "Registrar ajuste" (ver loyalty.routes.js#_ajustesPermitidos). Solo
+  // el administrador los asigna (PATCH /users/:id/ajustes-visibles).
   //
-  // Default DISTINTO de sucursalIds/todasSucursales a propósito: el catálogo de ajustes YA es
-  // visible hoy para todo el mundo con loyalty:read, así que `todosLosAjustes` arranca en TRUE
-  // (preserva el comportamiento actual) — nadie queda bloqueado hasta que el administrador
-  // restrinja a alguien explícitamente, al revés del criterio de sucursales (feature nueva, sin
-  // nadie dependiendo de ver todo, ahí sí tenía sentido arrancar en "ninguna").
+  // 2026-12-29 (pedido explícito del usuario): default FALSE — nadie tiene "Todos los ajustes"
+  // marcado hasta que se configure a mano. Se combina de forma ADITIVA con Role.ajustesVisiblesIds
+  // /todosLosAjustes (ver Role.js): el rol da la base (ej. "contabilidad" = todos, "cobranza" =
+  // algunos), esto solo AMPLÍA por persona, nunca revoca lo que ya da su rol — mismo criterio que
+  // extraPermissions. (Entre el 2026-12-28 y el 2026-12-29 el default fue TRUE mientras esto era
+  // puramente per-user sin rol; ver migración en index.js que resetea las filas existentes.)
   ajustesVisiblesIds: {
     type:         DataTypes.ARRAY(DataTypes.INTEGER),
     allowNull:    false,
@@ -106,7 +106,7 @@ const User = sequelize.define('User', {
   todosLosAjustes: {
     type:         DataTypes.BOOLEAN,
     allowNull:    false,
-    defaultValue: true,
+    defaultValue: false,
   },
 }, {
   tableName:  'users',

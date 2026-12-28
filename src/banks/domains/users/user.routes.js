@@ -34,6 +34,12 @@ router.patch('/roles/:value', authenticate, permit('users:manage'),
     if (req.body?.permissions !== undefined) {
       await exigirAdminSiCambia(req.user, await rbacStore.getPermissions(req.params.value), req.body.permissions);
     }
+    // Ajustes de Lealtad visibles por rol (2026-12-29) — mismo nivel de sensibilidad que
+    // /:id/ajustes-visibles por persona: solo administrador, aunque users:manage alcance para
+    // editar label/permissions de un rol.
+    if (req.body?.ajustesVisiblesIds !== undefined || req.body?.todosLosAjustes !== undefined) {
+      if (!(await esAdmin(req.user))) throw new ForbiddenError('Solo un administrador puede asignar ajustes visibles al rol');
+    }
     res.json(await roleSvc.updateRole(req.params.value, req.body));
   }),
 );
@@ -94,10 +100,10 @@ router.get('/me', authenticate,
       // Sucursales permitidas (ids) — por ahora solo Fichas de efectivo. todasSucursales = todas; [] sin ella = ninguna.
       sucursalIds: req.user.sucursalIds ?? [],
       todasSucursales: req.user.todasSucursales === true,
-      // Ajustes de Lealtad visibles (ids) — ver User.js/loyalty.routes.js. Default TRUE (a
-      // diferencia de sucursales): nadie queda bloqueado hasta que el admin restrinja a alguien.
+      // Ajustes de Lealtad visibles por persona (ids) — ADITIVO sobre lo que da el rol, ver
+      // User.js/Role.js/loyalty.routes.js. Default false: nadie ve nada hasta configurarlo.
       ajustesVisiblesIds: req.user.ajustesVisiblesIds ?? [],
-      todosLosAjustes: req.user.todosLosAjustes !== false,
+      todosLosAjustes: req.user.todosLosAjustes === true,
     });
   }),
 );

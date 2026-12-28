@@ -77,7 +77,7 @@ async function createRole({ value, label, permissions }) {
 }
 
 async function updateRole(value, updates) {
-  const { Role, User } = db();
+  const { Role, User, LoyaltyAdjustmentReason } = db();
   const role = await Role.findByPk(value);
   if (!role) throw new NotFoundError(`Rol '${value}' no encontrado.`);
 
@@ -87,6 +87,20 @@ async function updateRole(value, updates) {
     // Forzar el dirty flag: Sequelize puede no detectar la reasignación de un
     // array JSONB como cambio si la referencia es distinta pero el contenido igual.
     role.changed('permissions', true);
+  }
+  // Ajustes de Lealtad visibles por ROL (2026-12-29, ver Role.js) — base aditiva, mismo criterio
+  // que `user.service.js#updateAjustesVisibles`: valida que los ids existan de verdad.
+  if (updates.todosLosAjustes !== undefined) role.todosLosAjustes = updates.todosLosAjustes === true;
+  if (updates.ajustesVisiblesIds !== undefined) {
+    const { Op } = require('sequelize');
+    const ids = [...new Set((Array.isArray(updates.ajustesVisiblesIds) ? updates.ajustesVisiblesIds : []).map(Number))];
+    if (ids.some(n => !Number.isInteger(n) || n <= 0)) throw new BadRequestError('Ajuste no válido');
+    if (ids.length) {
+      const rows = await LoyaltyAdjustmentReason.findAll({ where: { id: { [Op.in]: ids } }, attributes: ['id'], raw: true });
+      const faltan = ids.filter(n => !rows.some(r => Number(r.id) === n));
+      if (faltan.length) throw new BadRequestError(`No existe el ajuste: ${faltan.join(', ')}`);
+    }
+    role.ajustesVisiblesIds = ids.sort((a, b) => a - b);
   }
 
   await role.save();

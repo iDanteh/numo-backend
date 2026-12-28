@@ -274,6 +274,9 @@ const PERMISSIONS = Object.freeze({
   REPORTES_FICHAS_EFECTIVO_FUERA_PLAZO: 'reportes:fichas-efectivo:fuera-plazo',
   // Mover ventas de categoría en la ficha (2026-12-22, pedido del usuario): solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_MOVER: 'reportes:fichas-efectivo:mover',
+  // Mover ventas de una ficha guardada a otra de la misma sucursal (2026-12-28, pedido del usuario): solo lo
+  // asigna el administrador.
+  REPORTES_FICHAS_EFECTIVO_MOVER_FICHA: 'reportes:fichas-efectivo:mover-ficha',
   // Depósitos de cada ficha (2026-12-18, pedido del usuario): pestaña "Depósitos" con las fichas que tienen
   // movimientos de Bancos relacionados (folio en el campo Ficha o ligados) y cuánto cubren. Solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_DEPOSITOS: 'reportes:fichas-efectivo:depositos',

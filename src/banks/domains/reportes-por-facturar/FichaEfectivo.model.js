@@ -14,6 +14,8 @@ const montosSchema = new mongoose.Schema({
   efectivoPorFacturar: Number,
   // 2026-11-26: cobro de una remisión de otra sucursal SIN factura (no suma hasta que se facture).
   cobroOtraSucursalSinFactura: Number,
+  // 2026-12-28: cobro cuya factura está cancelada y no tiene otra vigente (no suma; renglón propio).
+  facturaCancelada:    Number,
   miscelaneaEfectivo:  Number,
   cobranzaEfectivo:    Number,
   abonosEfectivo:      Number,
@@ -85,6 +87,9 @@ const detalleSchema = new mongoose.Schema({
   facturaPosterior:    String,
   facturaPosteriorDia: String,
   cobradoEl:           String,
+  // 2026-12-28: factura cancelada que tenía la venta (sin otra vigente).
+  facturaCanceladaFolio: String,
+  facturaCanceladaUuid:  String,
   // Fecha de creación de la remisión en Kore (la pide /cuentas-pendientes): para revisar
   // después si un cobro de otra sucursal sin factura ya se facturó (2026-11-26).
   remisionCreada:      Date,
@@ -104,6 +109,8 @@ const detalleSchema = new mongoose.Schema({
   // Venta agregada: por qué se agregó (2026-12-17).
   motivoAgregar:         String,
   conceptoOriginal:      String,
+  // Venta retirada: el renglón de "Recibí efectivo" que tenía, por si regresa a su ficha (2026-12-28).
+  recibiOriginal:        String,
   ventaQuitadaId:        String,
   // 2026-12-22 (permiso mover): venta movida de categoría — de cuál, por qué, quién y cuándo.
   conceptoMovidoDe:      String,

@@ -36,6 +36,7 @@ const { cobrosEnOtraCaja } = require('./reportes-por-facturar.otra-caja');
 const { agregarHistorialAbonos } = require('./reportes-por-facturar.abonos');
 const { obtenerDesglosesCobroAlmacenPorCentro, obtenerDesglosesCobroAlmacen } = require('../erp/erp-sync.service');
 const { infoRemisiones } = require('../erp/kore-remisiones.service');
+const canceladas = require('./reportes-por-facturar.fichas-canceladas');
 const { aplicarCombinadas } = require('./reportes-por-facturar.resumen');
 const { BadRequestError, NotFoundError, ConflictError } = require('../../shared/errors/AppError');
 
@@ -294,6 +295,22 @@ async function _saldadasAnteriores({ rfc, series, fechaInicio, excluir }) {
   return { lista: lista.slice(0, MAX_ARRASTRE), sinRevisar: Math.max(0, total - MAX_ARRASTRE) };
 }
 
+// Saldadas ANTES del rango cuya factura está CANCELADA y no tienen otra vigente (2026-12-28, pedido del usuario:
+// A0-261104704, factura A0-261203833 cancelada, no salía en ningún reporte como pendiente de facturar). La
+// memoria kore_remisiones ya las tiene con factura, así que se buscan las ligadas a un CFDI cancelado. Si se
+// volvieron a facturar lo dice después `resolverCanceladas` (_pendientesKore).
+async function _saldadasConCancelada({ rfc, series, fechaInicio, excluir }) {
+  const docs = await CFDI.find({ 'emisor.rfc': rfc, tipoDeComprobante: 'I', source: 'ERP', fecha: { $gte: new Date(`${PENDIENTES_DESDE}T00:00:00.000Z`) },
+    serie: { $in: series.map(_serieK) }, $or: [{ satStatus: 'Cancelado' }, { erpStatus: 'Cancelado' }] }).select('serie folio satStatus erpStatus').lean();
+  const facturas = [...new Set((docs ?? []).filter(canceladas._estaCancelada).map(c => `${_serieK(c.serie)}-${String(c.folio ?? '').trim()}`))];
+  if (!facturas.length) return [];
+  const memoria = await KoreRemision.find({
+    rfc, serie: { $in: series.map(_serieK) }, factura: { $in: facturas }, tipoPago: 'PPD', nombreTipoMovimiento: { $in: ['POR FACTURAR', 'CONSIGNACION'] },
+    liquidadaEl: { $gte: new Date(`${PENDIENTES_DESDE}T00:00:00.000-06:00`), $lt: new Date(`${fechaInicio}T00:00:00.000-06:00`) },
+  }).select('serie folio nombre tipoPago nombreTipoMovimiento liquidadaEl').lean();
+  return (memoria ?? []).filter(d => !excluir.has(`${_serieK(d.serie)}|${String(d.folio).trim()}`));
+}
+
 function _soloCobroCaja(c) {
   const reales = (c?.cobros ?? []).filter(x => Number(x?.monto) < 0 && _serieK(x?.serieOrigen) !== 'RET');
   return reales.length > 0 && reales.every(x => _serieK(x.serieOrigen) === 'CBT');
@@ -306,13 +323,26 @@ function _soloCobroCaja(c) {
  *  PENDIENTES DE FACTURAR" / "los que no tenian deposito identificado salian como S/R")
  */
 async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesBancos }) {
+  // Kore sigue ligando la venta a su factura aunque esté CANCELADA (2026-12-28): sin otra factura vigente vuelve
+  // a estar pendiente de facturar, con su nota. Las facturas de ayer y hoy solo se bajan si hace falta.
+  let traidas = null;
+  const asegurarRecientes = () => {
+    const dia = t => new Date(t - 6 * 3600000).toISOString().slice(0, 10);
+    traidas ??= traerFacturasRecientes({ series, fechaInicio: dia(Date.now() - 86400000), fechaFin: dia(Date.now()) }).then(r => !r?.error, () => false);
+    return traidas;
+  };
+  let sinRevisarCanceladas = null;
+  const sinCanceladas = async cuentas => {
+    try { return await canceladas.resolverCanceladas({ rfc, cuentas, asegurarRecientes }); }
+    catch (e) { sinRevisarCanceladas = e.message; return cuentas ?? []; }
+  };
   const fechaDesde = new Date(`${fechaInicio}T00:00:00.000-06:00`).toISOString();
   const fechaHasta = new Date(`${fechaFin}T23:59:59.999-06:00`).toISOString();
 
   const candidatasPorClave = new Map();
   const vistas = new Set([...remisionesBancos].map(r => String(r).trim().toUpperCase().replace('-', '|')));
   for (const serie of series) {
-    const cuentas = await obtenerDesglosesCobroAlmacenPorCentro({ rfc, centro: serie, fechaDesde, fechaHasta }).catch(() => []);
+    const cuentas = await sinCanceladas(await obtenerDesglosesCobroAlmacenPorCentro({ rfc, centro: serie, fechaDesde, fechaHasta }).catch(() => []));
     for (const c of cuentas ?? []) {
       const s = _serieK(c.serieVenta);
       const f = String(c.folioVenta ?? '').trim();
@@ -327,7 +357,11 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     }
   }
   const anteriores = await _saldadasAnteriores({ rfc, series, fechaInicio, excluir: vistas });
-  if (!candidatasPorClave.size && !anteriores.lista.length) return { saldadas: [], conSaldo: [], sinRespuesta: 0, sinSaldo: 0, sinRevisar: anteriores.sinRevisar };
+  try {
+    const yaEstan = new Set([...vistas, ...anteriores.lista.map(d => `${_serieK(d.serie)}|${String(d.folio).trim()}`)]);
+    anteriores.lista = [...anteriores.lista, ...await _saldadasConCancelada({ rfc, series, fechaInicio, excluir: yaEstan })];
+  } catch (e) { sinRevisarCanceladas = e.message; }
+  if (!candidatasPorClave.size && !anteriores.lista.length) return { saldadas: [], conSaldo: [], sinRespuesta: 0, sinSaldo: 0, sinRevisar: anteriores.sinRevisar, sinRevisarCanceladas };
 
   const candidatas = [...candidatasPorClave.values()];
   const { info, sinRespuesta } = !candidatas.length ? { info: new Map(), sinRespuesta: 0 } : await infoRemisiones({
@@ -361,6 +395,11 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     ppd.push({ serieVenta: d.serie, folioVenta: d.folio, cobros: [] });
   }
   const desdeInicio = await _cobrosDesdeInicio(rfc, ppd);
+  if (deAntes.size) {
+    const deEllas = [...desdeInicio].filter(([k]) => deAntes.has(k));
+    const revisadas = await sinCanceladas(deEllas.map(([, c]) => c));
+    deEllas.forEach(([k], i) => desdeInicio.set(k, revisadas[i]));
+  }
   const sinHistorial = [];
   let anterioresSinConfirmar = 0;
   const facturadasMemoria = [];
@@ -397,6 +436,10 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     const saldoFila = () => { const s = saldoPendiente; if (!saldada) saldoPendiente = null; return s; };
     const serie = _serieK(c.serieVenta);
     const folio = String(c.folioVenta ?? '').trim();
+    // Nota FACTURA CANCELADA (2026-12-28): va en la descripción para que salga igual en pantalla y en el Excel.
+    const cancelada = (deAntes.has(k) ? desdeInicio.get(k) : cRango)?.facturaCancelada ?? null;
+    const nota = cancelada ? ` — FACTURA CANCELADA ${cancelada.folio}` : '';
+    const conNota = cancelada ? { facturaCancelada: { folio: cancelada.folio, uuid: cancelada.uuid ?? null } } : {};
     // Monto de formas distintas al efectivo (transferencia, tarjeta, cheque, depósito).
     const noEfectivo = _r2((fp?.transferencia || 0) + (fp?.tarjeta || 0) + (fp?.cheque || 0) + (fp?.depositoEfectivo || 0));
     const soloEfectivo = _r2(importe - noEfectivo);
@@ -432,7 +475,8 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
         if (fp?.depositoEfectivo) fpBanco.depositoEfectivo = fp.depositoEfectivo;
         destino.push({
           fecha:       b.fecha ?? null,
-          descripcion: b.concepto ?? `TRANSFERENCIA REM ${serie}-${folio}`,
+          ...conNota,
+          descripcion: `${b.concepto ?? `TRANSFERENCIA REM ${serie}-${folio}`}${nota}`,
           importe:     noEfectivo,
           aplicado:    noEfectivo,
           banco:       b.banco ?? 'BANCO',
@@ -454,7 +498,8 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
           if (fp?.otras)    fpEfectivo.otras     = fp.otras;
           destino.push({
             fecha:       fechaCobro,
-            descripcion: `REM ${serie}-${folio}`,
+            ...conNota,
+            descripcion: `REM ${serie}-${folio}${nota}`,
             importe:     soloEfectivo,
             aplicado:    soloEfectivo,
             banco:       'S/R',
@@ -475,7 +520,8 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
     // Sin depósito identificado → un renglón S/R con la forma de pago real.
     destino.push({
       fecha:       fechaCobro,
-      descripcion: `REM ${serie}-${folio}`,
+      ...conNota,
+      descripcion: `REM ${serie}-${folio}${nota}`,
       importe,
       aplicado:    importe,
       banco:       'S/R',
@@ -496,7 +542,7 @@ async function _pendientesKore({ rfc, series, fechaInicio, fechaFin, remisionesB
       return { updateOne: { filter: { rfc, serie, folio }, update: { $set: { factura } } } };
     })).catch(() => {});
   }
-  return { saldadas, conSaldo, sinRespuesta, sinSaldo, sinHistorial, anterioresSinConfirmar, sinRevisar: anteriores.sinRevisar };
+  return { saldadas, conSaldo, sinRespuesta, sinSaldo, sinHistorial, anterioresSinConfirmar, sinRevisar: anteriores.sinRevisar, sinRevisarCanceladas };
 }
 
 // Calcula el contenido del reporte (sin guardarlo) — lo usan generar y actualizar.
@@ -545,6 +591,9 @@ async function _calcular({ rfc, centroCostoId, fechaInicio, fechaFin }, onAvance
   if (pendientesKore.anterioresSinConfirmar || pendientesKore.sinRevisar) {
     const n = (pendientesKore.anterioresSinConfirmar || 0) + (pendientesKore.sinRevisar || 0);
     advertencias.push(`No se pudo confirmar con Kore si ${n} remisión(es) saldada(s) en días anteriores ya tienen factura — pueden faltar en "PENDIENTE GENERAR FACTURA"; vuelve a actualizarlo más tarde.`);
+  }
+  if (pendientesKore.sinRevisarCanceladas) {
+    advertencias.push(`No se pudieron revisar las facturas canceladas (${pendientesKore.sinRevisarCanceladas}) — pueden faltar en "PENDIENTE GENERAR FACTURA" las ventas con la factura cancelada; vuelve a actualizarlo más tarde.`);
   }
   if (pendientesKore.sinSaldo) {
     advertencias.push(`Kore no respondió el saldo de ${pendientesKore.sinSaldo} remisión(es) sin depósito en Bancos — van en "CON PENDIENTES DE PAGO" porque no se pudo confirmar que estén saldadas; vuelve a actualizarlo más tarde.`);

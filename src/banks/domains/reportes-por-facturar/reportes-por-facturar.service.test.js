@@ -509,6 +509,57 @@ test('S/R de Kore: saldadas en días anteriores sin factura salen en el día; la
   erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);
 });
 
+// 2026-12-28 (pedido del usuario): A0-261104704, pagada y con su factura A0-261203833 CANCELADA → pendiente de
+// facturar con la nota, el día del cobro y los siguientes; si se volvió a facturar, no sale.
+describe('S/R de Kore: venta con la factura cancelada', () => {
+  const KoreRemision = require('../erp/KoreRemision.model');
+  const U = '28445603-19D4-4E11-B701-9071377DADF0';
+  const ef = monto => ({ claveSat: '01', nombre: 'EFECTIVO', monto });
+  const cobro = (fecha, monto, serieOrigen = 'CPF') => ({ fecha, monto, serieOrigen, formasPago: [ef(Math.abs(monto))] });
+  const cuenta = { serieVenta: 'A0', folioVenta: '261104704', serieFactura: 'A0', folioFactura: '261203833', fechaCreacion: '2026-11-27T18:00:00Z',
+    cobros: [cobro('2026-11-28T20:25:00Z', -3899.11), cobro('2026-12-05T15:36:00Z', -11684.49), cobro('2026-12-07T17:11:00Z', 11684.49, 'RAB'), cobro('2026-12-12T16:37:00Z', -11684.49)] };
+  const doc = { serie: 'A0', folio: '261104704', nombre: 'FELIPE DE JESUS', tipoPago: 'PPD', nombreTipoMovimiento: 'CONSIGNACION', liquidadaEl: new Date('2026-12-12T16:37:00Z') };
+  const cfdi = (folio, uuid, extra = {}) => ({ uuid, serie: 'A0', folio, fecha: '2026-12-07T08:48:00Z', total: 15583.6, tipoDeComprobante: 'I', source: 'ERP', receptor: { rfc: 'MMT850101DD0' }, documentosRelacionados: [{ Serie: 'A0', Folio: '261104704' }], ...extra });
+  const CANCELADA = cfdi('261203833', U, { satStatus: 'Cancelado', erpStatus: 'Cancelado' });
+  const VIGENTE = cfdi('261206000', 'CCCCCCCC-0000-0000-0000-000000000009', { satStatus: 'Vigente', erpStatus: 'Timbrado', fecha: '2026-12-10T10:00:00Z' });
+  const preparar = (facturas, delDia) => {
+    // Consulta de canceladas (2 estatus), por folio ($or serie+folio) y por remisión; las demás, sin nada.
+    CFDI.find.mockImplementation(q => lean(q.$or?.[0]?.satStatus ? facturas.filter(f => f.satStatus === 'Cancelado')
+      : q.$or?.[0]?.folio ? facturas.filter(f => q.$or.some(p => p.folio === f.folio)) : q['documentosRelacionados.Folio'] ? facturas : []));
+    KoreRemision.find.mockImplementation(q => ({ select: () => ({ lean: async () => (q.factura?.$in?.includes('A0-261203833') ? [doc] : []), sort: () => ({ limit: () => ({ lean: async () => [] }) }) }) }));
+    erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async () => (delDia ? [{ ...cuenta, cobros: [cuenta.cobros[3]] }] : []));
+    erp.obtenerDesglosesCobroAlmacen.mockImplementation(async ({ folios }) => (folios.includes('261104704') ? [cuenta] : []));
+    koreRem.infoRemisiones.mockImplementation(async ({ remisiones }) => ({ info: new Map(remisiones.map(r => [`${r.serie}|${r.folio}`, { ...doc, saldoActual: 0 }])), sinRespuesta: 0 }));
+  };
+  afterEach(() => {
+    KoreRemision.find.mockImplementation(() => ({ select: () => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) }) }));
+    erp.obtenerDesglosesCobroAlmacenPorCentro.mockImplementation(async () => []);
+    erp.obtenerDesglosesCobroAlmacen.mockImplementation(async () => []);
+    koreRem.infoRemisiones.mockImplementation(async () => ({ info: new Map(), sinRespuesta: 0, consultadas: 0 }));
+  });
+  const sr = async dia => {
+    await generarYEsperar({ rfc: 'CCO011113663', centroCostoId: 1, fechaInicio: dia }, null);
+    return terminado().datos.depositosPendientesFactura.filter(d => d.idNumo === 'S/R');
+  };
+
+  test.each([['el día del cobro', '2026-12-12', true], ['los días siguientes', '2026-12-16', false]])('sale %s con lo que pagó y la nota', async (_n, dia, delDia) => {
+    preparar([CANCELADA], delDia);
+    const r = await sr(dia);
+    expect(r).toHaveLength(1);
+    expect(r[0]).toMatchObject({ importe: 15583.6, saldo: 0, remisiones: ['A0-261104704'], descripcion: 'REM A0-261104704 — FACTURA CANCELADA A0-261203833', facturaCancelada: { folio: 'A0-261203833', uuid: U } });
+  });
+
+  test.each([['el día del cobro', '2026-12-12', true], ['los días siguientes', '2026-12-16', false]])('vuelta a facturar: no sale %s', async (_n, dia, delDia) => {
+    preparar([CANCELADA, VIGENTE], delDia);
+    expect(await sr(dia)).toEqual([]);
+  });
+
+  test('factura vigente: no sale', async () => {
+    preparar([{ ...CANCELADA, satStatus: 'Vigente', erpStatus: 'Timbrado' }], true);
+    expect(await sr('2026-12-12')).toEqual([]);
+  });
+});
+
 // 2026-11-20 (pedido del usuario): remisión PPD (consignación) pagada y
 // facturada el MISMO día sí entra; el vínculo sin UUID se liga por remisión.
 // Un depósito PPD POSTERIOR a la factura (cobranza de crédito) no.

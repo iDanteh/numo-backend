@@ -210,7 +210,7 @@ const COL_AGREGADA = [
 ];
 
 /** Correo de ventas quitadas / agregadas al guardar una ficha; null si no hay nada que avisar. */
-function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], motivoAgregar = null }) {
+function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], motivoAgregar = null, nota = null }) {
   const q = config.notificarQuitar ? quitados : [];
   const a = config.notificarAgregar ? agregados : [];
   if (!config.correos?.length || (!q.length && !a.length)) return null;
@@ -221,8 +221,8 @@ function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], mo
   const formato = _formato(config.formato);
   const vars = _vars(ficha, usuario, acciones.join(' y '));
   const titulo = _llenar(formato.tituloModificada, vars);
-  const intro = `<b>${_esc(usuario || 'Un usuario')}</b> ${_esc(acciones.join(' y '))} al guardar la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
-    ${q.length ? 'Las ventas retiradas no suman en esta ficha y quedan disponibles para agregarse en otra.' : ''}`;
+  const intro = `<b>${_esc(usuario || 'Un usuario')}</b> ${_esc(acciones.join(' y '))} ${nota ? 'en' : 'al guardar'} la ficha de efectivo <b>${_esc(folio)}</b> de <b>${_esc(ficha.sucursal ?? '')}</b>.
+    ${nota ? _esc(nota) : q.length ? 'Las ventas retiradas no suman en esta ficha y quedan disponibles para agregarse en otra.' : ''}`;
   const cuerpo = _resumen(ficha, usuario, _totales(ficha))
     + (q.length ? _tabla('Ventas retiradas', 'No se recibió su efectivo en la caja de esta ficha.', q, COL_QUITADA, TEMAS.quitar.color)
       + _motivo('Por qué se retiraron', q[0]?.motivo, TEMAS.quitar.color) : '')
@@ -233,7 +233,7 @@ function armarCorreo({ config, ficha, usuario, quitados = [], agregados = [], mo
 }
 
 /** Avisa por correo lo quitado / agregado en una ficha. Nunca truena el guardado. */
-async function notificarAjustes({ rfc, ficha, usuario, quitados = [], agregadosIds = [], motivoAgregar = null }) {
+async function notificarAjustes({ rfc, ficha, usuario, quitados = [], agregadosIds = [], motivoAgregar = null, nota = null }) {
   try {
     const config = await obtenerConfig();
     if (!config.correos.length) return false;
@@ -242,7 +242,7 @@ async function notificarAjustes({ rfc, ficha, usuario, quitados = [], agregadosI
       const VentaQuitada = require('./VentaQuitadaFicha.model');
       agregados = await VentaQuitada.find({ rfc, _id: { $in: agregadosIds } }).lean();
     }
-    const correo = armarCorreo({ config, ficha, usuario, quitados, agregados, motivoAgregar });
+    const correo = armarCorreo({ config, ficha, usuario, quitados, agregados, motivoAgregar, nota });
     if (!correo) return false;
     return await require('../../../shared/services/email.service').enviarCorreo(correo);
   } catch (err) {

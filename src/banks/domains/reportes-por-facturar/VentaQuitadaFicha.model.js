@@ -22,6 +22,8 @@ const ventaQuitadaFichaSchema = new mongoose.Schema({
   cobro:         { type: String, default: null },
   cliente:       { type: String, default: null },
   fecha:         { type: Date, default: null },
+  // Día del cobro cuando no es el de la ficha: cobrado antes y facturado ese día (2026-12-28).
+  cobradoEl:     { type: String, default: null },
   // Lo que sumaba (facturado = cobrado − BN).
   importe:       { type: Number, required: true },
   motivo:        { type: String, required: true },

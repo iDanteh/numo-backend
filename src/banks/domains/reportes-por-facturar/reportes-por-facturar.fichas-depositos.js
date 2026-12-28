@@ -69,6 +69,8 @@ function resumir(ficha, movs) {
     id: String(ficha._id), folio: ficha.folio, anio: ficha.anio, sucursal: ficha.sucursal, centroCostoId: ficha.centroCostoId,
     fechaInicio: ficha.fechaInicio, fechaFin: ficha.fechaFin, estado: ficha.estado,
     creadoPor: ficha.creadoPor ?? null, createdAt: ficha.createdAt,
+    // Efectivo cobrado con la factura cancelada: no está en `total`, pero falta aclararlo (2026-12-28).
+    facturaCancelada: _r2(ficha.totales?.facturaCancelada),
     total, sumaDepositos, sumaCargos, cubierto, diferencia, cuadre,
     numDepositos: depositos.filter(m => m.deposito).length, numCargos: depositos.filter(m => m.retiro).length,
     depositos,
@@ -139,7 +141,7 @@ async function listar({ rfc, centroCostoId = null, centroCostoIds = null, q = ''
   if (/^\d{1,5}$/.test(texto)) filtro.folio = Number(texto);
 
   const fichas = await FichaEfectivo.find(filtro).sort({ createdAt: -1 }).limit(3000)
-    .select('folio anio sucursal centroCostoId fechaInicio fechaFin estado totales.totalEntregar creadoPor createdAt').lean();
+    .select('folio anio sucursal centroCostoId fechaInicio fechaFin estado totales.totalEntregar totales.facturaCancelada creadoPor createdAt').lean();
   const movs = await movimientosDe(fichas);
   let items = fichas.map(f => resumir(f, movs.get(String(f._id)) ?? []));
 

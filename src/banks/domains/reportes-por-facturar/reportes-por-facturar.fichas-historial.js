@@ -73,6 +73,12 @@ async function registrarCancelacion({ ficha, usuario, motivo, vuelvenASumar = []
   ]);
 }
 
+/** La venta regresó a la ficha de su día (Mover a otra ficha, 2026-12-28): ya no queda registro de retirada. */
+const registrarRegreso = ({ ventas, usuario, motivo, fichaFolio, en = new Date() }) => _guardar([
+  ...(ventas ?? []).flatMap(eventosDe),
+  ...(ventas ?? []).map(d => _evento(d, 'regresada', en, { por: usuario ?? null, motivo: motivo ?? null, fichaFolio: fichaFolio ?? null })),
+]);
+
 const _escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
@@ -122,4 +128,4 @@ async function consultar({ rfc, ventaId = null, q = null, centroCostoIds = null 
   return { ventas, hayMas: claves.size > MAX_VENTAS };
 }
 
-module.exports = { claveDe, eventosDe, registrar, registrarBloqueo, registrarCancelacion, consultar };
+module.exports = { claveDe, eventosDe, registrar, registrarBloqueo, registrarCancelacion, registrarRegreso, consultar };

@@ -287,6 +287,8 @@ function _escribirBloque(ws, { encabezados, columnas, grupos, total, fila, colIm
       row.alignment = { vertical: 'middle', wrapText: true };
       if (row.getCell(1).value instanceof Date) row.getCell(1).numFmt = 'd/m/yy';
       row.getCell(COL_DESCRIPCION).fill = _relleno(GRIS);
+      // Venta con la factura cancelada y sin otra vigente (2026-12-28).
+      if (d.facturaCancelada) row.getCell(COL_DESCRIPCION).font = { bold: true, color: { argb: 'FFB91C1C' } };
       row.getCell(colImporte).numFmt = DINERO;
       alEscribir?.(row, d);
       if (abonos) _escribirAbonos(ws, d, n);

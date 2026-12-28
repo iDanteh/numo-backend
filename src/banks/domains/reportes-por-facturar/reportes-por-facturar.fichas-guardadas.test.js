@@ -78,7 +78,7 @@ test('listar: busca por remisión / factura y devuelve los renglones que coincid
     { _id: 'x', folio: 7, detalle: [{ remision: 'C0-2', factura: 'C0-1990' }, { remision: 'C0-9', factura: null }] },
   ] }) }) }) });
   const r = await svc.listar({ rfc: 'R', q: ' c0-1990 ' });
-  expect(FichaEfectivo.find.mock.calls[0][0].$or).toEqual([{ 'detalle.remision': 'C0-1990' }, { 'detalle.factura': 'C0-1990' }]);
+  expect(FichaEfectivo.find.mock.calls[0][0].$or).toEqual([{ 'detalle.remision': 'C0-1990' }, { 'detalle.factura': 'C0-1990' }, { 'detalle.facturaCanceladaFolio': 'C0-1990' }]);
   expect(r[0]).toMatchObject({ id: 'x', folio: 7, coincidencias: [{ remision: 'C0-2', factura: 'C0-1990' }] });
   expect(r[0].detalle).toBeUndefined();
 });

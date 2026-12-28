@@ -29,6 +29,13 @@ jest.mock('../shared/services/rbac-store', () => ({
   // Default: rol sin ajustes configurados (2026-12-29) — ve nada por su cuenta, mismo default que
   // un rol real recién creado. Cada test de "visibilidad por rol" lo sobreescribe con mockResolvedValue.
   getAjustesVisibles: jest.fn().mockResolvedValue({ ids: [], todos: false }),
+  // GET /cards?exportar=true (2026-12-29, separación de responsabilidades) exige loyalty:reportes
+  // además de loyalty:read, chequeado EN EL HANDLER (no vía permit(), que no puede condicionar en
+  // un query param) — el resto de este archivo usa permit()/authenticate mockeados arriba, que
+  // ignoran rbacStore por completo; esta ÚNICA ruta llama al rbacStore real, así que necesita su
+  // propio mock. Default `true` para no romper los demás tests de /cards que no exportan ni les
+  // importa este gate; los 2 tests específicos de abajo lo sobreescriben.
+  hasPermission: jest.fn().mockResolvedValue(true),
 }));
 
 jest.mock('./domains/cards/loyalty-card.service', () => ({
@@ -120,6 +127,10 @@ function perms(...list) {
 let app;
 beforeEach(() => {
   jest.clearAllMocks();
+  // jest.clearAllMocks() NO resetea la implementación (solo historial de llamadas) — si un test
+  // deja hasPermission en `false` (ver 'rechaza con solo loyalty:read'), ese valor sobreviviría a
+  // los tests siguientes sin este reset explícito acá.
+  rbacStore.hasPermission.mockResolvedValue(true);
   // Default sano para la matriz de permisos genérica de abajo — a diferencia del resto de rutas
   // mockeadas (que solo hacen res.json(await ...), inofensivo con undefined), GET /cards/:id/foto
   // desestructura { data, mimetype } del resultado.
@@ -146,10 +157,11 @@ describe('matriz de permisos — independencia (specs/loyalty-permissions)', () 
     { metodo: 'patch', ruta: '/cards/1/marcar-revisada',  permiso: PERMISSIONS.LOYALTY_TARJETAS_EDITAR },
     { metodo: 'post',  ruta: '/cards',                     permiso: PERMISSIONS.LOYALTY_TARJETAS_CREAR, body: { telefono: '5512345678', nombre: 'Ana' } },
     { metodo: 'get',   ruta: '/cards/1',                   permiso: PERMISSIONS.LOYALTY_READ },
-    { metodo: 'get',   ruta: '/cards/1/movimientos',       permiso: PERMISSIONS.LOYALTY_READ },
+    { metodo: 'get',   ruta: '/cards/1/movimientos',       permiso: PERMISSIONS.LOYALTY_MOVIMIENTOS_VER },
     { metodo: 'get',   ruta: '/cards/1/niveles',           permiso: PERMISSIONS.LOYALTY_READ },
     { metodo: 'get',   ruta: '/cards/1/historial',         permiso: PERMISSIONS.LOYALTY_READ },
-    { metodo: 'get',   ruta: '/ledger/export',             permiso: PERMISSIONS.LOYALTY_READ },
+    { metodo: 'get',   ruta: '/ledger/export',             permiso: PERMISSIONS.LOYALTY_REPORTES },
+    { metodo: 'get',   ruta: '/reportes/movimientos-por-centro', permiso: PERMISSIONS.LOYALTY_REPORTES_POR_CENTRO },
     { metodo: 'patch', ruta: '/cards/1',                   permiso: PERMISSIONS.LOYALTY_TARJETAS_EDITAR, body: { nombre: 'Ana' } },
     { metodo: 'post',  ruta: '/cards/1/nip',                permiso: PERMISSIONS.LOYALTY_TARJETAS_EDITAR },
     { metodo: 'get',   ruta: '/cards/1/foto',               permiso: PERMISSIONS.LOYALTY_READ },
@@ -284,7 +296,7 @@ describe('wiring hacia los servicios (happy path)', () => {
 
   test('GET /cards/:id/movimientos llama a listarMovimientos con el id', async () => {
     ledgerService.listarMovimientos.mockResolvedValue({ movimientos: [] });
-    const res = await request(app).get('/cards/42/movimientos').set(perms(PERMISSIONS.LOYALTY_READ));
+    const res = await request(app).get('/cards/42/movimientos').set(perms(PERMISSIONS.LOYALTY_MOVIMIENTOS_VER));
     expect(res.status).toBe(200);
     expect(ledgerService.listarMovimientos).toHaveBeenCalledWith('42', expect.any(Object));
   });
@@ -303,7 +315,7 @@ describe('wiring hacia los servicios (happy path)', () => {
     const res = await request(app).get(
       '/ledger/export?fechaInicio=2026-10-01&fechaFin=2026-10-29&tipo=ACUMULACION,CANJE'
       + '&nivelAplicado=Oro&origen=kore&reasonId=7&usuarioNombre=Ana&puntosMin=-50&puntosMax=100',
-    ).set(perms(PERMISSIONS.LOYALTY_READ));
+    ).set(perms(PERMISSIONS.LOYALTY_REPORTES));
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ movimientos: [{ id: 1 }, { id: 2 }] });
@@ -319,12 +331,43 @@ describe('wiring hacia los servicios (happy path)', () => {
     ledgerService.listarMovimientosGlobal.mockResolvedValue([]);
 
     const res = await request(app).get('/ledger/export?telefono=5551234567')
-      .set(perms(PERMISSIONS.LOYALTY_READ));
+      .set(perms(PERMISSIONS.LOYALTY_REPORTES));
 
     expect(res.status).toBe(200);
     expect(ledgerService.listarMovimientosGlobal).toHaveBeenCalledWith(
       expect.objectContaining({ telefono: '5551234567' }),
     );
+  });
+
+  test('GET /ledger/export nunca manda centroCostoId al servicio (exclusivo de /reportes/movimientos-por-centro)', async () => {
+    ledgerService.listarMovimientosGlobal.mockResolvedValue([]);
+
+    await request(app).get('/ledger/export?centroCostoId=5').set(perms(PERMISSIONS.LOYALTY_REPORTES));
+
+    const llamada = ledgerService.listarMovimientosGlobal.mock.calls[0][0];
+    expect(llamada).not.toHaveProperty('centroCostoId');
+  });
+
+  // Reporte "Movimientos por centro" (2026-11-20, mejorado 2026-12-29) — ruta y permiso PROPIOS,
+  // separados de /ledger/export (separación de responsabilidades, pedido explícito del usuario).
+  describe('GET /reportes/movimientos-por-centro', () => {
+    test('pasa los mismos filtros + centroCostoId a listarMovimientosGlobal', async () => {
+      ledgerService.listarMovimientosGlobal.mockResolvedValue([]);
+
+      const res = await request(app).get('/reportes/movimientos-por-centro?centroCostoId=5&fechaInicio=2026-10-01')
+        .set(perms(PERMISSIONS.LOYALTY_REPORTES_POR_CENTRO));
+
+      expect(res.status).toBe(200);
+      expect(ledgerService.listarMovimientosGlobal).toHaveBeenCalledWith(
+        expect.objectContaining({ centroCostoId: '5', fechaInicio: '2026-10-01' }),
+      );
+    });
+
+    test('loyalty:reportes (el general) NO alcanza para esta ruta', async () => {
+      const res = await request(app).get('/reportes/movimientos-por-centro')
+        .set(perms(PERMISSIONS.LOYALTY_REPORTES));
+      expect(res.status).toBe(403);
+    });
   });
 
   // Reporte "Tarjetas" (2026-10-29).
@@ -333,12 +376,28 @@ describe('wiring hacia los servicios (happy path)', () => {
 
     const res = await request(app).get(
       '/cards?exportar=true&fechaAltaInicio=2026-10-01&fechaAltaFin=2026-10-29&revisionPendiente=true',
-    ).set(perms(PERMISSIONS.LOYALTY_READ));
+    ).set(perms(PERMISSIONS.LOYALTY_READ, PERMISSIONS.LOYALTY_REPORTES));
 
     expect(res.status).toBe(200);
     expect(cardService.listar).toHaveBeenCalledWith(expect.objectContaining({
       exportar: true, fechaAltaInicio: '2026-10-01', fechaAltaFin: '2026-10-29', revisionPendiente: true,
     }));
+  });
+
+  // Separación de responsabilidades (2026-12-29, pedido explícito del usuario): exportar=true
+  // (reportes "Tarjetas"/"Saldos totales"/"Clientes con saldo 0") exige loyalty:reportes ADEMÁS de
+  // loyalty:read — un simple listado SIGUE solo necesitando loyalty:read.
+  test('GET /cards?exportar=true rechaza con solo loyalty:read (sin loyalty:reportes)', async () => {
+    rbacStore.hasPermission.mockResolvedValue(false);
+    const res = await request(app).get('/cards?exportar=true').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(res.status).toBe(403);
+    expect(cardService.listar).not.toHaveBeenCalled();
+  });
+
+  test('GET /cards sin exportar: solo loyalty:read alcanza (no exige loyalty:reportes)', async () => {
+    cardService.listar.mockResolvedValue({ total: 0, cards: [] });
+    const res = await request(app).get('/cards').set(perms(PERMISSIONS.LOYALTY_READ));
+    expect(res.status).toBe(200);
   });
 
   test('GET /cards con revisionPendiente=false pasa false explícito (no undefined)', async () => {

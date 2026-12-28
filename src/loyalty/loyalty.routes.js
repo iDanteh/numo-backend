@@ -17,7 +17,7 @@ const express = require('express');
 const multer  = require('multer');
 const { authenticate, permit } = require('../shared/middleware/auth');
 const { asyncHandler } = require('../shared/middleware/error-handler');
-const { BadRequestError } = require('../shared/errors/AppError');
+const { BadRequestError, ForbiddenError } = require('../shared/errors/AppError');
 const { PERMISSIONS } = require('../shared/config/rbac');
 const rbacStore = require('../shared/services/rbac-store');
 const cardService = require('./domains/cards/loyalty-card.service');
@@ -75,9 +75,18 @@ const uploadFotoCliente = multer({
 });
 
 // ── Tarjetas ──────────────────────────────────────────────────────────────────
+// `exportar=true` reusa esta MISMA ruta para los reportes "Tarjetas"/"Saldos totales"/"Clientes
+// con saldo 0" (trae TODAS las tarjetas sin paginar) — eso es GENERAR UN REPORTE, no simple
+// listado, así que requiere también loyalty:reportes (2026-12-29, separación de
+// responsabilidades). Chequeo en el HANDLER (no un segundo permit() de router, que correría
+// SIEMPRE): `permit(LOYALTY_READ)` ya es la base para listar, acá solo se exige el extra cuando
+// de verdad se pide exportar.
 router.get('/cards', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
   const { search, nivel, activa, origen, page, limit, sort, sortDir, fechaAltaInicio, fechaAltaFin } = req.query;
   const exportar = req.query.exportar === 'true';
+  if (exportar && !(await rbacStore.hasPermission(req.user.role, PERMISSIONS.LOYALTY_REPORTES, req.user.extraPermissions))) {
+    throw new ForbiddenError('No tenés permiso para generar reportes de Lealtad.');
+  }
   const revisionPendiente = req.query.revisionPendiente === 'true'
     ? true
     : (req.query.revisionPendiente === 'false' ? false : undefined);
@@ -110,7 +119,10 @@ router.get('/cards/pendientes-revision-kore', authenticate, permit(PERMISSIONS.L
   res.json(await cardService.listarPendientesRevisionKore({ page, limit, search }));
 }));
 
-router.get('/cards/:id/movimientos', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+// Ver el historial de movimientos de UNA tarjeta (2026-12-29, separación de responsabilidades) —
+// permiso PROPIO, ya no loyalty:read. Antes cualquiera con loyalty:read (solo "listar tarjetas"
+// de ahora en más) también veía esto.
+router.get('/cards/:id/movimientos', authenticate, permit(PERMISSIONS.LOYALTY_MOVIMIENTOS_VER), asyncHandler(async (req, res) => {
   const { page, limit } = req.query;
   res.json(await ledgerService.listarMovimientos(req.params.id, { page, limit }));
 }));
@@ -126,14 +138,36 @@ router.get('/cards/:id/historial', authenticate, permit(PERMISSIONS.LOYALTY_READ
 }));
 
 // Reporte "Movimientos" (2026-10-29) — ledger completo del programa (todas las tarjetas), sin
-// paginar, para exportar/auditar. Mismo permiso que el resto de lectura de ledger (loyalty:read).
-// Ruta estática, agrupada junto al resto de rutas de /cards/:id/* de este dominio.
-router.get('/ledger/export', authenticate, permit(PERMISSIONS.LOYALTY_READ), asyncHandler(async (req, res) => {
+// paginar, para exportar/auditar. También alimenta "Transacciones por tarjeta" y "Puntos que se
+// vencieron" (agregan/filtran en memoria del lado del cliente sobre esta misma respuesta). Permiso
+// loyalty:reportes (2026-12-29, separación de responsabilidades: antes loyalty:read) — NUNCA
+// centroCostoId acá: ese filtro es exclusivo de GET /reportes/movimientos-por-centro, abajo, que
+// tiene su propio permiso más acotado. Ruta estática, agrupada junto al resto de rutas de
+// /cards/:id/* de este dominio.
+router.get('/ledger/export', authenticate, permit(PERMISSIONS.LOYALTY_REPORTES), asyncHandler(async (req, res) => {
   const {
     fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
   } = req.query;
   const movimientos = await ledgerService.listarMovimientosGlobal({
     fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+  });
+  res.json({ movimientos });
+}));
+
+// Reporte "Movimientos por centro" (2026-11-20, mejorado 2026-12-29 con selector de centro +
+// secciones por categoría) — RUTA PROPIA y permiso PROPIO (loyalty:reportes:por-centro), separado
+// a propósito de GET /ledger/export de arriba: un gerente de sucursal puede necesitar generar este
+// reporte sin que eso implique acceso a los reportes de toda la empresa (mismo criterio que
+// GET /reportes/anomalias, su propia ruta/permiso). Llama al MISMO listarMovimientosGlobal — el
+// dato es idéntico, lo único que cambia es qué permiso lo habilita.
+router.get('/reportes/movimientos-por-centro', authenticate, permit(PERMISSIONS.LOYALTY_REPORTES_POR_CENTRO), asyncHandler(async (req, res) => {
+  const {
+    fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+    centroCostoId,
+  } = req.query;
+  const movimientos = await ledgerService.listarMovimientosGlobal({
+    fechaInicio, fechaFin, tipo, nivelAplicado, origen, reasonId, usuarioNombre, puntosMin, puntosMax, telefono,
+    centroCostoId,
   });
   res.json({ movimientos });
 }));

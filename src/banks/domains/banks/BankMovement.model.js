@@ -309,6 +309,35 @@ const bankMovementSchema = new mongoose.Schema({
   justificacionManualNombre:  { type: String, default: null },   // nombre display del usuario
   justificacionManualAt:      { type: Date,   default: null },
 
+  // Ajuste de centavos (diseño acordado 2026-12-24, Engram #977; retomado
+  // 2026-12-29): los contadores generan una póliza de ajuste DIARIA (cubre
+  // varios movimientos) para diferencias por centavos que no requieren CxC/ficha
+  // -- esa póliza es un asiento entre cuentas del mayor en CONTPAQ que NUNCA
+  // toca el saldo de la CxC en Kore, así que erpDiferencia()/saldoErp jamás
+  // reflejan la resolución por sí solos. Este subdocumento es el flag explícito
+  // que lo marca -- sin esto, el movimiento reaparecería en 'diferencia' para
+  // siempre. Lo lee el 3er override de `resultado` en conciliacion-real.service.js
+  // (obtenerCruceConPolizas/obtenerCruceSinEstadoCuenta), mismo criterio que los
+  // otros 2 overrides que ya viven ahí (downgrade por pólizas CONTPAQ, cap
+  // incondicional sin estado de cuenta). Lo escribe bank.service.js#setAjusteCentavos
+  // -- deliberadamente separado de generarAjusteCentavosExcel() (conciliacion-
+  // ajuste-centavos.service.js): generar el borrador de la póliza NO implica que
+  // ya esté contabilizada, así que no se marca `aplicado` automáticamente al
+  // generar el Excel.
+  ajusteCentavos: {
+    type: {
+      aplicado:    { type: Boolean, default: false },
+      folioPoliza: { type: String,  default: null },
+      monto:       { type: Number,  default: null },
+      usuario: {
+        userId: { type: String, default: null },
+        nombre: { type: String, default: null },
+      },
+      fecha: { type: Date, default: null },
+    },
+    default: null,
+  },
+
   // Timestamp INMUTABLE: se setea una sola vez, la primera vez que status pasa de
   // no_identificado a identificado (ver resolvePrimeraIdentificacion(), llamado desde
   // todos los call-sites que pueden hacer esa transición). NUNCA se sobreescribe ni se

@@ -1469,6 +1469,49 @@ describe('_clasificarCandidato (paridad, ya existente — se re-verifica acá po
   });
 });
 
+describe('_clasificarCandidato — casos especiales (Traspasos internos/Compensaciones/Netpay) -> conciliado directo', () => {
+  test('identificado por traspaso-interno (sin erpLinks, sin saldoErp) -> conciliado, no diferencia', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: null, erpLinks: [],
+      identificadoPor: [{ userId: null, source: 'traspaso-interno' }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: null });
+  });
+
+  test('identificado por compensacion-interes-bancario (sin erpLinks) -> conciliado, no diferencia', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 50, status: 'identificado', saldoErp: null, erpLinks: [],
+      identificadoPor: [{ userId: null, source: 'compensacion-interes-bancario' }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: null });
+  });
+
+  test('erpLink sintético netpay-matching (diferencia=0 pero sin folioFiscal) -> conciliado, no registrado', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ erpId: 'CAJA-123', origen: 'netpay-matching', folioFiscal: null }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+  });
+
+  test('status no identificado con source especial -> NO aplica el bypass (sigue el flujo normal)', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'no_identificado', saldoErp: null, erpLinks: [],
+      identificadoPor: [{ userId: null, source: 'traspaso-interno' }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'diferencia', conciliado: false, diferencia: null });
+  });
+
+  test('regresión: identificado normal vía CxC real (sin marcadores especiales) sigue el camino de siempre', () => {
+    const cand = fakeCand({
+      retiro: null, deposito: 1000, status: 'identificado', saldoErp: 1000,
+      erpLinks: [{ folioFiscal: 'UUID-1' }],
+      identificadoPor: [{ userId: 'u1', source: null }],
+    });
+    expect(_clasificarCandidato(cand)).toEqual({ resultado: 'conciliado', conciliado: true, diferencia: 0 });
+  });
+});
+
 describe('_clasificarCandidato — split conciliado/registrado por folioFiscal (Fase A, clasificador contable)', () => {
   test('diferencia=0, TODAS las CxC vinculadas con folioFiscal -> conciliado (facturado)', () => {
     const cand = fakeCand({

@@ -137,6 +137,46 @@ describe('obtenerCruceSinEstadoCuenta', () => {
     expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
   });
 
+  test('CAP incondicional sobre casos especiales (traspaso-interno): _clasificarCandidato declara "conciliado" -- igual se capea a "registrado"', async () => {
+    mockMovimientos([
+      {
+        _id: 'mov-1', fecha: new Date('2026-10-05'), concepto: 'TRASPASO', deposito: 1000, retiro: null,
+        status: 'identificado', saldoErp: null, folio: 'NM-5', ficha: null, fichaEfectivoLinks: [], erpLinks: [],
+        identificadoPor: [{ userId: null, source: 'traspaso-interno' }],
+      },
+    ]);
+
+    const resultado = await obtenerCruceSinEstadoCuenta('BBVA', 2026, 10);
+
+    expect(resultado.lineas[0].resultado).toBe('registrado');
+  });
+
+  test('el select de BankMovement.find incluye identificadoPor y ajusteCentavos (necesarios para los casos especiales y el ajuste de centavos)', async () => {
+    mockMovimientos([]);
+
+    await obtenerCruceSinEstadoCuenta('BBVA', 2026, 10);
+
+    const [, proyeccion] = BankMovement.find.mock.calls[0];
+    expect(proyeccion).toContain('identificadoPor');
+    expect(proyeccion).toContain('ajusteCentavos');
+  });
+
+  test('ajusteCentavos.aplicado=true sube "diferencia" a "registrado" (nunca "conciliado" sin estado de cuenta)', async () => {
+    mockMovimientos([
+      {
+        _id: 'mov-1', fecha: new Date('2026-10-02'), concepto: 'PARCIAL', deposito: 100, retiro: null,
+        status: 'identificado', saldoErp: 99.8, folio: 'NM-6', ficha: null, fichaEfectivoLinks: [],
+        erpLinks: [{ serie: 'E0', folioExterno: '1', folioFiscal: null }],
+        ajusteCentavos: { aplicado: true, folioPoliza: 'AJ-001', monto: 0.2 },
+      },
+    ]);
+    buscarPolizaPorCxcs.mockResolvedValue(new Map([['E0-1', []]]));
+
+    const resultado = await obtenerCruceSinEstadoCuenta('BBVA', 2026, 10);
+
+    expect(resultado.lineas[0].resultado).toBe('registrado');
+  });
+
   test('cada BankMovement arma su propia línea (idx por posición, orden ya ascendente por fecha vía .sort())', async () => {
     mockMovimientos([
       {

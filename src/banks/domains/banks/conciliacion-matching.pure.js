@@ -1154,6 +1154,12 @@ function calcularMatching({
 module.exports = {
   calcularMatching,
   _clasificarCandidato,
+  // Reusada en conciliacion-real.service.js#obtenerCruceConPolizas() -- los 3 casos
+  // especiales (traspaso-interno, compensacion-interes-bancario, netpay-matching)
+  // nunca tienen una CxC real que facturar, así que el downgrade "Fase B/pólizas" de
+  // ese servicio necesita la misma noción que ya usa este archivo para mandarlos
+  // directo a 'conciliado'.
+  _esConciliadoDirectoPorFuenteEspecial,
   // Exportadas para testear la Capa 1f en aislamiento (WARNING de legibilidad,
   // revisión 4R) — no usadas por ningún caller de producción fuera de este archivo.
   _aplicarFallbackOrdenDia,

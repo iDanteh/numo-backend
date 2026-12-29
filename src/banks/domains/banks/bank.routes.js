@@ -10,6 +10,7 @@ const { PERMISSIONS, MOVEMENT_SCOPE, getMovementScope } = require('../../../shar
 const service                      = require('./bank.service');
 const conciliacionRealService       = require('./conciliacion-real.service');
 const conciliacionBorradorService   = require('./conciliacion-borrador.service');
+const diferenciaUmbralService       = require('./diferencia-umbral.service');
 const conciliacionManualPolizaNiService = require('./conciliacion-manual-poliza-ni.service');
 const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
 const {
@@ -1446,6 +1447,44 @@ router.post('/conciliacion-real/snapshot-borrador',
     const hasAdminAccess = await hasOcultoRolesBypass(req.user);
     const rolActual = hasAdminAccess ? null : req.user.role;
     res.json(await conciliacionBorradorService.tomarSnapshotBorrador(banco, year, month, req.user, 'manual', rolActual));
+  }),
+);
+
+// GET /api/banks/diferencia-umbrales — umbrales configurables de la pestaña
+// Diferencia de Conciliación Manual (Central de configuración › Bancos, sesión
+// 2026-12-29, Tarea 4). Lectura normal (BANKS_READ): cualquiera que vea Bancos
+// necesita los umbrales para que la UI clasifique igual que el resto del equipo.
+router.get('/diferencia-umbrales',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ),
+  asyncHandler(async (_req, res) => {
+    res.json(await diferenciaUmbralService.listarUmbrales());
+  }),
+);
+
+// POST/PUT/DELETE /api/banks/diferencia-umbrales — CRUD, solo banks:admin (mismo
+// permiso que el resto de la administración de Bancos en este archivo).
+router.post('/diferencia-umbrales',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.status(201).json(await diferenciaUmbralService.crearUmbral(req.body, req.user));
+  }),
+);
+
+router.put('/diferencia-umbrales/:id',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.json(await diferenciaUmbralService.actualizarUmbral(req.params.id, req.body));
+  }),
+);
+
+router.delete('/diferencia-umbrales/:id',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.json(await diferenciaUmbralService.eliminarUmbral(req.params.id));
   }),
 );
 

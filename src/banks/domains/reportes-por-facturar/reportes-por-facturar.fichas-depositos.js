@@ -94,7 +94,8 @@ async function movimientosDe(fichas) {
   const folios = [...porFolio.keys()];
   const ini = Math.min(...fichas.map(f => _dia(f.fechaInicio) ?? new Date(f.createdAt).getTime())) - VENTANA_ANTES * DIA;
   const fin = Math.max(...fichas.map(f => _dia(f.fechaFin) ?? new Date(f.createdAt).getTime())) + VENTANA_DESPUES * DIA;
-  const rxFolios = new RegExp(`(^|\\D)(${folios.join('|')})(\\D|$)`);
+  // El folio se guarda como número: el de enero (1015) se escribe "01015" en Bancos, de ahí el 0 opcional.
+  const rxFolios = new RegExp(`(^|\\D)0?(${folios.join('|')})(\\D|$)`);
   const [porCampo, ligados] = await Promise.all([
     BankMovement.find({ isActive: { $ne: false }, ficha: rxFolios, fecha: { $gte: new Date(ini), $lte: new Date(fin) } }).select(campos).lean(),
     BankMovement.find({ isActive: { $ne: false }, 'fichaEfectivoLinks.fichaEfectivoId': { $in: ids } }).select(campos).lean(),
@@ -167,4 +168,10 @@ async function listar({ rfc, centroCostoId = null, centroCostoIds = null, q = ''
   return { items: items.slice((pag - 1) * pp, pag * pp), total, pagina: pag, porPagina: pp, conteo, tolerancia: TOLERANCIA };
 }
 
-module.exports = { listar, movimientosDe, resumir, foliosDelCampo, enVentana, TOLERANCIA };
+/** Depósitos de UNA ficha guardada, para la tabla de bancos al darle Ver (2026-12-29). `ficha` = doc lean. */
+async function deFicha(ficha) {
+  const movs = await movimientosDe([ficha]);
+  return resumir(ficha, movs.get(String(ficha._id)) ?? []);
+}
+
+module.exports = { listar, deFicha, movimientosDe, resumir, foliosDelCampo, enVentana, TOLERANCIA };

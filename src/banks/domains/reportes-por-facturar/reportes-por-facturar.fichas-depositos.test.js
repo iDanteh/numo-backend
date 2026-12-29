@@ -115,3 +115,25 @@ test('resumir: el efectivo con factura cancelada sale aparte aunque la ficha cua
   const r = resumir({ _id: '1', folio: 12003, totales: { totalEntregar: 100, facturaCancelada: 11684.49 } }, [{ deposito: 100, fecha: '2026-12-14', folio: '1' }]);
   expect(r).toMatchObject({ cuadre: 'cuadra', diferencia: 0, facturaCancelada: 11684.49 });
 });
+
+describe('deFicha: depósitos de una ficha al darle Ver (2026-12-29)', () => {
+  const { deFicha } = require('./reportes-por-facturar.fichas-depositos');
+  test('12007: trae los movimientos de sus dos bancos', async () => {
+    BankMovement.find.mockReturnValueOnce(consulta(MOVS.filter(m => m.ficha === '12007'))).mockReturnValueOnce(consulta([]));
+    const r = await deFicha(F12007);
+    expect(r.id).toBe('f7');
+    expect(r.numDepositos).toBe(6);
+    expect(new Set(r.depositos.map(d => d.banco))).toEqual(new Set(['BBVA', 'Santander']));
+    expect(r.cuadre).toBe('cuadra');
+  });
+  test('folio de enero: 1015 se busca también como "01015"', async () => {
+    const ene = { ...F12007, _id: 'e1', folio: 1015, fechaInicio: '2027-01-15', fechaFin: '2027-01-15' };
+    BankMovement.find.mockClear();
+    BankMovement.find.mockReturnValueOnce(consulta([mv('9', '01015', '2027-01-16', 10)])).mockReturnValueOnce(consulta([]));
+    const r = await deFicha(ene);
+    const rx = BankMovement.find.mock.calls[0][0].ficha;
+    expect(rx.test('01015')).toBe(true);
+    expect(rx.test('11015')).toBe(false);
+    expect(r.numDepositos).toBe(1);
+  });
+});

@@ -276,6 +276,16 @@ router.get('/fichas/guardadas/:id', authenticate, permit(PERM_FICHAS), asyncHand
   res.json(await _sinAnexoSiNoPuede(req, ficha));
 }));
 
+// GET /fichas/guardadas/:id/depositos?rfc= (2026-12-29, pedido del usuario): movimientos de Bancos de esa
+// ficha, para que salgan en su tabla de bancos al darle Ver. Solo lectura, mismo permiso que la pestaña Depósitos.
+router.get('/fichas/guardadas/:id/depositos', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  if (!(await _puedeDepositos(req))) throw new ForbiddenError('No tienes permiso para ver los depósitos de las fichas');
+  const ficha = await fichasGuardadas.obtener({ rfc: req.query.rfc, id: req.params.id });
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.has(Number(ficha.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
+  res.json(await fichasDepositos.deFicha(ficha));
+}));
+
 // GET /fichas/guardadas/:id/ventas-deposito?rfc= (2026-12-17): solo las ventas que suman a lo que se
 // deposita (para que Bancos asocie la ficha con el depósito).
 router.get('/fichas/guardadas/:id/ventas-deposito', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {

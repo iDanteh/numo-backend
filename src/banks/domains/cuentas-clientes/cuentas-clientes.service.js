@@ -13,7 +13,7 @@
  */
 
 const OrdenanteCliente = require('./OrdenanteCliente.model');
-const { extraerHuella, huellasDe, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
+const { textoSpei, extraerHuella, huellasDe, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
@@ -440,6 +440,13 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
     if (!hist.length && !deFolio.length && !deCatalogo.length && m.ordenantePdf?.nombre) {
       deCatalogo = (await catalogo.clientesPorEmisor(m.ordenantePdf.nombre).catch(() => []))
         .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true, deEstadoCuenta: true }));
+    }
+    // 2026-12-29 (pedido del usuario): sin nada de lo anterior, el nombre que escribió quien paga en el
+    // concepto del SPEI ("pago se materialea Naldi Calle" = NALDI CALLEJA), contra el catálogo.
+    const texto = !hist.length && !deFolio.length && !deCatalogo.length ? textoSpei(m.banco, m.concepto) : null;
+    if (texto) {
+      deCatalogo = (await catalogo.clientesPorConcepto(texto).catch(() => []))
+        .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true, deConcepto: true }));
     }
     return [...deFolio, ...hist, ...deCatalogo];
   };

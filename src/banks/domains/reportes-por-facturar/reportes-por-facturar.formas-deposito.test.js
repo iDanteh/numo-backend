@@ -28,6 +28,14 @@ describe('separarFormas', () => {
     expect(e).toMatchObject({ importe: 5586.72, formasPago: { efectivo: 5586.72 }, remisiones: ['A0-260803088'], idNumo: 'S/R', cliente: 'ABRAHAM' });
   });
 
+  test('Kore trae la referencia del banco en vez del folio de Numo, esté o no en el concepto', () => {
+    for (const descripcion of ['SPEI RECIBIDOBANCOPPEL / 0140204436 137', 'SPEI']) {
+      const d = { ...caso(), descripcion };
+      d.historialAbonos = d.historialAbonos.map(x => ({ ...x, abonos: x.abonos.map(a => (a.forma === 'TRANSFERENCIA' ? { ...a, idNumo: '140204436' } : a)) }));
+      expect(separar(d).map(f => f.formasPago)).toEqual([{ transferencia: 13000 }, { efectivo: 5586.72 }]);
+    }
+  });
+
   test('una venta con dos depósitos lleva su efectivo una sola vez, aunque estén en secciones distintas', () => {
     const hs = [h('A0-1', ab('ABO-1', 100, 'TRANSFERENCIA'), ab('ABO-2', 200, 'TRANSFERENCIA'), ab('CPF-1', 50, 'EFECTIVO'))];
     const [a, b] = separarFormas([[dep('1', 100, hs)], [dep('2', 200, hs)]], { conEfectivo: true });

@@ -30,6 +30,10 @@ const EFECTIVO = new Set(['efectivo', 'abonos']);
 const _r2 = n => Math.round((Number(n) || 0) * 100) / 100;
 const _suma = ms => _r2(ms.reduce((s, m) => s + m.importe, 0));
 const _id = v => { const s = String(v ?? '').trim(); return s === 'S/R' ? '' : s; };
+// Kore guarda como ID NUMO el folio de Numo o, muchas veces, la referencia del banco (049722: "140204436",
+// que viene en el concepto "…/ 0140204436 137 …").
+const _esSuId = (id, d) => !!id && (id === _id(d.idNumo)
+  || (/^\d{6,}$/.test(id) && (String(d.descripcion ?? '').match(/\d+/g) ?? []).some(n => n.replace(/^0+/, '') === id.replace(/^0+/, ''))));
 const _esDeBancos = d => !d.deKore && !!_id(d.idNumo);
 // Bancos = día del estado de cuenta (medianoche UTC); Kore = instante real → día de México.
 const _dia = (f, instante = false) => (f ? new Date(new Date(f).getTime() - (instante ? 6 * 3600000 : 0)).toISOString().slice(0, 10) : '');
@@ -125,12 +129,14 @@ function _resolver(grupo) {
   const de = new Map();
   // Primero los que Kore ya trae con su ID NUMO; después, por importe.
   for (const d of grupo.depositos) {
-    const ms = libres.filter(m => m.idNumo === _id(d.idNumo) && d.remisiones.includes(m.remision));
+    const ms = libres.filter(m => _esSuId(m.idNumo, d) && d.remisiones.includes(m.remision));
     if (ms.length) { de.set(d, ms); tomar(ms); }
   }
+  // El folio de otro depósito de la venta no se toma por importe; una referencia que no se reconoce, sí.
+  const deOtro = (m, d) => grupo.depositos.some(x => x !== d && _esSuId(m.idNumo, x));
   const faltan = [];
   for (const d of grupo.depositos.filter(x => !de.has(x))) {
-    const suyos = libres.filter(m => !m.idNumo && d.remisiones.includes(m.remision));
+    const suyos = libres.filter(m => !deOtro(m, d) && d.remisiones.includes(m.remision));
     const importes = [...new Set([d.aplicado, d.importe].map(Number).filter(n => n > 0))];
     // Formas de banco antes que las de caja; nunca se mezclan dos formas para llegar al importe.
     const formas = [...new Set(suyos.map(m => m.forma))].sort((a, b) => EFECTIVO.has(a) - EFECTIVO.has(b));
@@ -141,13 +147,13 @@ function _resolver(grupo) {
   if (faltan.length) {
     // Varios depósitos de la misma venta que Kore registró en un solo cobro ($3,300 + $16,500 = $19,800).
     const total = _r2(faltan.reduce((s, d) => s + (Number(d.aplicado) || Number(d.importe) || 0), 0));
-    const cobro = faltan.length > 1 && libres.find(m => !m.idNumo && !EFECTIVO.has(m.forma) && _cerca(m.importe, total)
+    const cobro = faltan.length > 1 && libres.find(m => !EFECTIVO.has(m.forma) && _cerca(m.importe, total)
       && faltan.every(d => d.remisiones.includes(m.remision)));
     if (!cobro) return null;
     for (const d of faltan) de.set(d, [cobro]);
     tomar([cobro]);
   }
-  // Con ID NUMO de otro depósito: es dinero del banco, no de caja.
+  // Con ID NUMO o referencia: es dinero del banco, no de caja.
   return { de, efectivo: libres.filter(m => EFECTIVO.has(m.forma) && !m.idNumo), restas, cancelados };
 }
 

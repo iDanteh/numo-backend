@@ -321,6 +321,7 @@ const startServer = async () => {
     require('./banks/jobs/cajaTransferenciaSyncCron');
     require('./banks/jobs/anticipoGeneradoReconciliacionCron');
     require('./banks/jobs/conciliacionRealHuerfanaCron');
+    require('./banks/jobs/conciliacionBorradorCron');
     // solicitud-cobro-numo-shopify (PR2, Phase 3.4) — este require-site gateado es REDUNDANTE
     // con el gate interno de numoShopifyMatchCron.js (el módulo ya se requiere, sin gate,
     // desde numo-collection-request.routes.js para /:id/buscar) — se deja de todos modos por

@@ -114,7 +114,7 @@ describe('obtenerCruceConPolizas', () => {
 
     expect(BankMovement.find).toHaveBeenCalledWith(
       { _id: { $in: ['mov-1', 'mov-2'] } },
-      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre justificacionManualAt',
+      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre justificacionManualAt ajusteCentavos',
     );
     expect(resultado.lineas).toEqual([
       {
@@ -450,5 +450,95 @@ describe('obtenerCruceConPolizas', () => {
         expect(resultado.lineas[0].resultado).toBe(resultadoOriginal);
       },
     );
+  });
+
+  describe('3er override: ajusteCentavos.aplicado -> conciliado (Engram #977, retomado 2026-12-29)', () => {
+    test('resultado "diferencia" con ajusteCentavos.aplicado=true en el único movimiento -> conciliado (prioridad sobre el downgrade por pólizas)', async () => {
+      const run = fakeRun({
+        lineas: [
+          { idx: 0, resultado: 'diferencia', fecha: new Date(), concepto: 'AJUSTE', deposito: 100, retiro: null, diferencia: 0.2, movementIds: ['mov-1'] },
+        ],
+      });
+      ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+      BankMovement.find.mockReturnValue({
+        lean: jest.fn().mockResolvedValue([
+          {
+            _id: 'mov-1', folio: 'NM-1', erpLinks: [],
+            ajusteCentavos: { aplicado: true, folioPoliza: 'AJ-001', monto: 0.2 },
+          },
+        ]),
+      });
+
+      const resultado = await obtenerCruceConPolizas('run-1');
+
+      expect(buscarPolizaPorCxcs).not.toHaveBeenCalled();
+      expect(resultado.lineas[0].resultado).toBe('conciliado');
+    });
+
+    test('resultado "conciliado" sin póliza CONTPAQ (downgrade a registrado) pero con ajusteCentavos.aplicado=true -> se mantiene conciliado', async () => {
+      const run = fakeRun({
+        lineas: [
+          { idx: 0, resultado: 'conciliado', fecha: new Date(), concepto: 'MIXTO', deposito: 100, retiro: null, diferencia: 0, movementIds: ['mov-1'] },
+        ],
+      });
+      ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+      BankMovement.find.mockReturnValue({
+        lean: jest.fn().mockResolvedValue([
+          {
+            _id: 'mov-1', folio: 'NM-1', erpLinks: [{ serie: 'E0', folioExterno: '1' }],
+            ajusteCentavos: { aplicado: true, folioPoliza: 'AJ-002', monto: 0.1 },
+          },
+        ]),
+      });
+      buscarPolizaPorCxcs.mockResolvedValue(new Map([['E0-1', []]]));
+
+      const resultado = await obtenerCruceConPolizas('run-1');
+
+      expect(resultado.lineas[0].resultado).toBe('conciliado');
+    });
+
+    test('línea "ambiguo" (2+ movementIds en disputa) con ajusteCentavos.aplicado=true en UNO de los candidatos -> sigue "ambiguo", NO se fuerza a conciliado', async () => {
+      const run = fakeRun({
+        lineas: [
+          { idx: 0, resultado: 'ambiguo', fecha: new Date(), concepto: 'DISPUTA', deposito: 100, retiro: null, diferencia: null, movementIds: ['mov-1', 'mov-2'] },
+        ],
+      });
+      ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+      BankMovement.find.mockReturnValue({
+        lean: jest.fn().mockResolvedValue([
+          {
+            _id: 'mov-1', folio: 'NM-1', erpLinks: [],
+            ajusteCentavos: { aplicado: true, folioPoliza: 'AJ-003', monto: 0.3 },
+          },
+          { _id: 'mov-2', folio: 'NM-2', erpLinks: [] },
+        ]),
+      });
+
+      const resultado = await obtenerCruceConPolizas('run-1');
+
+      expect(resultado.lineas[0].resultado).toBe('ambiguo');
+    });
+
+    test('ajusteCentavos ausente o aplicado=false -> no afecta el resultado existente', async () => {
+      const run = fakeRun({
+        lineas: [
+          { idx: 0, resultado: 'diferencia', fecha: new Date(), concepto: 'SIN AJUSTE', deposito: 100, retiro: null, diferencia: 20, movementIds: ['mov-1'] },
+        ],
+      });
+      ConciliacionRealRun.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(run) });
+
+      BankMovement.find.mockReturnValue({
+        lean: jest.fn().mockResolvedValue([
+          { _id: 'mov-1', folio: 'NM-1', erpLinks: [], ajusteCentavos: { aplicado: false, folioPoliza: null, monto: null } },
+        ]),
+      });
+
+      const resultado = await obtenerCruceConPolizas('run-1');
+
+      expect(resultado.lineas[0].resultado).toBe('diferencia');
+    });
   });
 });

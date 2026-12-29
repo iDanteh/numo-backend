@@ -3181,6 +3181,48 @@ async function setJustificacionManual(id, nota, user) {
   };
 }
 
+/**
+ * Ajuste de centavos (diseño acordado 2026-12-24, Engram #977; retomado
+ * 2026-12-29) -- marca un movimiento como ya cubierto por la póliza de ajuste
+ * DIARIA que los contadores generan en CONTPAQ para diferencias por centavos
+ * que no requieren CxC/ficha. Deliberadamente separado de generar el Excel
+ * (conciliacion-ajuste-centavos.service.js#generarAjusteCentavosExcel): ese
+ * genera un BORRADOR, esto confirma que ya se contabilizó -- no se marca
+ * `aplicado` automáticamente al exportar, para no dar por resuelto algo que el
+ * contador todavía puede descartar. Sin ruta HTTP todavía (fuera de alcance:
+ * el formato real del Excel/cuentas contables sigue pendiente del usuario).
+ */
+async function setAjusteCentavos(id, { folioPoliza, monto }, user) {
+  const mov = await BankMovement.findById(id);
+  if (!mov) throw new NotFoundError('Movimiento');
+
+  const folioLimpio = (folioPoliza ?? '').toString().trim();
+  if (!folioLimpio) throw new BadRequestError('El folio de la póliza no puede estar vacío');
+
+  const montoNum = Number(monto);
+  if (!Number.isFinite(montoNum)) throw new BadRequestError('El monto del ajuste debe ser numérico');
+
+  mov.ajusteCentavos = {
+    aplicado:    true,
+    folioPoliza: folioLimpio,
+    monto:       montoNum,
+    usuario: {
+      userId: user._id ?? user.auth0Sub ?? null,
+      nombre: user.nombre ?? null,
+    },
+    fecha: new Date(),
+  };
+
+  const updated = await mov.save();
+
+  emitToBanco(mov.banco, 'bank:movement:updated', {
+    _id:            updated._id,
+    ajusteCentavos: updated.ajusteCentavos,
+  });
+
+  return { _id: updated._id, ajusteCentavos: updated.ajusteCentavos };
+}
+
 async function deleteJustificacionManual(id, user) {
   const mov = await BankMovement.findById(id);
   if (!mov) throw new NotFoundError('Movimiento');
@@ -3979,7 +4021,7 @@ module.exports = {
   importFile, updateStatus, updateErpIds, setErpIds, vincularCxcPorSerieFolio,
   updateFichaEfectivoIds, setFichaEfectivoIds,
   setFicha, deleteFicha, adjuntarImagenFicha,
-  setJustificacionManual, deleteJustificacionManual,
+  setJustificacionManual, deleteJustificacionManual, setAjusteCentavos,
   quitarImagenFicha, obtenerImagenFicha,
   registerErpUnlinkHook, _clearErpUnlinkHooksParaTests,
   getConfig, saveConfig, setSaldoInicial, listCategories, listIdentificadores, importIndividual,

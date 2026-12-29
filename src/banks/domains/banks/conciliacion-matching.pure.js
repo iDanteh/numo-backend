@@ -90,6 +90,35 @@ function _todasFacturadas(erpLinks) {
   return (erpLinks || []).length > 0 && erpLinks.every((link) => !!link.folioFiscal);
 }
 
+// Casos especiales que identifican un movimiento por un proceso PROPIO, ajeno a
+// CxC/saldoErp — pedido explícito del usuario (sesión conciliación-bancaria-
+// persistencia, 2026-12-29): a estos NO les interesa la diferencia depósito vs.
+// saldoErp ni la facturación, solo que el movimiento venga en el estado de
+// cuenta (Capa A ya lo garantiza: esta función solo corre sobre un candidato ya
+// matcheado). Los 3 marcadores ya existen y se escriben en producción, no son
+// campos nuevos:
+// - identificadoPor[].source==='traspaso-interno' (traspasos-internos.service.js,
+//   SOURCE_TRASPASO_INTERNO) — traspaso entre cuentas propias, sin erpLinks.
+// - identificadoPor[].source==='compensacion-interes-bancario'
+//   (compensaciones-intereses.service.js, SOURCE_COMPENSACION_INTERES) — sin erpLinks.
+// - erpLinks[].origen==='netpay-matching' (netpay-evaluacion.service.js#_confirmarYGuardar)
+//   — erpLink sintético, saldoPagadoTotal ya igual al depósito (diferencia=0) pero
+//   SIN folioFiscal, así que _todasFacturadas() lo dejaba en 'registrado' antes de este fix.
+// Sin tocar el cap incondicional de obtenerCruceSinEstadoCuenta() (conciliacion-real.service.js):
+// ese cap sigue bajando CUALQUIER 'conciliado' (incluido este) a 'registrado' cuando
+// todavía no hay estado de cuenta real — a propósito, esta función no sabe ni le
+// importa si hay estado de cuenta o no.
+const SOURCES_CONCILIADO_DIRECTO = ['traspaso-interno', 'compensacion-interes-bancario'];
+const ORIGEN_CONCILIADO_DIRECTO = 'netpay-matching';
+
+function _esConciliadoDirectoPorFuenteEspecial(cand) {
+  const porIdentificadoPor = (cand.identificadoPor || [])
+    .some((entry) => SOURCES_CONCILIADO_DIRECTO.includes(entry?.source));
+  const porErpLinkSintetico = (cand.erpLinks || [])
+    .some((link) => link?.origen === ORIGEN_CONCILIADO_DIRECTO);
+  return porIdentificadoPor || porErpLinkSintetico;
+}
+
 // Tolerancia de PUNTO FLOTANTE (no de negocio): sumar varios montos en JS puede
 // dejar residuos como -3.637978807091713e-12 en vez de 0 exacto (caso real
 // 2026-12-16, Ref. 0019663012, movimiento con 5 erpLinks). $0.005 es bastante
@@ -107,6 +136,9 @@ function _esDiferenciaCero(diferencia) {
 function _clasificarCandidato(cand) {
   const diferencia = erpDiferencia(cand);
   if (cand.retiro > 0) {
+    return { resultado: 'conciliado', conciliado: true, diferencia };
+  }
+  if (cand.status === 'identificado' && _esConciliadoDirectoPorFuenteEspecial(cand)) {
     return { resultado: 'conciliado', conciliado: true, diferencia };
   }
   // Identificado por FICHA (ticket de depósito, BankMovement.model.js#ficha legacy, O

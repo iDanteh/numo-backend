@@ -551,7 +551,8 @@ async function obtenerCruceConPolizas(runId) {
   const movimientos = movementIds.length
     ? await BankMovement.find(
       { _id: { $in: movementIds } },
-      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre justificacionManualAt',
+      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre'
+        + ' justificacionManualAt ajusteCentavos',
     ).lean()
     : [];
   const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
@@ -571,11 +572,32 @@ async function obtenerCruceConPolizas(runId) {
     // póliza" -- este endpoint la reporta como 'registrado'. Solo afecta la
     // respuesta: ni Mongo ni el clasificador puro se tocan.
     const todosCxcs = movimientos.flatMap((m) => m.cxcs);
-    const resultado = linea.resultado === 'conciliado'
+    const resultadoPorPolizas = linea.resultado === 'conciliado'
       && todosCxcs.length > 0
       && todosCxcs.every((cxc) => cxc.polizas.length > 0)
       ? 'conciliado'
       : (linea.resultado === 'conciliado' ? 'registrado' : linea.resultado);
+
+    // 3er override de `resultado` (Engram #977, retomado 2026-12-29, decisión 3 del
+    // plan de persistencia sin estado de cuenta): el "Ajuste de centavos" es una
+    // póliza entre cuentas del mayor que NUNCA toca el saldo de la CxC en Kore, así
+    // que erpDiferencia()/saldoErp/el downgrade por pólizas de arriba jamás lo
+    // reflejan por sí solos -- tiene PRIORIDAD sobre ese downgrade (el ajuste ya
+    // explica/justifica la diferencia, sin importar si falta la póliza CONTPAQ de
+    // facturación). Mismo criterio que los otros 2 overrides de este campo: solo
+    // afecta la respuesta, ni Mongo ni el clasificador puro se tocan.
+    //
+    // Bug real corregido antes de commitear: solo aplica cuando la línea YA está
+    // resuelta a un único movimiento (conciliado/registrado/diferencia) -- nunca
+    // cuando sigue 'ambiguo' (2+ movementIds en disputa, Capa A nunca resolvió cuál
+    // es el correcto: que CUALQUIERA de esos candidatos de más tenga
+    // ajusteCentavos.aplicado por otra razón no resuelve la ambigüedad) ni
+    // 'falta'/'fuera_mes' (sin match real, aunque hoy esos nunca traen movementIds).
+    const lineaResueltaAUnMovimiento = !['ambiguo', 'falta', 'fuera_mes'].includes(linea.resultado);
+    const tieneAjusteCentavos = lineaResueltaAUnMovimiento && (linea.movementIds || []).some(
+      (movId) => movimientoPorId.get(String(movId))?.ajusteCentavos?.aplicado === true,
+    );
+    const resultado = tieneAjusteCentavos ? 'conciliado' : resultadoPorPolizas;
 
     return {
       idx: linea.idx,
@@ -658,7 +680,7 @@ async function obtenerCruceSinEstadoCuenta(banco, year, month, rolActual = null)
   const movimientos = await BankMovement.find(
     candidatoFilter,
     'fecha concepto deposito retiro status erpLinks folio ficha fichaEfectivoLinks saldoErp'
-      + ' justificacionManual justificacionManualNombre justificacionManualAt',
+      + ' justificacionManual justificacionManualNombre justificacionManualAt identificadoPor ajusteCentavos',
   ).sort({ fecha: 1, _id: 1 }).lean();
 
   const polizasPorSerieFolio = await _armarPolizasPorSerieFolio(movimientos);
@@ -666,7 +688,17 @@ async function obtenerCruceSinEstadoCuenta(banco, year, month, rolActual = null)
   const lineas = movimientos.map((mov, idx) => {
     const movimientoConCxcs = _construirMovimientoConCxcs(mov, mov._id, polizasPorSerieFolio);
     const { resultado: resultadoBase, diferencia } = _clasificarCandidato(mov);
-    const resultado = resultadoBase === 'conciliado' ? 'registrado' : resultadoBase;
+    // Cap incondicional (regla de negocio confirmada por el usuario): sin estado de
+    // cuenta real, NADA puede declararse 'conciliado' todavía -- aplica IGUAL a los
+    // casos especiales de Pieza A (Traspasos/Compensaciones/Netpay), que por eso
+    // necesitan `identificadoPor`/`erpLinks.origen` en el select de arriba: esta
+    // función no sabe ni le importa por qué _clasificarCandidato dijo 'conciliado'.
+    const resultadoCapeado = resultadoBase === 'conciliado' ? 'registrado' : resultadoBase;
+    // 3er override de `resultado` (Engram #977, retomado 2026-12-29, decisión 3):
+    // mismo criterio que el override gemelo en obtenerCruceConPolizas(), pero acá
+    // sube como máximo a 'registrado' -- nunca 'conciliado' sin estado de cuenta
+    // real, mismo cap de la línea de arriba.
+    const resultado = mov.ajusteCentavos?.aplicado === true ? 'registrado' : resultadoCapeado;
 
     return {
       idx,

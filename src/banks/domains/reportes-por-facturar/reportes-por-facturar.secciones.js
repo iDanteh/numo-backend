@@ -30,6 +30,7 @@
 
 const { tablasMostrador, agregarHojaDepositosEfectivo } = require('../cfdi-mapping/mostrador-hoja');
 const { agregarHojaResumen, estatusDe } = require('./reportes-por-facturar.resumen');
+const { separarFormas } = require('./reportes-por-facturar.formas-deposito');
 
 const SECCIONES = {
   mostrador:  { titulo: 'MOSTRADOR',              hoja: 'MOSTRADOR' },
@@ -146,8 +147,23 @@ function _sinCobradasEnOtraCaja(datos) {
   };
 }
 
+// Cada depósito con SU forma de pago (no la de toda la venta) y el efectivo de
+// caja de las ventas sin factura en su propio renglón (2026-12-29).
+function _conFormasPropias(datos) {
+  if (!datos) return datos;
+  const porFactura = fs => (fs ?? []).map(f => ({ ...f, depositos: separarFormas([f.depositos])[0] }));
+  const [pendientesFactura, pendientesPago] = separarFormas([datos.depositosPendientesFactura, datos.depositosPendientesPago], { conEfectivo: true });
+  return {
+    ...datos,
+    movimientosMostrador:       porFactura(datos.movimientosMostrador),
+    cobrosCajaGlobales:         porFactura(datos.cobrosCajaGlobales),
+    depositosPendientesFactura: pendientesFactura,
+    depositosPendientesPago:    pendientesPago,
+  };
+}
+
 function armarSecciones(datosCompletos, sucursalDe = () => null, { fechaFin = null } = {}) {
-  const datos = _sinCobradasEnOtraCaja(datosCompletos);
+  const datos = _conFormasPropias(_sinCobradasEnOtraCaja(datosCompletos));
   const t = tablasMostrador(datos);
 
   // ── MOSTRADOR: globales (depósitos + cobros de caja de Kore) + pendientes ──
@@ -454,7 +470,7 @@ function agregarHojaFicha(workbook, bloque, nombre = SECCIONES.ficha.hoja) {
     columnas: ['FECHA', 'CLIENTE', 'DESCRIPCIÓN', 'IMPORTE', 'BANCO', 'FORMA DE PAGO', 'REM', 'SALDO PENDIENTE', 'ESTATUS', 'ID NUMO'],
     grupos: bloque.grupos,
     total: bloque.total,
-    fila: d => [_fecha(d.fecha), d.cliente || NO_IDENTIFICADO, d.descripcion, d.importe, d.banco, d.formaPago, _rem(d), d.saldo ?? null, 'ABONADO', d.idNumo],
+    fila: d => [_fecha(d.fecha, !!d.efectivoDeVenta), d.cliente || NO_IDENTIFICADO, d.descripcion, d.importe, d.banco, d.formaPago, _rem(d), d.saldo ?? null, 'ABONADO', d.idNumo],
   });
   ws.mergeCells(1, 1, 1, 10);
   ws.eachRow(row => { if (typeof row.getCell(8).value === 'number') row.getCell(8).numFmt = DINERO; });

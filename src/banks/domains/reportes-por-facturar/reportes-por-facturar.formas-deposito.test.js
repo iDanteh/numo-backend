@@ -86,6 +86,20 @@ test('Resumen por facturar: 03 $13,000, 01 $5,586.72 y el total de la venta una 
   expect(s.mostrador[0].bloques[0]).toMatchObject({ total: 18586.72, formas: { efectivo: 5586.72, transferencia: 13000 } });
 });
 
+test('Resumen: el efectivo solo trae su cobro; el historial completo sale una vez, en el depósito', () => {
+  const d = caso();
+  const filas = filasResumen(armarSecciones({ depositosPendientesFactura: [d] }), formaPagoDe);
+  const [efectivo, banco] = ['01', '03'].map(c => filas.find(f => f.forma === c));
+  expect(efectivo.movimientos.map(m => [m.tipo, m.importe])).toEqual([['PAGO INICIAL', 5586.72]]);
+  expect(banco.movimientos).toHaveLength(d.historialAbonos.flatMap(x => x.abonos).length);
+});
+
+test('Resumen: efectivo y abono en caja, cada renglón con el suyo y sin el cobro cancelado', () => {
+  const d = dep('1', 100, [h('A0-1', ab('ABO-1', 100, 'TRANSFERENCIA'), ab('CPF-1', 50, 'EFECTIVO'), ab('RAB-1', -50, 'EFECTIVO'), ab('CPF-2', 50, 'EFECTIVO'), ab('ABO-2', 30, 'EFECTIVO'))]);
+  const filas = filasResumen(armarSecciones({ depositosPendientesFactura: [d] }), formaPagoDe).filter(f => f.forma === '01');
+  expect(filas.map(f => [f.importe, f.movimientos.map(m => m.movimiento)]).sort()).toEqual([[30, ['ABO-2']], [50, ['CPF-2']]]);
+});
+
 test('el pago de otro depósito del reporte no se suma como abono anterior', () => {
   const hs = [h('A0-1', { ...ab('ABO-1', 100, 'TRANSFERENCIA'), fecha: '2026-09-01T18:00:00.000Z' }, ab('ABO-2', 200, 'TRANSFERENCIA'))];
   const filas = filasResumen(armarSecciones({ depositosPendientesFactura: [dep('1', 100, hs), dep('2', 200, hs)] }), formaPagoDe);

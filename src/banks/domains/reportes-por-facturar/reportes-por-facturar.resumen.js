@@ -177,7 +177,13 @@ function filasResumen(secciones, formaPagoDe) {
       importe: _r2(monto),
       abonosAnteriores: i === 0 ? _r2(abonosAnteriores) : 0,
       abonos: i === 0 ? abonos : [],
-      movimientos: i === 0 ? movimientos : [],
+      // Efectivo de caja (2026-12-29, usuario: "me aparecen varios de él"): solo su cobro; el
+      // historial completo de la venta ya sale en el renglón de su depósito.
+      // Si trae efectivo y abonos (ABO-…) son dos renglones: cada uno con los suyos.
+      movimientos: d.efectivoDeVenta
+        ? movimientos.filter(m => m.importe > 0 && d.efectivoDeVenta.includes(m.movimiento) && /^ABO-/i.test(m.movimiento) === (forma === 'abonos'))
+        : i === 0 ? movimientos : [],
+      soloSuCobro: !!d.efectivoDeVenta,
       estatus: estatus.estatus,
       saldo: i === 0 && primeraDeLaVenta ? estatus.saldo : null,
       totalVenta: i === 0 && primeraDeLaVenta ? totalVenta : null,
@@ -246,7 +252,7 @@ function agregarHojaResumen(workbook, secciones, formaPagoDe, meta = {}, nombre 
       // solo los que suman en ABONOS ANTERIORES. 0 si tiene historial y ninguno.
       ...(() => {
         const todos = f.movimientos.filter(m => TIPOS_ABONO.has(m.tipo));
-        return [f.movimientos.length ? todos.length : null, todos.length ? _dia(todos[todos.length - 1].dia) : null];
+        return [f.movimientos.length && !f.soloSuCobro ? todos.length : null, todos.length ? _dia(todos[todos.length - 1].dia) : null];
       })(),
       f.totalVenta, f.estatus, f.saldo, _dia(f.pagadaEl)];
     let n = null;

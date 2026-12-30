@@ -1,11 +1,11 @@
 'use strict';
 
-jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn() }));
+jest.mock('./FichaEfectivo.model', () => ({ find: jest.fn(), findOneAndUpdate: jest.fn() }));
 jest.mock('../banks/BankMovement.model', () => ({ find: jest.fn() }));
 
 const FichaEfectivo = require('./FichaEfectivo.model');
 const BankMovement = require('../banks/BankMovement.model');
-const { foliosDelCampo, enVentana, resumir, listar } = require('./reportes-por-facturar.fichas-depositos');
+const { foliosDelCampo, enVentana, resumir, listar, conciliar, deshacerConciliacion } = require('./reportes-por-facturar.fichas-depositos');
 
 const consulta = docs => {
   const q = { sort: () => q, limit: () => q, select: () => q, lean: async () => docs };
@@ -135,5 +135,66 @@ describe('deFicha: depósitos de una ficha al darle Ver (2026-12-29)', () => {
     expect(rx.test('01015')).toBe(true);
     expect(rx.test('11015')).toBe(false);
     expect(r.numDepositos).toBe(1);
+  });
+});
+
+describe('conciliación manual del faltante (2026-12-30)', () => {
+  const con = (cm, ficha = F12004) => ({ ...ficha, conciliacionManual: cm });
+  const suyos = () => MOVS.filter(m => m.ficha === '12004').map(m => ({ ...m, como: 'campo' }));
+  const FALTA = 208410.57; // 426,225.58 − 217,815.01
+  const usuario = { _id: 'u1', nombre: 'cristian' };
+  let guardado;
+  beforeEach(() => {
+    BankMovement.find.mockReset().mockImplementation(f => consulta(f.ficha ? MOVS.filter(m => m.ficha === '12004') : []));
+    FichaEfectivo.findOneAndUpdate.mockReset().mockImplementation((filtro, cambio) => {
+      guardado = { filtro, cambio };
+      return { lean: async () => ({ ...F12004, ...cambio.$set, conciliacionHistorial: [cambio.$push.conciliacionHistorial] }) };
+    });
+  });
+
+  test('aceptada la diferencia queda manual; si la ficha o los depósitos cambian deja de valer', () => {
+    expect(resumir(F12004, suyos())).toMatchObject({ diferencia: FALTA, cuadre: 'falta', conciliacionVencida: false });
+    expect(resumir(con({ diferencia: FALTA }), suyos())).toMatchObject({ diferencia: FALTA, cuadre: 'manual', conciliacionVencida: false });
+    expect(resumir(con({ diferencia: FALTA - 500 }), suyos())).toMatchObject({ cuadre: 'falta', conciliacionVencida: true });
+    expect(resumir(con({ diferencia: FALTA }), []).cuadre).toBe('sin');
+  });
+
+  test('si después cuadra con sus depósitos, dice cuadra', () => {
+    const movs = [...suyos(), { ...mv('1', '12004', '2026-12-17', FALTA), como: 'campo' }];
+    expect(resumir(con({ diferencia: FALTA }), movs)).toMatchObject({ cuadre: 'cuadra', conciliacionVencida: false });
+  });
+
+  test('conciliar guarda motivo, quién y la diferencia, y no toca los totales', async () => {
+    const r = await conciliar({ ficha: F12004, motivo: '  Caja lo depositó en enero ', diferencia: FALTA }, usuario);
+    expect(r).toMatchObject({ cuadre: 'manual', total: 426225.58, diferencia: FALTA });
+    expect(guardado.cambio.$set.conciliacionManual).toMatchObject({ motivo: 'Caja lo depositó en enero', diferencia: FALTA, por: { id: 'u1', nombre: 'cristian' } });
+    expect(Object.keys(guardado.cambio.$set)).toEqual(['conciliacionManual']);
+    expect(guardado.cambio.$push.conciliacionHistorial.accion).toBe('conciliar');
+    expect(guardado.filtro).toMatchObject({ estado: 'vigente', 'totales.totalEntregar': 426225.58 });
+  });
+
+  test('no concilia sin motivo, cancelada, con otra diferencia, ya conciliada o sin depósitos', async () => {
+    const ok = { ficha: F12004, motivo: 'motivo bueno', diferencia: FALTA };
+    await expect(conciliar({ ...ok, motivo: ' a ' }, usuario)).rejects.toThrow(/motivo/);
+    await expect(conciliar({ ...ok, ficha: { ...F12004, estado: 'cancelada' } }, usuario)).rejects.toThrow(/cancelada/);
+    await expect(conciliar({ ...ok, diferencia: FALTA - 10 }, usuario)).rejects.toThrow(/cambiaron/);
+    await expect(conciliar({ ...ok, diferencia: undefined }, usuario)).rejects.toThrow(/diferencia/);
+    await expect(conciliar({ ...ok, ficha: con({ diferencia: FALTA }) }, usuario)).rejects.toThrow(/ya está conciliada/);
+    BankMovement.find.mockImplementation(() => consulta([]));
+    await expect(conciliar(ok, usuario)).rejects.toThrow(/no tiene depósitos/);
+    expect(FichaEfectivo.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  test('si alguien más la cambió, avisa y no guarda encima', async () => {
+    FichaEfectivo.findOneAndUpdate.mockReturnValue({ lean: async () => null });
+    await expect(conciliar({ ficha: F12004, motivo: 'motivo bueno', diferencia: FALTA }, usuario)).rejects.toThrow(/cambió/);
+  });
+
+  test('deshacer regresa la ficha a faltante y deja historial', async () => {
+    const r = await deshacerConciliacion({ ficha: con({ diferencia: FALTA, en: 'x' }), motivo: 'fue un error' }, usuario);
+    expect(r.cuadre).toBe('falta');
+    expect(guardado.cambio.$set.conciliacionManual).toBeNull();
+    expect(guardado.cambio.$push.conciliacionHistorial).toMatchObject({ accion: 'deshacer', diferencia: FALTA, motivo: 'fue un error' });
+    await expect(deshacerConciliacion({ ficha: F12004, motivo: 'fue un error' }, usuario)).rejects.toThrow(/no está conciliada/);
   });
 });

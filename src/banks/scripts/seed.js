@@ -92,6 +92,7 @@ const PERM_META = {
   'reportes:fichas-efectivo:mover-ficha': { label: 'Fichas de efectivo: mover ventas a otra ficha guardada (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:fuera-plazo': { label: 'Fichas de efectivo: ventas fuera de plazo, desbloquear fichas (solo el administrador puede asignarlo)', module: 'Visor' },
   'reportes:fichas-efectivo:depositos': { label: 'Fichas de efectivo: ver los depósitos de cada ficha (solo el administrador puede asignarlo)', module: 'Visor' },
+  'reportes:fichas-efectivo:conciliar': { label: 'Fichas de efectivo: conciliar manualmente un faltante (solo el administrador puede asignarlo)', module: 'Visor' },
   'visor:cierre-mes:revertir': { label: 'Revertir cierre de mes',   module: 'Visor' },
   'drive:read':         { label: 'Google Drive (leer)',             module: 'Drive' },
   'drive:import':       { label: 'Google Drive (importar)',         module: 'Drive' },

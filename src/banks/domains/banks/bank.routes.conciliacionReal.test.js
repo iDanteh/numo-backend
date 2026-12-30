@@ -62,6 +62,10 @@ jest.mock('./estado-cuenta-pdf', () => ({
   parseEstadoCuentaReal: jest.fn(),
 }));
 
+jest.mock('./conciliacion-manual-poliza-movimientos.service', () => ({
+  getMovimientosPorPoliza: jest.fn(),
+}));
+
 jest.mock('./estado-cuenta-auditoria.service', () => ({
   registrarAuditoriaEstadoCuenta: jest.fn().mockResolvedValue(undefined),
   buscarArchivoDuplicado: jest.fn().mockResolvedValue(null),
@@ -78,6 +82,7 @@ const express = require('express');
 const request = require('supertest');
 const router  = require('./bank.routes');
 const conciliacionRealService = require('./conciliacion-real.service');
+const { getMovimientosPorPoliza } = require('./conciliacion-manual-poliza-movimientos.service');
 const { parseEstadoCuentaReal } = require('./estado-cuenta-pdf');
 const estadoCuentaAuditoriaService = require('./estado-cuenta-auditoria.service');
 const { PERMISSIONS } = require('../../../shared/config/rbac');
@@ -439,6 +444,67 @@ describe('GET /conciliacion-real/corridas/:runId/cruce-polizas', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual(cruce);
     expect(conciliacionRealService.obtenerCruceConPolizas).toHaveBeenCalledWith('run-1');
+  });
+});
+
+// GET /conciliacion-real/polizas/:polizaId/movimientos — ver movimientos de la póliza
+// (2026-12-30, pedido explícito del usuario). Mismo permiso que cruce-polizas: vive en
+// Bancos, no en Pólizas, a propósito (ver cabecera del servicio).
+describe('GET /conciliacion-real/polizas/:polizaId/movimientos', () => {
+  let app;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = appConRouter();
+  });
+
+  test('403 sin ningún permiso otorgado (simula no autenticado)', async () => {
+    const res = await request(app).get('/conciliacion-real/polizas/348/movimientos');
+
+    expect(res.status).toBe(403);
+    expect(getMovimientosPorPoliza).not.toHaveBeenCalled();
+  });
+
+  test('403 con banks:read pero SIN banks:conciliacion-real (segundo candado de sección)', async () => {
+    const res = await request(app)
+      .get('/conciliacion-real/polizas/348/movimientos')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ]));
+
+    expect(res.status).toBe(403);
+    expect(getMovimientosPorPoliza).not.toHaveBeenCalled();
+  });
+
+  test('404 cuando la póliza no existe', async () => {
+    getMovimientosPorPoliza.mockRejectedValue(new NotFoundError('Póliza'));
+
+    const res = await request(app)
+      .get('/conciliacion-real/polizas/no-existe/movimientos')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    expect(res.status).toBe(404);
+  });
+
+  test('happy path: delega en getMovimientosPorPoliza con el polizaId y la serie/folioExterno de la query', async () => {
+    const detalle = { polizaId: 348, polizaNumero: 802, tipo: 'I', fecha: '2026-10-15', estado: 'contabilizada', movimientos: [] };
+    getMovimientosPorPoliza.mockResolvedValue(detalle);
+
+    const res = await request(app)
+      .get('/conciliacion-real/polizas/348/movimientos?serie=E0&folioExterno=260700017')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(detalle);
+    expect(getMovimientosPorPoliza).toHaveBeenCalledWith('348', { serie: 'E0', folioExterno: '260700017' });
+  });
+
+  test('sin serie/folioExterno en la query, se llaman como null (no "undefined" string)', async () => {
+    getMovimientosPorPoliza.mockResolvedValue({ polizaId: 348, movimientos: [] });
+
+    await request(app)
+      .get('/conciliacion-real/polizas/348/movimientos')
+      .set('x-test-permissions', JSON.stringify([PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL]));
+
+    expect(getMovimientosPorPoliza).toHaveBeenCalledWith('348', { serie: null, folioExterno: null });
   });
 });
 

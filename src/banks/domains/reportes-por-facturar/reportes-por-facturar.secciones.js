@@ -105,7 +105,12 @@ function totalesPorForma(bloques) {
 }
 
 const _bloque = (extra, depositos) => {
-  const filas = depositos.map(d => { const fp = formaPagoDe(d); return { ...d, formaPago: fp.texto, _partes: fp.partes }; });
+  // El cobro en efectivo cuyo detalle ya va completo en el depósito de su venta, en este mismo bloque, no lo
+  // repite debajo (2026-12-30, pedido del usuario).
+  const detallados = new Set(depositos.filter(d => !d.efectivoDeVenta && d.pagoMixto)
+    .flatMap(d => (d.historialAbonos ?? []).flatMap(h => h.abonos.map(a => `${h.remision}|${a.movimiento}`))));
+  const repetido = d => !!d.efectivoDeVenta && d.efectivoDeVenta.every(m => detallados.has(`${d.remisiones[0]}|${m}`));
+  const filas = depositos.map(d => { const fp = formaPagoDe(d); return { ...d, formaPago: fp.texto, _partes: fp.partes, ...(repetido(d) ? { detalleEnDeposito: true } : {}) }; });
   const formas = Object.fromEntries(FORMAS.map(([f]) => [f, 0]));
   for (const d of filas) for (const [f, m] of Object.entries(d._partes)) formas[f] = _r2(formas[f] + m);
   for (const d of filas) delete d._partes;
@@ -354,6 +359,7 @@ function textoCierre(h, varias) {
 // Renglón de abono: FECHA | CLIENTE | movimiento… (2026-11-10, usuario: "después
 // de la fecha, el nombre del cliente"; letra 9 — se probó 11 y pidió regresar a 9).
 function _escribirAbonos(ws, d, n) {
+  if (d.detalleEnDeposito) return;
   // El efectivo de caja solo trae su cobro: el historial completo va una vez, en el depósito de su venta.
   const suyo = d.efectivoDeVenta;
   const historial = d.historialAbonos ?? [];

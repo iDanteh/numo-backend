@@ -58,6 +58,8 @@ const MAX_DIAS_RANGO = 31;
 // más días la petición se acerca al tiempo de espera de nginx (60 s).
 const MAX_DIAS_FICHA = 10;
 const canceladas = require('./reportes-por-facturar.fichas-canceladas');
+const { agregarPagoMixto } = require('./reportes-por-facturar.fichas-pago-mixto');
+const { formaDeNombre } = require('../cfdi-mapping/mostrador.service');
 const FECHA_RE = /^\d{4}-\d{2}-\d{2}$/;
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
 /**
@@ -418,6 +420,7 @@ async function _corteDeCaja({ rfc, serie, dia, seriesSucursal = [serie], seriesJ
         else if (ORIGEN_CONTADO.has(origen)) concepto = (facturada || previos) ? 'efectivoFacturado' : 'efectivoPorFacturar';
         const mov = { dia, serie, concepto, remision, factura: previos ? facturaKore : factura, cobro, fecha: k.fecha, importe: _r2(monto), _monto: monto, ...extra,
           deJunta: deOtraSucursal && juntas.has(_serie(c.serieVenta)),
+          ...(fps.length > 1 ? { _formasCobro: fps.map(f => ({ forma: formaDeNombre(f.nombre), importe: _r2((Number(f.monto) || 0) * factor) })) } : {}),
           fechaCreacion: c.fechaCreacion ?? k.fecha };
         if (concepto) _sumar(montos, detalle, mov);
         else pendientes.push({ ...mov, facturada, previo: previos, serieVenta: c.serieVenta, folioVenta: c.folioVenta });
@@ -1038,6 +1041,7 @@ function _sumar(montos, detalle, mov) {
   if (mov.saldoDespues != null) d.saldoDespues = mov.saldoDespues;
   if (mov.cobradoEl) d.cobradoEl = mov.cobradoEl;
   if (mov.fechaCreacion) Object.defineProperty(d, '_fechaCreacion', { value: mov.fechaCreacion, enumerable: false });
+  if (mov._formasCobro) Object.defineProperty(d, '_formasCobro', { value: mov._formasCobro, enumerable: false });
   if (['cobroOtraSucursalSinFactura', 'facturaCancelada'].includes(mov.concepto) && mov.fechaCreacion) d.remisionCreada = mov.fechaCreacion;
   if (mov.facturaCanceladaFolio) { d.facturaCanceladaFolio = mov.facturaCanceladaFolio; d.facturaCanceladaUuid = mov.facturaCanceladaUuid ?? null; }
   if (mov.facturaPosterior) { d.facturaPosterior = mov.facturaPosterior; d.facturaPosteriorDia = mov.facturaPosteriorDia; }
@@ -1490,6 +1494,8 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   _pendienteFacturar({ filas, detalle });
   const ajustesAplicados = await _aplicarAjustes({ rfc, series, fechaFin, filas, detalle, ajustes });
   _ordenarDetalle(detalle);
+  // Leyenda de las ventas con pago mixto (2026-12-30): solo informa.
+  advertencias.push(...await agregarPagoMixto({ rfc, filas: _cobrosEnEfectivo(detalle) }));
 
   const totales = _totalesDe(filas);
   const guardadas = require('./reportes-por-facturar.fichas-guardadas');
@@ -1516,6 +1522,8 @@ async function calcularFicha({ rfc, centroCostoId, fechaInicio, fechaFin, ajuste
   };
 }
 
+const _cobrosEnEfectivo = detalle => detalle.filter(d => ENTRADAS.includes(d.concepto) || SIN_FACTURA.includes(d.concepto));
+
 // Lo sin factura (no suma) va al final del anexo, con su desglose (2026-11-25).
 function _ordenarDetalle(detalle) {
   const _alFinal = d => (SIN_FACTURA.includes(d.concepto) ? 1 : 0);
@@ -1533,6 +1541,7 @@ const _totalesDe = filas => Object.fromEntries([...CONCEPTOS, 'totalEntregar'].m
 async function aplicarAjustesACalculo({ rfc, ficha, ajustes = null }) {
   const aj = await _aplicarAjustes({ rfc, series: ficha.series, fechaFin: ficha.fechaFin, filas: ficha.cortes, detalle: ficha.detalle, ajustes });
   _ordenarDetalle(ficha.detalle);
+  await agregarPagoMixto({ rfc, filas: ficha.detalle.filter(d => d.concepto === 'ventaAgregada' && !d.pagoMixto), soloMemoria: true });
   ficha.totales = _totalesDe(ficha.cortes);
   const guardadas = require('./reportes-por-facturar.fichas-guardadas');
   ficha.yaEnFicha = await guardadas.cajasYaGuardadas({ rfc, cajas: ficha.cortes.map(f => `${f.serie}|${f.dia}`) });

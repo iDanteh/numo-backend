@@ -288,3 +288,76 @@ describe('regresión: parseBankFile (plantilla oficial) no depende del parser de
     expect(movements).toHaveLength(1);
   });
 });
+
+// ── Santander / Azteca — placeholder "0000000" de numeroAutorizacion ─────────
+// Bug real encontrado en auditoría de dedup (2026-12-30): a diferencia de
+// buildBanamex/derivarIdsSantander/derivarIdsAzteca (bank-ids.js), parseSantander
+// y parseAzteca normalizaban numeroAutorizacion SIN el guard "=== '0' ? null".
+// normalizeAuthNum('0000000') devuelve '0' (truthy), nunca null por sí sola. Sin
+// el guard, dos movimientos reales distintos con el mismo placeholder y el mismo
+// monto (ej. ISR/intereses recurrentes, confirmado como placeholder real de
+// Santander) calzan en Capa 1b del dedup (bank.service.js: banco+numeroAutorizacion
+// +monto SIN ventana de fecha) y el segundo nunca se inserta.
+async function bufferSantanderPosicional(filas) {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Santander');
+  // [fecha, hora, sucursal, concepto, signo, monto, saldo, autorizacion, extra]
+  for (const [fecha, concepto, signo, monto, saldo, autorizacion] of filas) {
+    ws.addRow([fecha, '', '', concepto, signo, monto, saldo, autorizacion, '']);
+  }
+  const sig = wb.addWorksheet(TEMPLATE_SIGNATURE_SHEET);
+  sig.getCell('A1').value = TEMPLATE_SIGNATURE_VALUE;
+  return wb.xlsx.writeBuffer();
+}
+
+async function bufferAztecaPosicional(filas) {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Azteca');
+  // [fecha, fecha_dup, concepto, deposito, retiro, saldo, autorizacion]
+  for (const [fecha, concepto, deposito, retiro, saldo, autorizacion] of filas) {
+    ws.addRow([fecha, fecha, concepto, deposito, retiro, saldo, autorizacion]);
+  }
+  const sig = wb.addWorksheet(TEMPLATE_SIGNATURE_SHEET);
+  sig.getCell('A1').value = TEMPLATE_SIGNATURE_VALUE;
+  return wb.xlsx.writeBuffer();
+}
+
+describe('parseBankFile — Santander', () => {
+  test('placeholder "0000000" en ID Autorización sale null, no "0" (evita falso positivo de Capa 1b)', async () => {
+    const buffer = await bufferSantanderPosicional([
+      [new Date('2026-01-31T00:00:00.000Z'), 'ISR RETENIDO', '-', 50, 1000, '0000000'],
+      [new Date('2026-02-28T00:00:00.000Z'), 'ISR RETENIDO', '-', 50, 2000, '0000000'],
+    ]);
+
+    const { movements } = await parseBankFile(buffer, 'Santander');
+
+    expect(movements).toHaveLength(2);
+    expect(movements[0].numeroAutorizacion).toBeNull();
+    expect(movements[1].numeroAutorizacion).toBeNull();
+  });
+
+  test('ID Autorización real (no placeholder) se conserva normalizado', async () => {
+    const buffer = await bufferSantanderPosicional([
+      [new Date('2026-01-31T00:00:00.000Z'), 'SPEI RECIBIDO', '+', 500, 1500, '00199480'],
+    ]);
+
+    const { movements } = await parseBankFile(buffer, 'Santander');
+
+    expect(movements[0].numeroAutorizacion).toBe('199480');
+  });
+});
+
+describe('parseBankFile — Azteca', () => {
+  test('mismo guard que Santander: placeholder "0000000" sale null, no "0"', async () => {
+    const buffer = await bufferAztecaPosicional([
+      [new Date('2026-01-31T00:00:00.000Z'), 'CARGO RECURRENTE', null, -50, 1000, '0000000'],
+      [new Date('2026-02-28T00:00:00.000Z'), 'CARGO RECURRENTE', null, -50, 2000, '0000000'],
+    ]);
+
+    const { movements } = await parseBankFile(buffer, 'Azteca');
+
+    expect(movements).toHaveLength(2);
+    expect(movements[0].numeroAutorizacion).toBeNull();
+    expect(movements[1].numeroAutorizacion).toBeNull();
+  });
+});

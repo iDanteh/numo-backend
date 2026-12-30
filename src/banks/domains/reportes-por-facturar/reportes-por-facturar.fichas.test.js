@@ -489,6 +489,27 @@ test('_mostradorKoreEfectivo: saldo a favor se resta salvo lo compensado con APA
   expect(filas[0].mostradorKoreEfectivo).toBe(1774.61); // 10,000 − (1,767.11 + 6,388.28) − puntos 70
 });
 
+// 2026-12-30 (pedido del usuario, ficha 12022): lo pagado de más con tarjeta en una venta no se resta del efectivo
+// de las demás (I0-261200286: 5 cobros en efectivo = 51,777.28 y salía 51,771.74).
+test('_mostradorKoreEfectivo: tarjeta por encima de lo facturado de su venta no baja el efectivo', async () => {
+  const k = (monto, nombre, serieOrigen = 'CPF') => ({ serieOrigen, fecha: '2026-12-28T18:00:00Z', monto: serieOrigen === 'APA' ? monto : -monto,
+    formasPago: [{ nombre, claveSat: { EFECTIVO: '01', 'SALDO A FAVOR': '30' }[nombre] ?? '28', monto }] });
+  const ventas = [['428', 38830.42, k(45043.29, 'EFECTIVO')], ['463', 601.44, k(697.67, 'EFECTIVO')], ['464', 1259.37, k(1460.87, 'EFECTIVO')],
+    ['465', 474.84, k(807.41, 'TARJETA DE DEBITO'), k(251.06, 'SALDO A FAVOR', 'APA')], ['466', 1933.3, k(2242.63, 'TARJETA DE CREDITO')],
+    ['472', 3814.27, k(4424.55, 'EFECTIVO')], ['474', 266.55, k(309.2, 'TARJETA DE CREDITO')], ['476', 130.09, k(150.9, 'EFECTIVO')], ['477', 216.43, k(251.06, 'SALDO A FAVOR')]];
+  const G = { uuid: 'U286', serie: 'I0', folio: '286', total: 55130.98, receptor: { rfc: 'XAXX010101000' }, global: true, source: 'ERP' };
+  const calcular = async conceptos => {
+    const filas = [{ serie: 'A0', dia: '2026-12-28' }];
+    CFDI.find.mockImplementation(q => lean(q.source === 'SAT' ? [{ serie: 'I0', folio: '286', conceptos }] : [G]));
+    erp.obtenerDesglosesCobroPorFactura.mockResolvedValueOnce(ventas.map(([folioVenta, , ...cobros]) => ({ serieVenta: 'I0', folioVenta, cobros })));
+    await fichas._mostradorKoreEfectivo({ rfc: 'X', filas, detalle: [{ serie: 'A0', dia: '2026-12-28', factura: 'I0-286' }], propias: new Set(['A0', 'I0']) });
+    return filas[0].mostradorGlobales[0];
+  };
+  expect(await calcular(ventas.map(([noIdentificacion, importe]) => ({ noIdentificacion, importe })))).toEqual({ factura: 'I0-286', total: 55130.98, noEfectivo: 3353.7, efectivo: 51777.28 });
+  // Sin el XML del SAT todavía: como antes.
+  expect((await calcular([])).efectivo).toBe(51771.74);
+});
+
 // 2026-12-15 (pedido del usuario; revisión 1–14 dic, 39 casos): saldo a favor de una DEV hecha ANTES de
 // timbrar la venta original (o sin factura), cobrada en EFECTIVO y de otra global → no se resta (B0 11-dic
 // B0-261203466 $244.01 → B0-261203474). Si la venta original se pagó con tarjeta, se resta como antes.
@@ -863,4 +884,12 @@ test('calcularFicha: la venta con pago mixto lleva la leyenda y los totales no c
   });
   expect(con.totales).toEqual(sin.totales);
   delete BankMovement.find;
+});
+
+test('diasAnteriores: lo cobrado antes y facturado hoy, sin ventas agregadas ni lo sin factura (2026-12-30)', () => {
+  const d = (concepto, importe, cobradoEl, extra) => ({ serie: 'A0', dia: '2026-12-28', concepto, importe, cobradoEl, ...extra });
+  expect(fichas.diasAnteriores([d('consignacionFacturada', 10), d('consignacionFacturada', 7.1, '2026-07-04'), d('consignacionFacturada', 0.2, '2026-07-04'),
+    d('ventaAgregada', 5, '2026-07-04'), d('efectivoPorFacturar', 3, '2026-07-04'), d('efectivoFacturado', 1, '2026-07-04', { saldoFavorDe: 'x' })]))
+    .toEqual([{ serie: 'A0', dia: '2026-12-28', concepto: 'consignacionFacturada', cobradoEl: '2026-07-04', importe: 7.3 }]);
+  expect(fichas.diasAnteriores(undefined)).toEqual([]);
 });

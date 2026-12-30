@@ -13,7 +13,8 @@
  */
 
 const OrdenanteCliente = require('./OrdenanteCliente.model');
-const { extraerHuella, huellasDe, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
+const { textoSpei, extraerHuella, huellasDe, bancoOrigen, mismoCliente, palabraBusqueda, extraerFolios, extraerFoliosCortos } = require('./huella-ordenante');
+const porImporte = require('./venta-por-importe');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_PUBLICO_GENERAL = 'XAXX010101000';
@@ -441,11 +442,19 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
       deCatalogo = (await catalogo.clientesPorEmisor(m.ordenantePdf.nombre).catch(() => []))
         .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true, deEstadoCuenta: true }));
     }
+    // 2026-12-29 (pedido del usuario): sin nada de lo anterior, el nombre que escribió quien paga en el
+    // concepto del SPEI ("pago se materialea Naldi Calle" = NALDI CALLEJA), contra el catálogo.
+    const texto = !hist.length && !deFolio.length && !deCatalogo.length ? textoSpei(m.banco, m.concepto) : null;
+    if (texto) {
+      deCatalogo = (await catalogo.clientesPorConcepto(texto).catch(() => []))
+        .map(c => ({ rfc: c.rfc, nombre: c.nombre, depositos: 0, total: 0, ultimoPago: null, facturas: [], deCatalogo: true, deConcepto: true }));
+    }
     return [...deFolio, ...hist, ...deCatalogo];
   };
   const _fila = (m, h, candidatos) => ({
     ..._base(m), huella: h ? { tipo: h.tipo, valor: h.valor } : null, candidatos,
-    ventaSugerida: _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
+    // La calculada solo por importe era de cuando no tenía cliente probable: se vuelve a calcular.
+    ventaSugerida: ventas.get(String(m._id))?.porImporte ? null : _ventaParaPantalla(ventas.get(String(m._id)), _montoPorAplicar(m)),
   });
   for (const { m, h } of conHuella) {
     const candidatos = await _conCliente(m, h);
@@ -470,6 +479,12 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
       d.ventaSugerida = _ventaParaPantalla(ventas.get(d.id), _montoPorAplicar(d));
     }
   }
+  // Sin cliente probable: la única venta pendiente con ese importe exacto (2026-12-29, solo sugerencia).
+  for (const d of todosLos) {
+    const v = porImporte.aplica(d) ? ventas.get(d.id) : null;
+    if (v?.porImporte) d.ventaSugerida = _ventaParaPantalla(v, _montoPorAplicar(d));
+  }
+  await _quitarImporteYaLigado(todosLos.filter(d => d.ventaSugerida?.tipo === porImporte.TIPO));
   await _pegarFichasEfectivo(todosLos.filter(d => d.clase === 'efectivo'));
   // Otros ingresos / posible anticipo cuando ninguna venta cuadra (2026-12-16).
   const sinPend = todosLos.filter(d => d.candidatos.length && d.ventaSugerida?.sinPendientes && !d.ventaSugerida?.tipo && !d.ventaSugerida?.aproximadas?.length);
@@ -486,7 +501,7 @@ async function sugerencias({ banco, todos = false, estatus = 'no_identificados' 
   }
   // Vista normal: los que tienen cliente probable y los ya clasificados (no son de un cliente
   // o ya están ligados con variación). "Ver todos" agrega los que no traen dato ni historial.
-  const visibles = todosLos.filter(d => todos || d.candidatos.length || d.clase !== 'cliente' || d.claseDetalle === 'Sin rastreabilidad')
+  const visibles = todosLos.filter(d => todos || d.candidatos.length || d.clase !== 'cliente' || d.claseDetalle === 'Sin rastreabilidad' || d.ventaSugerida?.tipo)
     .sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
   return {
     resumen: {
@@ -1206,11 +1221,38 @@ async function _traerNotasDeConceptos({ ids = null } = {}) {
   return nuevas;
 }
 
+/**
+ * Venta sugerida solo por importe de los depósitos sin cliente probable (venta-por-importe.js).
+ * De día solo pregunta a Kore si hay alguno sin calcular; ya con la lista, se revisan todos.
+ */
+async function _calcularPorImporte(sinIdentificar, { soloNuevos = false } = {}) {
+  const buscan = sinIdentificar.filter(porImporte.aplica);
+  if (!buscan.length || (soloNuevos && buscan.every(d => d.ventaSugerida))) return { depositos: 0, conVenta: 0 };
+  const VentaSugerida = require('./VentaSugerida.model');
+  const conMonto = d => ({ id: d.id, fecha: d.fecha, monto: _montoPorAplicar(d) });
+  const pares = porImporte.emparejar(buscan.map(conMonto), sinIdentificar.filter(d => d.clase !== 'variacion').map(conMonto), await porImporte.cuentasConSaldo());
+  // Una venta con otro depósito ya ligado en Bancos no se sugiere.
+  const elegidas = [...pares.values()].map(c => ({ ...c }));
+  await _pegarDepositosLigados(elegidas);
+  const ligadas = new Set(elegidas.filter(c => c.depositosLigados.length).map(c => c.id));
+  const cuentaDe = d => { const c = pares.get(d.id); return c && !ligadas.has(c.id) ? c : null; };
+  await VentaSugerida.bulkWrite(buscan.map(d => porImporte.op(d, _montoPorAplicar(d), cuentaDe(d))), { ordered: false });
+  return { depositos: buscan.length, conVenta: buscan.filter(cuentaDe).length };
+}
+
+/** La venta sugerida por importe que ya se ligó a un depósito en Bancos deja de sugerirse sin esperar al recálculo. */
+async function _quitarImporteYaLigado(depositos) {
+  const cuentas = depositos.map(d => ({ ...d.ventaSugerida.cuentas[0], d }));
+  await _pegarDepositosLigados(cuentas);
+  for (const c of cuentas) if (c.depositosLigados.length) c.d.ventaSugerida = { ...c.d.ventaSugerida, tipo: null, nombre: null, cuentas: [] };
+}
+
 async function _calcularVentas({ soloNuevos }) {
   const VentaSugerida = require('./VentaSugerida.model');
   const inicio = Date.now();
   await _traerNotasDeConceptos().catch(err => console.warn(`[CuentasClientes] notas del concepto: ${err.message}`));
-  let { depositos } = await sugerencias({ estatus: 'ambos' });
+  let { depositos } = await sugerencias({ todos: true, estatus: 'ambos' });
+  const sinIdentificar = depositos;
   let plataformas = depositos.filter(d => !d.candidatos.length && d.clase === 'plataforma' && CLIENTE_PLATAFORMA[d.claseDetalle]);
   depositos = depositos.filter(d => d.candidatos.length);
   // Cálculos viejos (antes del 14-dic: sin ventas sugeridas ni "posible anticipo"): se rehacen de
@@ -1246,7 +1288,11 @@ async function _calcularVentas({ soloNuevos }) {
     ops.push(op);
   }
   if (ops.length) await VentaSugerida.bulkWrite(ops, { ordered: false });
-  return { depositos: depositos.length + plataformas.length, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
+  // Al final y aparte: si Kore falla aquí, lo de los clientes probables ya quedó guardado.
+  const imp = await _calcularPorImporte(sinIdentificar, { soloNuevos })
+    .catch(err => { console.warn(`[CuentasClientes] venta por importe: ${err.message}`); return { depositos: 0, conVenta: 0 }; });
+  conVenta += imp.conVenta;
+  return { depositos: depositos.length + plataformas.length + imp.depositos, conVenta, clientes: porCliente.size, segundos: Math.round((Date.now() - inicio) / 1000) };
 }
 
 /**
@@ -1261,7 +1307,15 @@ async function recalcularVentaDeposito(id) {
   const d = depositos.find(x => x.id === String(id));
   if (!d) return null; // ya se identificó
   const liquidacion = _liquidacionLigadas(d);
-  if (!d.candidatos?.length) return { ventaSugerida: null, liquidacion: await liquidacion, candidatos: [] };
+  if (!d.candidatos?.length) {
+    let v = d.ventaSugerida?.tipo === porImporte.TIPO ? d.ventaSugerida : null;
+    // Solo por importe: se confirma en Kore que esa venta siga pendiente con ese saldo.
+    if (v && !(await porImporte.siguePendiente(v.cuentas[0], _montoPorAplicar(d)))) {
+      await VentaSugerida.bulkWrite([porImporte.op(d, _montoPorAplicar(d), null)]);
+      v = null;
+    }
+    return { ventaSugerida: v, liquidacion: await liquidacion, candidatos: [] };
+  }
   const { op } = await _opVenta(d, new Map());
   await VentaSugerida.bulkWrite([op]);
   const v = await VentaSugerida.findOne({ movId: d.id }).lean();
@@ -1373,6 +1427,7 @@ async function _opVenta(d, porCliente, { soloGuardado = false } = {}) {
         cuentas: (elegido?.cuentas ?? []).map(limpia), alternativas: elegido?.alternativas ?? 0,
         aproximadas: elegido ? [] : (aprox?.aproximadas ?? []).map(a => ({ cuenta: limpia(a.cuenta), dif: a.dif, porDescuento: !!a.porDescuento })),
         advertencia: elegido ? null : advertencia, calculadoEn: new Date(),
+        porImporte: false,
         // Si Kore no respondió no se sabe: no se marca como anticipo.
         sinPendientes: !elegido && consultados > 0 && !conPendientes && !advertencia && !falta,
       } },
@@ -1553,8 +1608,9 @@ async function excel({ q, tipo, banco } = {}) {
         ws2.addRow({ fecha: _f(d.fecha), banco: d.banco, folio: d.folio, aut: d.numeroAutorizacion, dep: d.deposito, clase,
           tipo: d.huella ? (ETQ[d.huella.tipo] ?? d.huella.tipo) : '', valor: d.huella?.valor ?? '', concepto: d.concepto,
           venta: d.yaLigado ? d.yaLigado.facturas.join(', ') : (d.efectivo?.fichas?.find(f => f.cuadra) ? `Ficha ${d.efectivo.fichas.find(f => f.cuadra).folio}`
-            : (v?.tipo === 'plataforma' ? _textoPlataforma(v) : '')),
-          como: d.sugerencia ? `${d.sugerencia.tipo === 'anticipo' ? 'Posible anticipo' : 'Otros ingresos'}: ${d.sugerencia.motivo}` : '' });
+            : (v?.tipo === 'plataforma' ? _textoPlataforma(v)
+              : v?.tipo === porImporte.TIPO ? `${v.cuentas[0].factura || v.cuentas[0].remision} · ${v.nombre ?? 'sin nombre'}` : '')),
+          como: v?.tipo === porImporte.TIPO ? 'Solo coincide el importe: confirmar antes de ligar' : d.sugerencia ? `${d.sugerencia.tipo === 'anticipo' ? 'Posible anticipo' : 'Otros ingresos'}: ${d.sugerencia.motivo}` : '' });
         continue;
       }
       for (const cl of d.candidatos) {
@@ -1586,4 +1642,4 @@ async function excel({ q, tipo, banco } = {}) {
 
 module.exports = {
   _masReciente, _ventaVieja, reconstruir, listar, sugerencias, pendientesCliente, historial, excel, calcularVentasSugeridas, calcularTrasCarga, recalcularVentaDeposito,
-  ventasPlataforma, _calcPlataforma, _traerNotasDeConceptos, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, sugerenciaSinVenta, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };
+  ventasPlataforma, _calcPlataforma, _calcularPorImporte, _quitarImporteYaLigado, _traerNotasDeConceptos, _opPlataforma, _marcarParticipacion, _mejorCoincidencia, _yaLigado, clasificar, sugerenciaSinVenta, _descuentoDeCuenta, _liquidacionDeCuenta, APROX_PCT, APROX_MAX };

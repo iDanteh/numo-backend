@@ -75,6 +75,18 @@ test('dos pagos en efectivo (Antonina), solo transferencia o un pago cancelado: 
   expect(armarPagoMixto(null)).toBeNull();
 });
 
+test('caso A0-261203917: la memoria trae la bonificación en `origen` con la forma en null; sale con su fecha', () => {
+  const m = (fecha, movimiento, forma, importe, saldo, origen = null) => ({ fecha, movimiento, origen, forma, importe, saldo, idNumo: null });
+  const r = armarPagoMixto([
+    m('2026-12-23T14:29:59Z', 'CPF-261203799', 'EFECTIVO', 11963.18, 21333.88),
+    m('2026-12-23T14:30:45Z', 'CPF-261203801', 'EFECTIVO', 2, 21331.88),
+    m('2026-12-23T14:39:09.043Z', 'CPF-261203803', 'TRANSFERENCIA', 20000, 1331.88),
+    m('2026-12-23T14:39:09.214Z', 'RET-261216411', null, 1331.88, 0, 'BON-334859'),
+  ]);
+  expect(r.ajustes).toEqual([{ tipo: 'Bonificación', folio: 'BON-334859', fecha: '2026-12-23', importe: 1331.88 }]);
+  expect([...r.pagos, ...r.ajustes].reduce((t, x) => t + x.importe, 0)).toBeCloseTo(33297.06, 2);
+});
+
 test('un solo cobro con dos formas: cada parte con su importe', () => {
   const r = armarPagoMixto([{ fecha: '2026-12-24T18:00:00Z', movimiento: 'CPF-1', forma: 'EFECTIVO + TARJETA DE DEBITO', importe: 300, saldo: 50 }], [],
     new Map([['CPF-1', [{ forma: 'efectivo', importe: 100 }, { forma: 'tarjeta', importe: 200 }]]]));

@@ -3,7 +3,7 @@
 // Catálogo de clientes de Kore para Reportes › Cuentas y clientes (2026-12-11).
 // Se carga desde el Excel "Clientes-ids" que se baja de Kore (id, Nombrecte, rfc...).
 const { ClienteCatalogo, CatalogoCarga } = require('./ClienteCatalogo.model');
-const { _palabras, _norm, coincideEmisor, palabrasEmisor } = require('./huella-ordenante');
+const { paresDeTexto, nombreEnTexto, _palabras, _norm, coincideEmisor, palabrasEmisor } = require('./huella-ordenante');
 const { BadRequestError } = require('../../shared/errors/AppError');
 
 const RFC_GENERICOS = new Set(['XAXX010101000', 'XEXX010101000']);
@@ -288,4 +288,29 @@ async function clientesPorEmisor(emisor) {
   return res;
 }
 
-module.exports = { cargarExcel, estado, clientesPorEmisor, buscar, fichaCliente, duplicados, resumenDuplicados, excelDuplicados, _rfc, _nombreInvalido };
+const _cacheConcepto = new Map();
+
+/**
+ * Cliente cuyo nombre completo escribió quien paga en el concepto de un SPEI (2026-12-29, pedido del
+ * usuario). Solo si es UNO: con dos clientes distintos posibles no se sugiere ninguno.
+ */
+async function clientesPorConcepto(texto) {
+  const clave = String(texto ?? '').trim().toUpperCase();
+  if (_cacheConcepto.has(clave)) return _cacheConcepto.get(clave);
+  const pares = paresDeTexto(texto);
+  let res = [];
+  if (pares.length) {
+    const docs = await ClienteCatalogo.find({ $or: pares.map(({ a, b, prefijo }) => ({
+      $and: [{ palabras: a }, { palabras: prefijo ? new RegExp(`^${b}`) : b }] })) }).limit(500).lean();
+    const ok = docs.filter(d => !d.nombreInvalido && nombreEnTexto(texto, d.nombre));
+    if (docs.length < 500 && new Set(ok.map(d => d.rfc || _norm(d.nombre))).size === 1) res = [ok[0]];
+    // El mismo cliente dado de alta con y sin RFC: se queda el que tiene RFC.
+    else if (docs.length < 500 && ok.length && new Set(ok.map(d => _norm(d.nombre))).size === 1
+      && new Set(ok.map(d => d.rfc).filter(Boolean)).size === 1) res = [ok.find(d => d.rfc)];
+  }
+  res = res.map(d => ({ rfc: d.rfc, nombre: d.nombre, kid: d.kid }));
+  _cacheConcepto.set(clave, res);
+  return res;
+}
+
+module.exports = { clientesPorConcepto, cargarExcel, estado, clientesPorEmisor, buscar, fichaCliente, duplicados, resumenDuplicados, excelDuplicados, _rfc, _nombreInvalido };

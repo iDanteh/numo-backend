@@ -25,8 +25,9 @@ const ventaSugeridaSchema = new mongoose.Schema({
   // 'suma' = varias cuentas cuyos saldos suman el depósito · 'descuento' = una cuyo saldo con
   // el descuento de pronto pago cuadra · 'descuento_vencido' = con pronto pago a todas, también a las
   // que ya no lo tenían (cuenta.conDescuento.vencido) · null = ninguna cuadra
+  // 'importe_unico' = sin cliente probable: la única cuenta pendiente de todo Kore con ese saldo
   // 'plataforma' = depósito de Shopify / Stripe: venta(s) en línea de Kore menos la comisión
-  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', 'descuento_vencido', 'plataforma', null], default: null },
+  tipo:      { type: String, enum: ['saldo', 'total', 'suma', 'descuento', 'descuento_vencido', 'plataforma', 'importe_unico', null], default: null },
   cuentas:   { type: [cuentaSchema], default: [] },
   // Sin coincidencia exacta: las cuentas cuyo saldo se acerca al depósito (las 3 más cercanas),
   // de la más cercana a la más lejana, con la diferencia (depósito − saldo).
@@ -36,6 +37,8 @@ const ventaSugeridaSchema = new mongoose.Schema({
   // Solo tipo 'plataforma': procesador, total de las ventas, comisión ($ y %) y, si no hubo
   // ventas sueltas que cuadren, el tramo de días seguidos.
   plataforma: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Calculada solo por importe, sin cliente probable (2026-12-29, venta-por-importe.js)
+  porImporte: { type: Boolean, default: false },
   advertencia:  { type: String, default: null },
   // Posible anticipo (2026-12-14): ningún cliente probable tiene cuentas con saldo en Kore.
   sinPendientes: { type: Boolean, default: false },

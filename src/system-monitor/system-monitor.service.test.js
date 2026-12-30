@@ -14,11 +14,20 @@ jest.mock('./traffic-tracker.middleware', () => ({
 jest.mock('./event-loop-lag.util', () => ({
   leerYReiniciarLagMs: jest.fn(),
 }));
+jest.mock('./system-monitor-historial.service', () => ({
+  getUltimoShutdown: jest.fn(),
+  getUltimoSnapshotTs: jest.fn(),
+}));
 
 const { checkMongoOk, checkPostgresOk } = require('../shared/utils/db-health');
 const tracker = require('./traffic-tracker.middleware');
 const eventLoopLag = require('./event-loop-lag.util');
-const { getSnapshot, construirSnapshot, calcularEstadoGeneral } = require('./system-monitor.service');
+const historialSvc = require('./system-monitor-historial.service');
+const {
+  getSnapshot, construirSnapshot, calcularEstadoGeneral,
+  construirDiagnosticoReinicio, obtenerDiagnosticoReinicio, calcularIpsRecientes,
+  _resetDiagnosticoReinicioParaTests,
+} = require('./system-monitor.service');
 
 // ahoraMs fijo, alineado a un minuto exacto (evita ambigüedad de a qué "minuto en
 // curso" pertenece cada bucket de prueba).
@@ -315,6 +324,9 @@ describe('getSnapshot (orquestador impuro — mongoose/sequelize/tracker/process
     jest.clearAllMocks();
     memSpy = jest.spyOn(process, 'memoryUsage').mockReturnValue(MEMORY_USAGE);
     uptimeSpy = jest.spyOn(process, 'uptime').mockReturnValue(1234);
+    _resetDiagnosticoReinicioParaTests();
+    historialSvc.getUltimoShutdown.mockResolvedValue(null);
+    historialSvc.getUltimoSnapshotTs.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -366,5 +378,205 @@ describe('getSnapshot (orquestador impuro — mongoose/sequelize/tracker/process
 
     expect(snap.salud.postgres).toBe('desconectado');
     expect(snap.estadoGeneral).toBe('degradado');
+  });
+
+  test('expone ultimoReinicio e ipsRecientes en el snapshot final', async () => {
+    tracker.getEstadoCrudo.mockReturnValue({
+      ahoraMs: AHORA_MS, enCurso: 0, segundos: [], minutos: [], erroresRecientes: [],
+      ipsRecientes: [{ ip: '10.0.0.1', path: '/a', metodo: 'GET', ts: AHORA_MS }],
+    });
+    checkMongoOk.mockReturnValue(true);
+    checkPostgresOk.mockResolvedValue(true);
+    eventLoopLag.leerYReiniciarLagMs.mockReturnValue(0);
+    // obtenerDiagnosticoReinicio() usa Date.now() real (no AHORA_MS, que es fijo en
+    // el pasado) para comparar contra la ventana de 15 min — el shutdown mockeado
+    // debe ser "reciente" respecto al reloj real, no respecto a AHORA_MS.
+    historialSvc.getUltimoShutdown.mockResolvedValue({ ts: new Date(Date.now() - 1000), razon: 'SIGTERM' });
+
+    const snap = await getSnapshot();
+
+    expect(snap.ultimoReinicio).toMatchObject({ tipo: 'despliegue', razonCruda: 'SIGTERM' });
+    expect(snap.ipsRecientes).toEqual([
+      { ip: '10.0.0.1', totalRequests: 1, rutasTop: [{ path: '/a', count: 1 }], ultimaVez: AHORA_MS },
+    ]);
+  });
+
+  test('sin raw.ipsRecientes (compatibilidad hacia atrás): no revienta, ipsRecientes queda vacío', async () => {
+    tracker.getEstadoCrudo.mockReturnValue({
+      ahoraMs: AHORA_MS, enCurso: 0, segundos: [], minutos: [], erroresRecientes: [],
+    });
+    checkMongoOk.mockReturnValue(true);
+    checkPostgresOk.mockResolvedValue(true);
+    eventLoopLag.leerYReiniciarLagMs.mockReturnValue(0);
+
+    const snap = await getSnapshot();
+
+    expect(snap.ipsRecientes).toEqual([]);
+  });
+});
+
+describe('construirDiagnosticoReinicio (pura)', () => {
+  const AHORA_MS = Date.UTC(2026, 11, 30, 4, 0, 0);
+
+  test('despliegue: shutdown reciente con razón SIGTERM', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: { ts: new Date(AHORA_MS - 60_000), razon: 'SIGTERM' },
+      ultimoSnapshotTs: null,
+    });
+    expect(d).toMatchObject({ tipo: 'despliegue', razonCruda: 'SIGTERM' });
+  });
+
+  test('despliegue: shutdown reciente con razón SIGINT (dev)', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: { ts: new Date(AHORA_MS - 60_000), razon: 'SIGINT' },
+      ultimoSnapshotTs: null,
+    });
+    expect(d.tipo).toBe('despliegue');
+  });
+
+  test('crash_detectado: shutdown reciente con razón uncaughtException', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: { ts: new Date(AHORA_MS - 60_000), razon: 'uncaughtException' },
+      ultimoSnapshotTs: null,
+    });
+    expect(d).toMatchObject({ tipo: 'crash_detectado', razonCruda: 'uncaughtException' });
+  });
+
+  test('caida_silenciosa: sin shutdown reciente, pero con un snapshot persistido reciente', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: null,
+      ultimoSnapshotTs: new Date(AHORA_MS - 5 * 60_000),
+    });
+    expect(d).toMatchObject({ tipo: 'caida_silenciosa', razonCruda: null });
+  });
+
+  test('caida_silenciosa: hay un shutdown registrado pero es VIEJO (fuera de la ventana) — igual gana el snapshot reciente', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: { ts: new Date(AHORA_MS - 60 * 60_000), razon: 'SIGTERM' },
+      ultimoSnapshotTs: new Date(AHORA_MS - 5 * 60_000),
+    });
+    expect(d.tipo).toBe('caida_silenciosa');
+  });
+
+  test('arranque_normal: ni shutdown ni snapshot reciente (primer arranque real, o host apagado un buen rato)', () => {
+    const d = construirDiagnosticoReinicio({ ahoraMs: AHORA_MS, shutdownDoc: null, ultimoSnapshotTs: null });
+    expect(d.tipo).toBe('arranque_normal');
+  });
+
+  test('borde: shutdown EXACTAMENTE en el límite de la ventana (15 min) SÍ cuenta como reciente', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: { ts: new Date(AHORA_MS - 15 * 60_000), razon: 'SIGTERM' },
+      ultimoSnapshotTs: null,
+    });
+    expect(d.tipo).toBe('despliegue');
+  });
+
+  test('borde: shutdown apenas FUERA de la ventana ya no cuenta — con snapshot reciente, cae a caida_silenciosa', () => {
+    const d = construirDiagnosticoReinicio({
+      ahoraMs: AHORA_MS,
+      shutdownDoc: { ts: new Date(AHORA_MS - 15 * 60_000 - 1), razon: 'SIGTERM' },
+      ultimoSnapshotTs: new Date(AHORA_MS - 60_000),
+    });
+    expect(d.tipo).toBe('caida_silenciosa');
+  });
+});
+
+describe('obtenerDiagnosticoReinicio (impura — Mongo mockeado vía system-monitor-historial.service)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    _resetDiagnosticoReinicioParaTests();
+  });
+
+  test('arma el diagnóstico combinando getUltimoShutdown + getUltimoSnapshotTs', async () => {
+    historialSvc.getUltimoShutdown.mockResolvedValue({ ts: new Date(), razon: 'SIGTERM' });
+    historialSvc.getUltimoSnapshotTs.mockResolvedValue(null);
+
+    const d = await obtenerDiagnosticoReinicio();
+
+    expect(d.tipo).toBe('despliegue');
+  });
+
+  test('memoiza el resultado — una segunda llamada NO vuelve a tocar Mongo', async () => {
+    historialSvc.getUltimoShutdown.mockResolvedValue({ ts: new Date(), razon: 'SIGTERM' });
+    historialSvc.getUltimoSnapshotTs.mockResolvedValue(null);
+
+    await obtenerDiagnosticoReinicio();
+    await obtenerDiagnosticoReinicio();
+
+    expect(historialSvc.getUltimoShutdown).toHaveBeenCalledTimes(1);
+  });
+
+  test('Mongo falla (rechazo): devuelve "desconocido" sin propagar, y NO lo cachea (reintenta en la próxima llamada)', async () => {
+    historialSvc.getUltimoShutdown.mockRejectedValueOnce(new Error('mongo caído'));
+    historialSvc.getUltimoSnapshotTs.mockResolvedValue(null);
+
+    const primero = await obtenerDiagnosticoReinicio();
+    expect(primero.tipo).toBe('desconocido');
+
+    historialSvc.getUltimoShutdown.mockResolvedValue({ ts: new Date(), razon: 'SIGTERM' });
+    const segundo = await obtenerDiagnosticoReinicio();
+    expect(segundo.tipo).toBe('despliegue');
+  });
+});
+
+describe('calcularIpsRecientes (pura)', () => {
+  test('sin buffer: devuelve array vacío, no revienta', () => {
+    expect(calcularIpsRecientes()).toEqual([]);
+    expect(calcularIpsRecientes([])).toEqual([]);
+  });
+
+  test('agrupa por IP y cuenta el total de requests', () => {
+    const resultado = calcularIpsRecientes([
+      { ip: '10.0.0.1', path: '/a', metodo: 'GET', ts: 1 },
+      { ip: '10.0.0.1', path: '/b', metodo: 'GET', ts: 2 },
+      { ip: '10.0.0.2', path: '/a', metodo: 'GET', ts: 3 },
+    ]);
+
+    expect(resultado).toEqual([
+      { ip: '10.0.0.1', totalRequests: 2, rutasTop: [{ path: '/a', count: 1 }, { path: '/b', count: 1 }], ultimaVez: 2 },
+      { ip: '10.0.0.2', totalRequests: 1, rutasTop: [{ path: '/a', count: 1 }], ultimaVez: 3 },
+    ]);
+  });
+
+  test('ordena por total de requests descendente (la IP más activa primero)', () => {
+    const buffer = [
+      { ip: 'A', path: '/x', ts: 1 },
+      { ip: 'B', path: '/x', ts: 2 }, { ip: 'B', path: '/x', ts: 3 }, { ip: 'B', path: '/x', ts: 4 },
+    ];
+    const resultado = calcularIpsRecientes(buffer);
+    expect(resultado.map((r) => r.ip)).toEqual(['B', 'A']);
+  });
+
+  test('rutasTop se recorta a las 3 rutas más frecuentes por IP', () => {
+    const buffer = [
+      { ip: 'A', path: '/1', ts: 1 }, { ip: 'A', path: '/1', ts: 2 }, { ip: 'A', path: '/1', ts: 3 },
+      { ip: 'A', path: '/2', ts: 4 }, { ip: 'A', path: '/2', ts: 5 },
+      { ip: 'A', path: '/3', ts: 6 },
+      { ip: 'A', path: '/4', ts: 7 }, // la 4ta ruta, menos frecuente — debe quedar afuera
+    ];
+    const resultado = calcularIpsRecientes(buffer);
+    expect(resultado[0].rutasTop).toHaveLength(3);
+    expect(resultado[0].rutasTop.map((r) => r.path)).toEqual(['/1', '/2', '/3']);
+  });
+
+  test('se recorta a las 10 IPs más activas', () => {
+    const buffer = [];
+    for (let i = 0; i < 15; i += 1) buffer.push({ ip: `ip-${i}`, path: '/x', ts: i });
+    const resultado = calcularIpsRecientes(buffer);
+    expect(resultado).toHaveLength(10);
+  });
+
+  test('ultimaVez toma el ts MÁS RECIENTE de esa IP, sin importar el orden de llegada', () => {
+    const resultado = calcularIpsRecientes([
+      { ip: 'A', path: '/x', ts: 100 },
+      { ip: 'A', path: '/x', ts: 50 }, // llega después en el array, pero es más viejo
+    ]);
+    expect(resultado[0].ultimaVez).toBe(100);
   });
 });

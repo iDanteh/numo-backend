@@ -109,12 +109,16 @@ const TIPOS_ABONO = new Set(['ABONO ANTERIOR', 'ABONO', 'ABONO POSTERIOR']);
 function tipoMovimiento(a, d, dia, idsEnResumen) {
   const imp = Number(a.importe) || 0;
   if (imp < 0) return 'CARGO';
+  // Efectivo de caja con renglón propio (2026-12-29): en el suyo es el pago; en el del depósito, un abono más
+  // (`movimientosEnRenglon`: los que ya son de algún renglón, no ABONO ANTERIOR).
+  if (d.efectivoDeVenta?.includes(a.movimiento)) return 'PAGO INICIAL';
   const origen = /^DE\s+([A-Z]+)/i.exec(String(a.forma ?? ''));
   if (origen) return ORIGEN_TIPO[origen[1].toUpperCase()] ?? 'AJUSTE';
   const diaMov = _diaMx(a.fecha);
   const id = String(a.idNumo ?? '');
   if (id && id === String(d.idNumo ?? '')) return 'PAGO INICIAL';
   if (!id && diaMov === dia && Math.abs(imp - (Number(d.importe) || 0)) < 0.05) return 'PAGO INICIAL';
+  if (d.movimientosEnRenglon?.includes(a.movimiento)) return 'ABONO';
   if (id && idsEnResumen.has(id)) return 'ABONO';
   if (!dia || !diaMov) return 'ABONO';
   if (diaMov < dia) return 'ABONO ANTERIOR';
@@ -140,8 +144,9 @@ function filasResumen(secciones, formaPagoDe) {
   for (const d of deps) {
     const remisiones = d.remisiones ?? [];
     const claveVenta = [...remisiones].sort().join('|');
-    const primeraDeLaVenta = !claveVenta || !ventasVistas.has(claveVenta);
-    if (claveVenta) ventasVistas.add(claveVenta);
+    // El efectivo de caja sale de una venta que ya tiene su total en el renglón del depósito.
+    const primeraDeLaVenta = !d.efectivoDeVenta && (!claveVenta || !ventasVistas.has(claveVenta));
+    if (claveVenta && !d.efectivoDeVenta) ventasVistas.add(claveVenta);
     const serie = _serie(String(remisiones[0] ?? '').split('-')[0]) || _serie(String(d.factura ?? '').split('-')[0]);
     const dia = _diaFila(d);
     const movimientos = (d.historialAbonos ?? []).flatMap(h => (h.abonos ?? []).map(a => ({
@@ -151,7 +156,8 @@ function filasResumen(secciones, formaPagoDe) {
     // primero"): el PAGO INICIAL arriba y después lo demás por fecha.
     }))).sort((x, y) => (y.tipo === 'PAGO INICIAL') - (x.tipo === 'PAGO INICIAL')
       || String(x.fecha ?? '').localeCompare(String(y.fecha ?? '')));
-    const abonos = movimientos.filter(m => m.tipo === 'ABONO ANTERIOR');
+    // Los del efectivo de caja ya cuentan en el renglón del depósito.
+    const abonos = d.efectivoDeVenta ? [] : movimientos.filter(m => m.tipo === 'ABONO ANTERIOR');
     // Importe total de la venta = lo que debía antes del primer movimiento
     // (saldo después + importe), sumado por remisión. Sin historial: no se sabe.
     const totales = (d.historialAbonos ?? []).map(h => h.abonos?.[0]).filter(Boolean)
@@ -171,7 +177,13 @@ function filasResumen(secciones, formaPagoDe) {
       importe: _r2(monto),
       abonosAnteriores: i === 0 ? _r2(abonosAnteriores) : 0,
       abonos: i === 0 ? abonos : [],
-      movimientos: i === 0 ? movimientos : [],
+      // Efectivo de caja (2026-12-29, usuario: "me aparecen varios de él"): solo su cobro; el
+      // historial completo de la venta ya sale en el renglón de su depósito.
+      // Si trae efectivo y abonos (ABO-…) son dos renglones: cada uno con los suyos.
+      movimientos: d.efectivoDeVenta
+        ? movimientos.filter(m => m.importe > 0 && d.efectivoDeVenta.includes(m.movimiento) && /^ABO-/i.test(m.movimiento) === (forma === 'abonos'))
+        : i === 0 ? movimientos : [],
+      soloSuCobro: !!d.efectivoDeVenta,
       estatus: estatus.estatus,
       saldo: i === 0 && primeraDeLaVenta ? estatus.saldo : null,
       totalVenta: i === 0 && primeraDeLaVenta ? totalVenta : null,
@@ -240,7 +252,7 @@ function agregarHojaResumen(workbook, secciones, formaPagoDe, meta = {}, nombre 
       // solo los que suman en ABONOS ANTERIORES. 0 si tiene historial y ninguno.
       ...(() => {
         const todos = f.movimientos.filter(m => TIPOS_ABONO.has(m.tipo));
-        return [f.movimientos.length ? todos.length : null, todos.length ? _dia(todos[todos.length - 1].dia) : null];
+        return [f.movimientos.length && !f.soloSuCobro ? todos.length : null, todos.length ? _dia(todos[todos.length - 1].dia) : null];
       })(),
       f.totalVenta, f.estatus, f.saldo, _dia(f.pagadaEl)];
     let n = null;

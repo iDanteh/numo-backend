@@ -117,6 +117,9 @@ const detalleSchema = new mongoose.Schema({
   motivoMover:           String,
   movidaPor:             String,
   movidaEn:              Date,
+  // 2026-12-30: la venta también se pagó con otra forma (transferencia, depósito…). Solo informa.
+  // { pagos: [{ forma, importe, fecha, movimiento, idNumo, totalDeposito }], ajustes: [{ tipo, folio, fecha, importe }], saldadaEl }
+  pagoMixto:             { type: mongoose.Schema.Types.Mixed, default: undefined },
 }, { _id: false });
 
 const denominacionSchema = new mongoose.Schema({

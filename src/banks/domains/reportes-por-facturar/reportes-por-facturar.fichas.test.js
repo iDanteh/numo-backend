@@ -835,3 +835,32 @@ test('_yaSumadosEnOtroDia: la propia ficha (mismo día y caja) no cuenta; otro d
   expect(fichas._yaSumadosEnOtroDia(g, ['CPF-1', 'ABO-2', 'ABO-3'], { serie: 'A0', dia: '2026-12-19' })
     .map(x => [x.ficha.folio, x.cobro])).toEqual([[12014, 'ABO-2'], [5, 'ABO-3']]);
 });
+
+test('calcularFicha: la venta con pago mixto lleva la leyenda y los totales no cambian (2026-12-30)', async () => {
+  const BankMovement = require('../banks/BankMovement.model');
+  CFDI.find.mockReturnValue(lean([]));
+  erp.obtenerDesglosesCobroAlmacenPorCentro.mockResolvedValue([
+    { serieVenta: 'C0', folioVenta: '7', fechaCreacion: '2026-10-31T17:00:00Z', cobros: [cobro('CPF', 300, [EF(100), { claveSat: '03', nombre: 'TRANSFERENCIA', monto: 200 }])] },
+  ]);
+  erp.obtenerDesglosesSalidasCajaPorAlmacen.mockResolvedValue([]);
+  const pedir = () => fichas.calcularFicha({ rfc: 'CCO011113663', centroCostoId: 3, fechaInicio: '2026-10-31' });
+  BankMovement.find = jest.fn(() => { throw new Error('sin Bancos'); });
+  const sin = await pedir();
+  BankMovement.find = jest.fn(() => lean([{ folio: '1234', fecha: '2026-10-30T00:00:00Z', deposito: 200, concepto: 'SPEI', erpLinks: [{ serie: 'C0', folioExterno: '7' }] }]));
+  koreRem.infoRemisiones.mockResolvedValue({ info: new Map([['C0|7', { abonos: [
+    { fecha: '2026-10-31T18:00:00Z', movimiento: 'CPF-1', forma: 'EFECTIVO + TRANSFERENCIA', importe: 300, saldo: 12 },
+    { fecha: '2026-11-01T18:00:00Z', movimiento: 'RET-9', forma: 'DE BON-9', importe: 12, saldo: 0 }] }]]) });
+  const con = await pedir();
+  const d = con.detalle.find(x => x.remision === 'C0-7');
+  expect(d.importe).toBe(100);
+  expect(d.pagoMixto).toEqual({
+    pagos: [
+      { forma: 'EFECTIVO', importe: 100, fecha: '2026-10-31', movimiento: 'CPF-1' },
+      { forma: 'TRANSFERENCIA', importe: 200, fecha: '2026-10-30', movimiento: 'CPF-1', idNumo: '1234', totalDeposito: 200 },
+    ],
+    ajustes: [{ tipo: 'Bonificación', folio: 'BON-9', fecha: '2026-11-01', importe: 12 }],
+    saldadaEl: '2026-11-01',
+  });
+  expect(con.totales).toEqual(sin.totales);
+  delete BankMovement.find;
+});

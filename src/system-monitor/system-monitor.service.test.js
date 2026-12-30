@@ -1,5 +1,7 @@
 'use strict';
 
+const os = require('os');
+
 // getSnapshot() es el único punto donde este módulo toca el mundo real (Mongo,
 // Postgres, event loop, process) — se mockean sus 3 dependencias directas para
 // probarlo sin tocar nada real. construirSnapshot()/calcularEstadoGeneral() son
@@ -319,11 +321,13 @@ describe('detección real de "caido" por silencio (vía construirSnapshot, sin a
 describe('getSnapshot (orquestador impuro — mongoose/sequelize/tracker/process mockeados)', () => {
   let memSpy;
   let uptimeSpy;
+  let uptimeServidorSpy;
 
   beforeEach(() => {
     jest.clearAllMocks();
     memSpy = jest.spyOn(process, 'memoryUsage').mockReturnValue(MEMORY_USAGE);
     uptimeSpy = jest.spyOn(process, 'uptime').mockReturnValue(1234);
+    uptimeServidorSpy = jest.spyOn(os, 'uptime').mockReturnValue(987654);
     _resetDiagnosticoReinicioParaTests();
     historialSvc.getUltimoShutdown.mockResolvedValue(null);
     historialSvc.getUltimoSnapshotTs.mockResolvedValue(null);
@@ -332,6 +336,7 @@ describe('getSnapshot (orquestador impuro — mongoose/sequelize/tracker/process
   afterEach(() => {
     memSpy.mockRestore();
     uptimeSpy.mockRestore();
+    uptimeServidorSpy.mockRestore();
   });
 
   test('arma el snapshot combinando tracker + salud de las DBs + proceso', async () => {
@@ -348,6 +353,7 @@ describe('getSnapshot (orquestador impuro — mongoose/sequelize/tracker/process
     expect(snap.salud).toEqual({ mongo: 'conectado', postgres: 'conectado' });
     expect(snap.eventLoopLagMs).toBe(3.4);
     expect(snap.uptimeSegundos).toBe(1234);
+    expect(snap.uptimeServidorSegundos).toBe(987654);
     expect(snap.memoria).toEqual({ rssMb: 100, heapUsedMb: 40, heapTotalMb: 80 });
     expect(snap.estadoGeneral).toBe('normal');
   });

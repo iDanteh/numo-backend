@@ -18,7 +18,9 @@
  *      lo cobrado días antes sigue en su columna ABONOS ANTERIORES.
  *
  * Trabaja con `historialAbonos`, ya guardado en el reporte: no consulta nada y
- * corrige también los reportes anteriores. Si no se puede saber qué movimientos
+ * corrige también los reportes anteriores. Los renglones de un pago mixto llevan
+ * `pagoMixto` para que sigan diciendo MIXTO (2026-12-30, pedido del usuario), y
+ * el efectivo dice la caja que lo cobró y el ID NUMO del depósito de su venta. Si no se puede saber qué movimientos
  * son de cada depósito, ese grupo de ventas se deja como estaba.
  */
 
@@ -157,6 +159,9 @@ function _resolver(grupo) {
   return { de, efectivo: libres.filter(m => EFECTIVO.has(m.forma) && !m.idNumo), restas, cancelados };
 }
 
+// Más de una forma de pago en la venta: el renglón decía MIXTO antes de separarla.
+const _esMixto = d => Object.entries(d.formasPago ?? {}).filter(([f, n]) => f !== 'mixto' && Number(n) > 0.005).length > 1;
+
 function _formasDe(d, ms) {
   const total = _suma(ms);
   const formas = {};
@@ -168,15 +173,17 @@ function _formasDe(d, ms) {
 /**
  * @param {object[][]} listas  renglones de una o varias secciones (no se modifican). Van juntas las que
  *   pueden compartir ventas, para que el efectivo de una venta no salga en las dos.
- * @param {{ conEfectivo?: boolean }} opciones  conEfectivo: agrega los renglones del efectivo de caja
+ * @param {{ conEfectivo?: boolean, cajaDe?: Function }} opciones  conEfectivo: agrega los renglones del efectivo de caja
+ *   cajaDe: (movimiento, remision) => texto de la caja que lo cobró ("CAJA CEDIS")
  * @returns {object[][]} las mismas listas, ya separadas
  */
-function separarFormas(listas, { conEfectivo = false } = {}) {
+function separarFormas(listas, { conEfectivo = false, cajaDe = () => 'S/R' } = {}) {
   const depositos = listas.flatMap(l => l ?? []);
   const deBancos = depositos.filter(d => _esDeBancos(d) && d.remisiones?.length);
   const formas = new Map();
   const despuesDe = new Map();
   const enRenglon = new Map();
+  const conEfectivoAparte = new Set();
   // Remisiones que ya tienen su renglón de Kore (S/R): su efectivo no se repite.
   const conRenglonKore = new Set(depositos.filter(d => !_esDeBancos(d)).flatMap(d => d.remisiones ?? []));
   for (const g of _grupos(deBancos)) {
@@ -199,6 +206,7 @@ function separarFormas(listas, { conEfectivo = false } = {}) {
       if (importe <= 0.005) continue;
       const [d] = suyos;
       const movimientos = ms.map(m => m.movimiento);
+      for (const x of suyos) conEfectivoAparte.add(x);
       const porForma = {};
       for (const m of ms) porForma[m.forma] = _r2((porForma[m.forma] ?? 0) + m.importe);
       for (const x of g.depositos) enRenglon.set(x, [...(enRenglon.get(x) ?? []), ...movimientos]);
@@ -206,21 +214,22 @@ function separarFormas(listas, { conEfectivo = false } = {}) {
         fecha:           ms.map(m => m.fecha).filter(Boolean).sort().at(-1) ?? d.fecha,
         descripcion:     `COBRO EN EFECTIVO EN CAJA (${movimientos.join(', ')})`,
         importe, aplicado: importe,
-        banco:           'S/R',
+        banco:           [...new Set(movimientos.map(m => cajaDe(m, remision)))].join(' / '),
         formasPago:      porForma,
         remisiones:      [remision],
         cliente:         d.cliente,
-        idNumo:          'S/R',
+        idNumo:          [...new Set(suyos.map(x => x.idNumo))].join(', '),
         estatus:         d.estatus,
         ppdPorFacturar:  d.ppdPorFacturar,
         historialAbonos: d.historialAbonos.filter(h => h.remision === remision),
         deKore:          true,
         efectivoDeVenta: movimientos,
+        pagoMixto:       true,
       }]);
     }
   }
   return listas.map(l => (l ?? []).flatMap(d => [
-    formas.has(d) ? { ...d, formasPago: formas.get(d), ...(enRenglon.has(d) ? { movimientosEnRenglon: enRenglon.get(d) } : {}) } : d,
+    formas.has(d) ? { ...d, formasPago: formas.get(d), ...(_esMixto(d) || conEfectivoAparte.has(d) ? { pagoMixto: true } : {}), ...(enRenglon.has(d) ? { movimientosEnRenglon: enRenglon.get(d) } : {}) } : d,
     ...(despuesDe.get(d) ?? []),
   ]));
 }

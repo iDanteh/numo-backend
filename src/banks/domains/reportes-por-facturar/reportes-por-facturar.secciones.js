@@ -90,7 +90,8 @@ function formaPagoDe(d) {
   if (!presentes.length) return { texto: '—', partes: {} };
   const suma = presentes.reduce((s, f) => s + Number(montos[f]), 0);
   const partes = Object.fromEntries(presentes.map(f => [f, _r2(importe * Number(montos[f]) / suma)]));
-  const texto = presentes.length === 1
+  // Un pago mixto separado en renglones sigue diciendo MIXTO, con lo que es de ese renglón (2026-12-30).
+  const texto = presentes.length === 1 && !d.pagoMixto
     ? ETIQUETA_FORMA[presentes[0]]
     : `MIXTO: ${presentes.map(f => `${ETIQUETA_FORMA[f]} ${_dinero(montos[f])}`).join(' + ')}`;
   return { texto, partes };
@@ -149,10 +150,16 @@ function _sinCobradasEnOtraCaja(datos) {
 
 // Cada depósito con SU forma de pago (no la de toda la venta) y el efectivo de
 // caja de las ventas sin factura en su propio renglón (2026-12-29).
-function _conFormasPropias(datos) {
+function _conFormasPropias(datos, sucursalDe) {
   if (!datos) return datos;
+  // Caja que cobró: la de otro almacén si el cobro está en "COBRADAS EN …"; si no, la de su remisión.
+  const otraCaja = new Map((datos.cobrosOtraCaja ?? []).map(c => [`${c.remisiones?.[0]}|${/COBRO (\S+) EN CAJA/.exec(c.descripcion ?? '')?.[1]}`, c.caja]));
+  const cajaDe = (movimiento, remision) => {
+    const serie = _serie(otraCaja.get(`${remision}|${movimiento}`) ?? remision.split('-')[0]);
+    return `CAJA ${sucursalDe(serie) ?? serie}`.toUpperCase();
+  };
   const porFactura = fs => (fs ?? []).map(f => ({ ...f, depositos: separarFormas([f.depositos])[0] }));
-  const [pendientesFactura, pendientesPago] = separarFormas([datos.depositosPendientesFactura, datos.depositosPendientesPago], { conEfectivo: true });
+  const [pendientesFactura, pendientesPago] = separarFormas([datos.depositosPendientesFactura, datos.depositosPendientesPago], { conEfectivo: true, cajaDe });
   return {
     ...datos,
     movimientosMostrador:       porFactura(datos.movimientosMostrador),
@@ -163,7 +170,7 @@ function _conFormasPropias(datos) {
 }
 
 function armarSecciones(datosCompletos, sucursalDe = () => null, { fechaFin = null } = {}) {
-  const datos = _conFormasPropias(_sinCobradasEnOtraCaja(datosCompletos));
+  const datos = _conFormasPropias(_sinCobradasEnOtraCaja(datosCompletos), sucursalDe);
   const t = tablasMostrador(datos);
 
   // ── MOSTRADOR: globales (depósitos + cobros de caja de Kore) + pendientes ──
@@ -307,7 +314,7 @@ function _escribirBloque(ws, { encabezados, columnas, grupos, total, fila, colIm
       if (d.facturaCancelada) row.getCell(COL_DESCRIPCION).font = { bold: true, color: { argb: 'FFB91C1C' } };
       row.getCell(colImporte).numFmt = DINERO;
       alEscribir?.(row, d);
-      if (abonos) _escribirAbonos(ws, d, n);
+      if (typeof abonos === 'function' ? abonos(d) : abonos) _escribirAbonos(ws, d, n);
     }
     const sub = ws.addRow([]);
     sub.getCell(2).value = `Total ${g.cliente}`; // 2026-11-25 (usuario): "Total <cliente>" en vez de "Subtotal"
@@ -347,17 +354,20 @@ function textoCierre(h, varias) {
 // Renglón de abono: FECHA | CLIENTE | movimiento… (2026-11-10, usuario: "después
 // de la fecha, el nombre del cliente"; letra 9 — se probó 11 y pidió regresar a 9).
 function _escribirAbonos(ws, d, n) {
+  // El efectivo de caja solo trae su cobro: el historial completo va una vez, en el depósito de su venta.
+  const suyo = d.efectivoDeVenta;
   const historial = d.historialAbonos ?? [];
-  const varias = historial.length > 1;
+  const varias = historial.length > 1 || !!suyo;
   const cliente = d.cliente || NO_IDENTIFICADO;
   for (const h of historial) {
-    for (const a of h.abonos) {
+    for (const a of suyo ? h.abonos.filter(x => x.importe > 0 && suyo.includes(x.movimiento)) : h.abonos) {
       const row = ws.addRow([_fecha(a.fecha, true), cliente, textoAbono(a, h.remision, varias)]);
       row.getCell(1).numFmt = 'd/m/yy';
       row.font = { italic: true, size: 9, color: { argb: GRIS_ABONO } };
       row.alignment = { vertical: 'middle', wrapText: true };
       ws.mergeCells(row.number, 3, row.number, n);
     }
+    if (suyo) continue;
     const cierre = ws.addRow([null, cliente, textoCierre(h, varias)]);
     cierre.font = { bold: true, size: 9, color: { argb: h.saldadaEl ? 'FF15803D' : 'FFB45309' } };
     ws.mergeCells(cierre.number, 3, cierre.number, n);
@@ -384,6 +394,8 @@ function _totalesFormaPago(ws, bloques, colImporte = COL_IMPORTE) {
 // ABONADA) y SALDO PENDIENTE (2026-11-12, usuario: "a la de mostrador CEDIS A0
 // quítale los abonos y agrega una columna de estatus saldada o abonada"). El
 // desglose de abonos queda en la hoja RESUMEN POR FACTURAR.
+// 2026-12-30 (usuario: "cuando diga mixto te dé el detalle"): solo los que dicen MIXTO lo llevan debajo.
+const _esMixto = d => /^MIXTO/.test(d.formaPago ?? '');
 const ESTATUS_MOSTRADOR = { SALDADA: 'SALDADA', ABONADA: 'ABONADA' };
 function _estatusMostrador(d, tipoBloque) {
   const e = estatusDe({ ...d, _seccion: tipoBloque === 'pendiente' ? 'pendiente' : null });
@@ -402,7 +414,7 @@ function agregarHojaMostrador(workbook, bloques, nombre = SECCIONES.mostrador.ho
       columnas: ['FECHA', 'CLIENTE', 'DESCRIPCIÓN', 'IMPORTE', 'BANCO', 'FORMA DE PAGO', 'REM', null, 'ESTATUS', 'SALDO PENDIENTE', 'SALDADA EL'],
       grupos: b.grupos,
       total: b.total,
-      abonos: false,
+      abonos: _esMixto,
       fila: d => {
         const e = _estatusMostrador(d, b.tipo);
         return [_fecha(d.fecha, d.deKore), d.cliente || NO_IDENTIFICADO, d.descripcion, d.importe, d.banco, d.formaPago, _rem(d), d.idNumo, e.estatus, e.saldo, _fecha(e.el)];

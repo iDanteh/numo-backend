@@ -25,7 +25,7 @@ describe('separarFormas', () => {
     const [d, e, ...resto] = separar(caso());
     expect(resto).toEqual([]);
     expect(d).toMatchObject({ importe: 13000, formasPago: { transferencia: 13000 } });
-    expect(e).toMatchObject({ importe: 5586.72, formasPago: { efectivo: 5586.72 }, remisiones: ['A0-260803088'], idNumo: 'S/R', cliente: 'ABRAHAM' });
+    expect(e).toMatchObject({ importe: 5586.72, formasPago: { efectivo: 5586.72 }, remisiones: ['A0-260803088'], idNumo: '049722', cliente: 'ABRAHAM' });
   });
 
   test('Kore trae la referencia del banco en vez del folio de Numo, esté o no en el concepto', () => {
@@ -117,4 +117,47 @@ test('efectivo cobrado antes del depósito: en su renglón, no además como abon
   const d = dep('1', 100, [h('A0-1', { ...ab('CPF-1', 50, 'EFECTIVO'), fecha: '2026-09-01T18:00:00.000Z' }, ab('ABO-1', 100, 'TRANSFERENCIA'))]);
   const filas = filasResumen(armarSecciones({ depositosPendientesFactura: [d] }), formaPagoDe);
   expect(filas.reduce((s, f) => s + f.importe + f.abonosAnteriores, 0)).toBe(150);
+});
+
+describe('pago mixto: MIXTO en cada renglón, caja que cobró, ID NUMO y detalle (2026-12-30)', () => {
+  const ExcelJS = require('exceljs');
+  const SUC = { A0: 'CEDIS', O0: 'PUERTO' };
+  const filasDe = s => s.mostrador[0].bloques[0].grupos.flatMap(g => g.depositos);
+  const armar = (d, extra = {}) => armarSecciones({ depositosPendientesFactura: [d], ...extra }, x => SUC[x] ?? null, { fechaFin: '2026-12-28' });
+  const hoja = s => {
+    const { agregarHojasSeccion } = require('./reportes-por-facturar.secciones');
+    const wb = new ExcelJS.Workbook();
+    agregarHojasSeccion(wb, s, 'mostrador');
+    const filas = [];
+    wb.worksheets[0].eachRow(r => filas.push(r.values.slice(1)));
+    return filas;
+  };
+
+  test('caso 049722', () => {
+    expect(filasDe(armar(caso())).map(f => [f.importe, f.banco, f.formaPago, f.idNumo])).toEqual([
+      [13000, 'BBVA', 'MIXTO: TRANSFERENCIA $13,000.00', '049722'],
+      [5586.72, 'CAJA CEDIS', 'MIXTO: EFECTIVO $5,586.72', '049722'],
+    ]);
+  });
+
+  test('la caja es la que cobró, aunque sea de otro almacén', () => {
+    const cobrosOtraCaja = [{ serie: 'A0', caja: 'O0', remisiones: ['A0-260803088'], descripcion: 'COBRO CPF-279 EN CAJA O0', importe: 5586.72 }];
+    expect(filasDe(armar(caso(), { cobrosOtraCaja }))[1].banco).toBe('CAJA PUERTO');
+  });
+
+  test('un pago de una sola forma no dice MIXTO ni lleva detalle en MOSTRADOR', () => {
+    const s = armar(dep('1', 100, [h('A0-1', ab('ABO-1', 100, 'TRANSFERENCIA'))], { formasPago: { transferencia: 100, efectivo: 0, mixto: false } }));
+    expect(filasDe(s)[0].formaPago).toBe('TRANSFERENCIA');
+    expect(hoja(s).some(f => String(f[2] ?? '').startsWith('↳'))).toBe(false);
+  });
+
+  test('Excel MOSTRADOR: el detalle completo en el depósito y solo su cobro en el efectivo, sin importe', () => {
+    const filas = hoja(armar(caso()));
+    const detalle = filas.filter(f => String(f[2] ?? '').startsWith('↳')).map(f => f[2]);
+    expect(detalle).toHaveLength(7 + 1);
+    expect(detalle).toContain('↳ ABO-472 · TRANSFERENCIA · REM A0-260803088 — $101.48 · saldo pendiente a esa fecha $5,823.74');
+    expect(detalle.at(-1)).toBe('↳ CPF-279 · EFECTIVO · REM A0-260803088 — $5,586.72 · saldo pendiente a esa fecha $237.02');
+    // El detalle no lleva número en IMPORTE: no altera sumas.
+    expect(filas.filter(f => typeof f[3] === 'number' && f[0] instanceof Date).map(f => f[3])).toEqual([13000, 5586.72]);
+  });
 });

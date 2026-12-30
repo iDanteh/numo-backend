@@ -174,6 +174,18 @@ const fichaEfectivoSchema = new mongoose.Schema({
     serie: String, dia: String, remision: String, cobro: String, factura: String, cliente: String, importe: Number,
     de: String, a: String, motivo: String, por: { id: String, nombre: String }, en: Date,
   }, { _id: false })],
+  // Conciliación manual (2026-12-30, pedido del usuario): se acepta el faltante (o sobrante) contra los depósitos.
+  // Vale mientras la diferencia sea la que se aceptó; el historial guarda cada vez que se concilió o se deshizo.
+  conciliacionManual: {
+    type: new mongoose.Schema({
+      diferencia: Number, total: Number, cubierto: Number, motivo: String, por: { id: String, nombre: String }, en: Date,
+    }, { _id: false }),
+    default: null,
+  },
+  conciliacionHistorial: [new mongoose.Schema({
+    accion: { type: String, enum: ['conciliar', 'deshacer'] },
+    diferencia: Number, total: Number, cubierto: Number, motivo: String, por: { id: String, nombre: String }, en: Date,
+  }, { _id: false })],
   anexoActualizadoEn: { type: Date, default: null },
   estado:         { type: String, enum: ['vigente', 'cancelada'], default: 'vigente' },
   creadoPor:      { id: String, nombre: String },

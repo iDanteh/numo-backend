@@ -206,6 +206,7 @@ function _avisos({ lados, elegidas, destino }) {
   const avisos = [];
   for (const l of [lados.origen, lados.destino]) {
     if (l.cuadreAntes === 'cuadra' && l.cuadreDespues !== 'cuadra') avisos.push(`La ficha ${l.folio} hoy cuadra con sus depósitos y dejará de cuadrar.`);
+    if (l.cuadreAntes === 'manual' && l.cuadreDespues !== 'manual') avisos.push(`La ficha ${l.folio} está conciliada manualmente y esa conciliación dejará de valer.`);
     if (l.ligados) avisos.push(`La ficha ${l.folio} está ligada a ${l.ligados} depósito(s) en Bancos con el importe anterior; revisa la liga.`);
   }
   if (lados.origen.totalDespues <= 0) avisos.push(`La ficha ${lados.origen.folio} quedaría en $${lados.origen.totalDespues.toFixed(2)}.`);

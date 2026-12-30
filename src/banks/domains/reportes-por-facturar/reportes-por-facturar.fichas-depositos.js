@@ -16,12 +16,15 @@
  * Cubierto = depósitos + cargos relacionados: un cargo (p. ej. un cheque pagado) con el folio de la
  * ficha significa que esa parte del efectivo se usó para pagarlo en lugar de depositarse (ficha
  * 12012 CEDIS: 6 depósitos $477,242.12 + 4 cheques pagados $85,832.68 = ficha $563,074.53 ± 0.27).
- * Solo lectura: no cambia ni la ficha ni los movimientos.
+ * No cambia los movimientos ni los importes de la ficha.
+ *
+ * Conciliación manual (2026-12-30, pedido del usuario): a una ficha que le falta o le sobra depósito se le puede
+ * aceptar la diferencia con un motivo; queda como 'manual' mientras la diferencia siga siendo la aceptada.
  */
 
 const FichaEfectivo = require('./FichaEfectivo.model');
 const BankMovement = require('../banks/BankMovement.model');
-const { BadRequestError } = require('../../shared/errors/AppError');
+const { BadRequestError, ConflictError } = require('../../shared/errors/AppError');
 
 const DIA = 86400000;
 const VENTANA_ANTES = 3;     // días antes del inicio del periodo de la ficha
@@ -64,7 +67,11 @@ function resumir(ficha, movs) {
   const total = _r2(ficha.totales?.totalEntregar);
   const cubierto = _r2(sumaDepositos + sumaCargos);
   const diferencia = _r2(total - cubierto);
-  const cuadre = !depositos.length ? 'sin' : Math.abs(diferencia) <= TOLERANCIA ? 'cuadra' : diferencia > 0 ? 'falta' : 'sobra';
+  const porDepositos = !depositos.length ? 'sin' : Math.abs(diferencia) <= TOLERANCIA ? 'cuadra' : diferencia > 0 ? 'falta' : 'sobra';
+  // Aceptada a mano: si después cambió la ficha o sus depósitos, deja de valer y hay que volver a revisarla.
+  const cm = ficha.conciliacionManual ?? null;
+  const vale = !!cm && Math.abs(_r2(diferencia - cm.diferencia)) <= TOLERANCIA;
+  const cuadre = vale && (porDepositos === 'falta' || porDepositos === 'sobra') ? 'manual' : porDepositos;
   return {
     id: String(ficha._id), folio: ficha.folio, anio: ficha.anio, sucursal: ficha.sucursal, centroCostoId: ficha.centroCostoId,
     fechaInicio: ficha.fechaInicio, fechaFin: ficha.fechaFin, estado: ficha.estado,
@@ -72,6 +79,8 @@ function resumir(ficha, movs) {
     // Efectivo cobrado con la factura cancelada: no está en `total`, pero falta aclararlo (2026-12-28).
     facturaCancelada: _r2(ficha.totales?.facturaCancelada),
     total, sumaDepositos, sumaCargos, cubierto, diferencia, cuadre,
+    conciliacionManual: cm, conciliacionVencida: !!cm && !vale && porDepositos !== 'cuadra',
+    conciliacionHistorial: ficha.conciliacionHistorial ?? [],
     numDepositos: depositos.filter(m => m.deposito).length, numCargos: depositos.filter(m => m.retiro).length,
     depositos,
   };
@@ -130,7 +139,7 @@ async function movimientosDe(fichas) {
  * Pestaña Depósitos: fichas guardadas con los movimientos de Bancos relacionados.
  * @param {object} p
  * @param {'con'|'sin'|'todas'} [p.relacion='con'] con depósitos / sin depósitos / todas
- * @param {'cuadra'|'falta'|'sobra'|null} [p.cuadre] filtra por resultado (solo con depósitos)
+ * @param {'cuadra'|'falta'|'sobra'|'manual'|null} [p.cuadre] filtra por resultado (solo con depósitos)
  */
 async function listar({ rfc, centroCostoId = null, centroCostoIds = null, q = '', estado = 'vigente', relacion = 'con', cuadre = null, pagina = 1, porPagina = 20 }) {
   if (!rfc) throw new BadRequestError('RFC requerido');
@@ -142,7 +151,7 @@ async function listar({ rfc, centroCostoId = null, centroCostoIds = null, q = ''
   if (/^\d{1,5}$/.test(texto)) filtro.folio = Number(texto);
 
   const fichas = await FichaEfectivo.find(filtro).sort({ createdAt: -1 }).limit(3000)
-    .select('folio anio sucursal centroCostoId fechaInicio fechaFin estado totales.totalEntregar totales.facturaCancelada creadoPor createdAt').lean();
+    .select('folio anio sucursal centroCostoId fechaInicio fechaFin estado totales.totalEntregar totales.facturaCancelada creadoPor createdAt conciliacionManual conciliacionHistorial').lean();
   const movs = await movimientosDe(fichas);
   let items = fichas.map(f => resumir(f, movs.get(String(f._id)) ?? []));
 
@@ -157,10 +166,11 @@ async function listar({ rfc, centroCostoId = null, centroCostoIds = null, q = ''
     cuadra: items.filter(i => i.cuadre === 'cuadra').length,
     falta: items.filter(i => i.cuadre === 'falta').length,
     sobra: items.filter(i => i.cuadre === 'sobra').length,
+    manual: items.filter(i => i.cuadre === 'manual').length,
   };
   if (relacion === 'con') items = items.filter(i => i.depositos.length);
   else if (relacion === 'sin') items = items.filter(i => !i.depositos.length);
-  if (['cuadra', 'falta', 'sobra'].includes(cuadre)) items = items.filter(i => i.cuadre === cuadre);
+  if (['cuadra', 'falta', 'sobra', 'manual'].includes(cuadre)) items = items.filter(i => i.cuadre === cuadre);
 
   const pp = Math.min(Math.max(Number(porPagina) || 20, 1), 200);
   const total = items.length;
@@ -174,4 +184,50 @@ async function deFicha(ficha) {
   return resumir(ficha, movs.get(String(ficha._id)) ?? []);
 }
 
-module.exports = { listar, deFicha, movimientosDe, resumir, foliosDelCampo, enVentana, TOLERANCIA };
+const _motivo = m => {
+  const t = String(m ?? '').trim();
+  if (t.length < 5) throw new BadRequestError('Escribe el motivo (mínimo 5 caracteres)');
+  return t.slice(0, 500);
+};
+const _usuario = u => ({ id: u?.dbId ?? u?._id ?? null, nombre: u?.nombre ?? u?.email ?? null });
+
+/** Guarda solo si nadie concilió / deshizo ni recalculó la ficha mientras tanto. `ficha` = doc lean. */
+async function _guardarConciliacion(ficha, manual, renglon) {
+  const doc = await FichaEfectivo.findOneAndUpdate(
+    {
+      _id: ficha._id, estado: 'vigente', 'totales.totalEntregar': ficha.totales?.totalEntregar,
+      'conciliacionManual.en': ficha.conciliacionManual?.en ?? null,
+    },
+    { $set: { conciliacionManual: manual }, $push: { conciliacionHistorial: renglon } },
+    { new: true },
+  ).lean();
+  if (!doc) throw new ConflictError('La ficha cambió mientras la revisabas; vuelve a abrirla.');
+  return deFicha(doc);
+}
+
+/** Acepta a mano la diferencia. `diferencia` = la que vio el usuario: si ya es otra, no se guarda. */
+async function conciliar({ ficha, motivo, diferencia }, user) {
+  const m = _motivo(motivo);
+  if (ficha.estado !== 'vigente') throw new ConflictError('La ficha está cancelada; no se puede conciliar');
+  const r = await deFicha(ficha);
+  if (r.cuadre === 'cuadra') throw new ConflictError('La ficha ya cuadra con sus depósitos; no hace falta conciliarla a mano');
+  if (r.cuadre === 'manual') throw new ConflictError('La ficha ya está conciliada manualmente');
+  if (r.cuadre === 'sin') throw new ConflictError('La ficha no tiene depósitos relacionados en Bancos; primero relaciona sus depósitos');
+  if (typeof diferencia !== 'number' || !Number.isFinite(diferencia)) throw new BadRequestError('Falta la diferencia que se acepta');
+  if (Math.abs(_r2(r.diferencia - diferencia)) >= 0.01) throw new ConflictError('Los depósitos de la ficha cambiaron mientras la revisabas; vuelve a abrirla.');
+  const datos = { diferencia: r.diferencia, total: r.total, cubierto: r.cubierto, motivo: m, por: _usuario(user), en: new Date() };
+  return _guardarConciliacion(ficha, datos, { accion: 'conciliar', ...datos });
+}
+
+/** Quita la conciliación manual: la ficha vuelve a decir lo que le falta o le sobra. */
+async function deshacerConciliacion({ ficha, motivo }, user) {
+  const m = _motivo(motivo);
+  if (ficha.estado !== 'vigente') throw new ConflictError('La ficha está cancelada');
+  const cm = ficha.conciliacionManual;
+  if (!cm) throw new ConflictError('La ficha no está conciliada manualmente');
+  return _guardarConciliacion(ficha, null, {
+    accion: 'deshacer', diferencia: cm.diferencia, total: cm.total, cubierto: cm.cubierto, motivo: m, por: _usuario(user), en: new Date(),
+  });
+}
+
+module.exports = { listar, deFicha, conciliar, deshacerConciliacion, movimientosDe, resumir, foliosDelCampo, enVentana, TOLERANCIA };

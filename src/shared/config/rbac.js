@@ -280,6 +280,9 @@ const PERMISSIONS = Object.freeze({
   // Depósitos de cada ficha (2026-12-18, pedido del usuario): pestaña "Depósitos" con las fichas que tienen
   // movimientos de Bancos relacionados (folio en el campo Ficha o ligados) y cuánto cubren. Solo lo asigna el administrador.
   REPORTES_FICHAS_EFECTIVO_DEPOSITOS: 'reportes:fichas-efectivo:depositos',
+  // Conciliar a mano una ficha a la que le falta o le sobra depósito (2026-12-30, pedido del usuario), con su
+  // motivo. Solo lo asigna el administrador.
+  REPORTES_FICHAS_EFECTIVO_CONCILIAR: 'reportes:fichas-efectivo:conciliar',
 
   // Cuentas y clientes (Reportes, 2026-12-10): rastro cuenta/CLABE/emisor → cliente y
   // sugerencias para los depósitos no identificados. Sin rol asignado de inicio (admin por '*').

@@ -101,6 +101,16 @@ async function _exigirMoverFicha(req, rfc) {
   if (permitidas && !permitidas.has(Number(ficha.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
 }
 const fichasDepositos = require('./reportes-por-facturar.fichas-depositos');
+// Conciliar a mano el faltante de una ficha (2026-12-30, pedido del usuario): permiso propio.
+const PERM_CONCILIAR = 'reportes:fichas-efectivo:conciliar';
+/** 403 sin el permiso; 404 si la ficha no es de sus sucursales. Devuelve la ficha. */
+async function _fichaParaConciliar(req) {
+  if (!(await rbacStore.hasPermission(req.user?.role, PERM_CONCILIAR, req.user?.extraPermissions))) throw new ForbiddenError('No tienes permiso para conciliar fichas manualmente');
+  const ficha = await fichasGuardadas.obtener({ rfc: req.body?.rfc, id: req.params.id });
+  const permitidas = await _sucursalesPermitidas(req);
+  if (permitidas && !permitidas.has(Number(ficha.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
+  return ficha;
+}
 /**
  * Sucursales que puede consultar el usuario en Fichas de efectivo (2026-11-05):
  * null = todas (casilla "Todas"); si no, Set de ids — vacío = NINGUNA (2026-11-06,
@@ -286,6 +296,19 @@ router.get('/fichas/guardadas/:id/depositos', authenticate, permit(PERM_FICHAS),
   const permitidas = await _sucursalesPermitidas(req);
   if (permitidas && !permitidas.has(Number(ficha.centroCostoId))) throw new NotFoundError('Ficha no encontrada');
   res.json(await fichasDepositos.deFicha(ficha));
+}));
+
+// Conciliación manual del faltante (2026-12-30, pedido del usuario): queda quién, cuándo y por qué.
+// POST /fichas/guardadas/:id/conciliar { rfc, motivo, diferencia } — acepta la diferencia contra los depósitos
+router.post('/fichas/guardadas/:id/conciliar', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  const ficha = await _fichaParaConciliar(req);
+  const { motivo, diferencia } = req.body ?? {};
+  res.json(await fichasDepositos.conciliar({ ficha, motivo, diferencia }, req.user));
+}));
+// POST /fichas/guardadas/:id/conciliar/deshacer { rfc, motivo }
+router.post('/fichas/guardadas/:id/conciliar/deshacer', authenticate, permit(PERM_FICHAS), asyncHandler(async (req, res) => {
+  const ficha = await _fichaParaConciliar(req);
+  res.json(await fichasDepositos.deshacerConciliacion({ ficha, motivo: req.body?.motivo }, req.user));
 }));
 
 // GET /fichas/guardadas/:id/ventas-deposito?rfc= (2026-12-17): solo las ventas que suman a lo que se

@@ -124,7 +124,9 @@ async function _exigirSucursal(req, centroCostoId) {
 async function _sinAnexoSiNoPuede(req, data) {
   // Quien usa el botón "Ventas" necesita las ventas de la ficha (la pantalla no le muestra el anexo).
   if (await _puedeAnexo(req) || await _puedeVentas(req) || await _puedeMover(req)) return data;
-  const quitar = d => (d && typeof d === 'object') ? (({ detalle, coincidencias, movidas, ...resto }) => resto)(d) : d;
+  // Sin el detalle, la pantalla no puede separar lo cobrado en días anteriores (2026-12-30): va ya sumado.
+  const quitar = d => (d && typeof d === 'object') ? (({ detalle, coincidencias, movidas, ...resto }) => (
+    { ...resto, ...(detalle ? { diasAnteriores: fichas.diasAnteriores(detalle) } : {}) }))(d) : d;
   return Array.isArray(data) ? data.map(quitar) : quitar(data);
 }
 

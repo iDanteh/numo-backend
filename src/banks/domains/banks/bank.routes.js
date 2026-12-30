@@ -9,6 +9,8 @@ const rbacStore                    = require('../../../shared/services/rbac-stor
 const { PERMISSIONS, MOVEMENT_SCOPE, getMovementScope } = require('../../../shared/config/rbac');
 const service                      = require('./bank.service');
 const conciliacionRealService       = require('./conciliacion-real.service');
+const conciliacionBorradorService   = require('./conciliacion-borrador.service');
+const diferenciaUmbralService       = require('./diferencia-umbral.service');
 const conciliacionManualPolizaNiService = require('./conciliacion-manual-poliza-ni.service');
 const conciliacionManualPolizaMovimientosService = require('./conciliacion-manual-poliza-movimientos.service');
 const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
@@ -1406,6 +1408,84 @@ router.get('/conciliacion-real/cruce-sin-estado-cuenta',
     const hasAdminAccess = await hasOcultoRolesBypass(req.user);
     const rolActual = hasAdminAccess ? null : req.user.role;
     res.json(await conciliacionRealService.obtenerCruceSinEstadoCuenta(banco, year, month, rolActual));
+  }),
+);
+
+// GET /api/banks/conciliacion-real/snapshot-borrador?banco=&year=&month= — historial
+// liviano (sin `lineas`) de snapshots DIARIOS de "Conciliación Manual sin estado de
+// cuenta" (conciliacion-bancaria-persistencia-sin-estado-cuenta, sesión 2026-12-29):
+// el cron (conciliacionBorradorCron.js) y el botón manual de abajo los van
+// congelando día a día para que el trabajo hecho antes de cargar el estado de
+// cuenta real no se pierda. Mismo permiso que cruce-sin-estado-cuenta: es otra
+// vista de lectura del mismo dominio.
+router.get('/conciliacion-real/snapshot-borrador',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const banco = req.query.banco !== undefined ? String(req.query.banco) : undefined;
+    const year = req.query.year !== undefined ? String(req.query.year) : undefined;
+    const month = req.query.month !== undefined ? String(req.query.month) : undefined;
+    res.json(await conciliacionBorradorService.listarSnapshotsBorrador(banco, year, month));
+  }),
+);
+
+// POST /api/banks/conciliacion-real/snapshot-borrador  — botón "guardar progreso"
+// manual (decisión explícita del usuario, los usuarios lo necesitan YA): toma el
+// snapshot de HOY de "Conciliación Manual sin estado de cuenta" para un banco+mes,
+// fuera del horario del cron (8PM México). Mismo permiso que el GET de arriba —
+// upsert sobre el día de hoy, nunca crea 2 snapshots el mismo día (ver
+// conciliacion-borrador.service.js#tomarSnapshotBorrador).
+router.post('/conciliacion-real/snapshot-borrador',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const { banco, year, month } = req.body;
+    // CRITICAL de riesgo (mismo criterio que GET /conciliacion-real/cruce-sin-
+    // estado-cuenta, un poco más arriba): sin esto, el snapshot persistiría en
+    // ConciliacionBorrador (resumen.total incluido, expuesto por el GET de
+    // listado de arriba) conteos que incluyen movimientos ocultos-por-regla para
+    // el rol de quien dispara el botón manual.
+    const hasAdminAccess = await hasOcultoRolesBypass(req.user);
+    const rolActual = hasAdminAccess ? null : req.user.role;
+    res.json(await conciliacionBorradorService.tomarSnapshotBorrador(banco, year, month, req.user, 'manual', rolActual));
+  }),
+);
+
+// GET /api/banks/diferencia-umbrales — umbrales configurables de la pestaña
+// Diferencia de Conciliación Manual (Central de configuración › Bancos, sesión
+// 2026-12-29, Tarea 4). Lectura normal (BANKS_READ): cualquiera que vea Bancos
+// necesita los umbrales para que la UI clasifique igual que el resto del equipo.
+router.get('/diferencia-umbrales',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ),
+  asyncHandler(async (_req, res) => {
+    res.json(await diferenciaUmbralService.listarUmbrales());
+  }),
+);
+
+// POST/PUT/DELETE /api/banks/diferencia-umbrales — CRUD, solo banks:admin (mismo
+// permiso que el resto de la administración de Bancos en este archivo).
+router.post('/diferencia-umbrales',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.status(201).json(await diferenciaUmbralService.crearUmbral(req.body, req.user));
+  }),
+);
+
+router.put('/diferencia-umbrales/:id',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.json(await diferenciaUmbralService.actualizarUmbral(req.params.id, req.body));
+  }),
+);
+
+router.delete('/diferencia-umbrales/:id',
+  authenticate,
+  permit('banks:admin'),
+  asyncHandler(async (req, res) => {
+    res.json(await diferenciaUmbralService.eliminarUmbral(req.params.id));
   }),
 );
 

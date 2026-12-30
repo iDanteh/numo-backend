@@ -257,4 +257,49 @@ function extraerFoliosCortos(concepto) {
   return [...vistos.values()].slice(0, 5);
 }
 
-module.exports = { extraerHuella, huellasDe, huellaDePdf, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };
+/** Texto libre que escribió quien paga en un "SPEI RECIBIDO" de BBVA (null si es otro concepto o una plataforma). */
+function textoSpei(banco, concepto) {
+  const t = String(concepto ?? '').trim();
+  if (banco !== 'BBVA' || RE_PLATAFORMA_SPEI.test(t)) return null;
+  return t.match(/^SPEI RECIBIDO.+? \/ \d+ \d{3} \d{7}(.*)$/)?.[1].trim() || null;
+}
+
+// BBVA corta el texto del SPEI a 30 caracteres: solo entonces la última palabra puede venir incompleta.
+const LARGO_TEXTO_SPEI = 30;
+// "material-Naldi", "material_Naldi": el guion separa palabras.
+const _palabrasTexto = t => _palabras(String(t ?? '').replace(/[-_]+/g, ' '));
+const _generica = p => !p || !/^[A-Z]+$/.test(p) || PALABRAS_GENERICAS.has(p)
+  || [...PALABRAS_GENERICAS].some(g => g.length >= 7 && p.startsWith(g)); // "MATERIALEA"
+
+/** Pares de palabras seguidas del texto, para buscar en el catálogo; `prefijo` = la segunda puede venir cortada. */
+function paresDeTexto(texto) {
+  const ps = _palabrasTexto(texto);
+  const cortado = String(texto ?? '').trim().length >= LARGO_TEXTO_SPEI;
+  const out = [];
+  for (let i = 0; i + 1 < ps.length; i++) {
+    if (_generica(ps[i]) || _generica(ps[i + 1])) continue;
+    out.push({ a: ps[i], b: ps[i + 1], prefijo: cortado && i + 2 === ps.length && ps[i + 1].length >= 4 });
+  }
+  return out;
+}
+
+/**
+ * ¿El texto trae el nombre COMPLETO de este cliente? (2026-12-29, "pago se materialea Naldi Calle" =
+ * NALDI CALLEJA). Todas sus palabras, seguidas y en orden, mínimo dos que no sean genéricas; antes y
+ * después no puede haber otra palabra de nombre ("JUAN PEREZ LOPEZ" no es JUAN PEREZ).
+ */
+function nombreEnTexto(texto, nombre) {
+  const pt = _palabrasTexto(texto);
+  const pn = _palabras(nombre);
+  if (pn.length < 2 || pn.filter(p => !_generica(p)).length < 2) return false;
+  const cortado = String(texto ?? '').trim().length >= LARGO_TEXTO_SPEI;
+  for (let i = 0; i + pn.length <= pt.length; i++) {
+    const fin = i + pn.length;
+    const ok = pn.every((p, k) => pt[i + k] === p
+      || (cortado && k === pn.length - 1 && fin === pt.length && pt[i + k].length >= 4 && p.startsWith(pt[i + k])));
+    if (ok && _generica(pt[i - 1]) && _generica(pt[fin])) return true;
+  }
+  return false;
+}
+
+module.exports = { textoSpei, paresDeTexto, nombreEnTexto, extraerHuella, huellasDe, huellaDePdf, bancoOrigen, mismoCliente, palabraBusqueda, coincideEmisor, palabrasEmisor, extraerFolios, extraerFoliosCortos, _palabras, _norm };

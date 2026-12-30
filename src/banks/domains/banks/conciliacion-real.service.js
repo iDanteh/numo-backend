@@ -97,7 +97,7 @@ const ConciliacionRealRun = require('./ConciliacionRealRun.model');
 const { CROSS_DATE_WINDOW_MS } = require('./bank-match.predicates');
 const { _rangoAnioMesMexico } = require('./bank.service');
 const { runMatchInPool } = require('./conciliacion-matching-worker-pool');
-const { _clasificarCandidato } = require('./conciliacion-matching.pure');
+const { _clasificarCandidato, _esConciliadoDirectoPorFuenteEspecial } = require('./conciliacion-matching.pure');
 const { buscarPolizaPorCxcs } = require('../polizas/poliza-busqueda-por-cxc.repository');
 const { construirSerieFolio } = require('../polizas/poliza-busqueda-por-cxc.pure');
 const {
@@ -535,6 +535,19 @@ function _construirMovimientoConCxcs(mov, movId, polizasPorSerieFolio) {
     justificacionManual: mov?.justificacionManual ?? null,
     justificacionManualNombre: mov?.justificacionManualNombre ?? null,
     justificacionManualAt: mov?.justificacionManualAt ?? null,
+    // Mismo motivo que `ficha`/`fichaEfectivoLinks` arriba: sin esto la UI no podía
+    // distinguir "sin CxC vinculadas" de "identificado por una fuente especial
+    // (traspaso interno / compensación-interés / Netpay) que NUNCA tiene una CxC real
+    // que facturar" -- para estos 3 casos, `cxcs` vacío (o sin póliza) es el estado
+    // FINAL y correcto, no "sin resolver" (bug real, BBVA folio 067766).
+    identificadoPorFuenteEspecial: _esConciliadoDirectoPorFuenteEspecial(mov || {}),
+    // Estatus CRUDO de Numo (BankMovement.model.js#status, enum no_identificado/
+    // identificado/otros/reclasificado) -- NO confundir con `resultado` de la línea
+    // (ese es el resultado CALCULADO de Fase A/B, cruzado contra el estado de cuenta y
+    // pólizas CONTPAQ). Son 3 conceptos distintos: status (dato de Numo), resultado
+    // (Fase A) y Fase B (pólizas) -- pedido explícito del coordinador para que la UI
+    // no los confunda.
+    status: mov?.status ?? null,
     cxcs,
   };
 }
@@ -551,7 +564,8 @@ async function obtenerCruceConPolizas(runId) {
   const movimientos = movementIds.length
     ? await BankMovement.find(
       { _id: { $in: movementIds } },
-      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre justificacionManualAt',
+      'erpLinks folio ficha fichaEfectivoLinks saldoErp justificacionManual justificacionManualNombre'
+        + ' justificacionManualAt ajusteCentavos identificadoPor status',
     ).lean()
     : [];
   const movimientoPorId = new Map(movimientos.map((m) => [String(m._id), m]));
@@ -571,11 +585,43 @@ async function obtenerCruceConPolizas(runId) {
     // póliza" -- este endpoint la reporta como 'registrado'. Solo afecta la
     // respuesta: ni Mongo ni el clasificador puro se tocan.
     const todosCxcs = movimientos.flatMap((m) => m.cxcs);
-    const resultado = linea.resultado === 'conciliado'
+    const resultadoPorPolizas = linea.resultado === 'conciliado'
       && todosCxcs.length > 0
       && todosCxcs.every((cxc) => cxc.polizas.length > 0)
       ? 'conciliado'
       : (linea.resultado === 'conciliado' ? 'registrado' : linea.resultado);
+
+    // 3er override de `resultado` (Engram #977, retomado 2026-12-29, decisión 3 del
+    // plan de persistencia sin estado de cuenta): el "Ajuste de centavos" es una
+    // póliza entre cuentas del mayor que NUNCA toca el saldo de la CxC en Kore, así
+    // que erpDiferencia()/saldoErp/el downgrade por pólizas de arriba jamás lo
+    // reflejan por sí solos -- tiene PRIORIDAD sobre ese downgrade (el ajuste ya
+    // explica/justifica la diferencia, sin importar si falta la póliza CONTPAQ de
+    // facturación). Mismo criterio que los otros 2 overrides de este campo: solo
+    // afecta la respuesta, ni Mongo ni el clasificador puro se tocan.
+    //
+    // Bug real corregido antes de commitear: solo aplica cuando la línea YA está
+    // resuelta a un único movimiento (conciliado/registrado/diferencia) -- nunca
+    // cuando sigue 'ambiguo' (2+ movementIds en disputa, Capa A nunca resolvió cuál
+    // es el correcto: que CUALQUIERA de esos candidatos de más tenga
+    // ajusteCentavos.aplicado por otra razón no resuelve la ambigüedad) ni
+    // 'falta'/'fuera_mes' (sin match real, aunque hoy esos nunca traen movementIds).
+    const lineaResueltaAUnMovimiento = !['ambiguo', 'falta', 'fuera_mes'].includes(linea.resultado);
+    const tieneAjusteCentavos = lineaResueltaAUnMovimiento && (linea.movementIds || []).some(
+      (movId) => movimientoPorId.get(String(movId))?.ajusteCentavos?.aplicado === true,
+    );
+
+    // 4to override de `resultado` (bug real encontrado probando con datos de
+    // producción, BBVA folio 067766, traspaso-interno): el downgrade "Fase B/pólizas"
+    // de arriba trata "cero CxCs"/"CxCs sin póliza" como "todavía no facturado" --
+    // pero los 3 casos especiales (traspaso-interno, compensacion-interes-bancario,
+    // netpay-matching) NUNCA tienen una CxC real que facturar, así que para ellos
+    // "cero CxC"/"CxC sin póliza" es el estado FINAL y correcto, no "pendiente".
+    // Misma prioridad que ajusteCentavos sobre el downgrade por pólizas.
+    const tieneCasoEspecial = linea.resultado === 'conciliado' && (linea.movementIds || []).some(
+      (movId) => _esConciliadoDirectoPorFuenteEspecial(movimientoPorId.get(String(movId)) || {}),
+    );
+    const resultado = (tieneAjusteCentavos || tieneCasoEspecial) ? 'conciliado' : resultadoPorPolizas;
 
     return {
       idx: linea.idx,
@@ -658,7 +704,7 @@ async function obtenerCruceSinEstadoCuenta(banco, year, month, rolActual = null)
   const movimientos = await BankMovement.find(
     candidatoFilter,
     'fecha concepto deposito retiro status erpLinks folio ficha fichaEfectivoLinks saldoErp'
-      + ' justificacionManual justificacionManualNombre justificacionManualAt',
+      + ' justificacionManual justificacionManualNombre justificacionManualAt identificadoPor ajusteCentavos',
   ).sort({ fecha: 1, _id: 1 }).lean();
 
   const polizasPorSerieFolio = await _armarPolizasPorSerieFolio(movimientos);
@@ -666,7 +712,17 @@ async function obtenerCruceSinEstadoCuenta(banco, year, month, rolActual = null)
   const lineas = movimientos.map((mov, idx) => {
     const movimientoConCxcs = _construirMovimientoConCxcs(mov, mov._id, polizasPorSerieFolio);
     const { resultado: resultadoBase, diferencia } = _clasificarCandidato(mov);
-    const resultado = resultadoBase === 'conciliado' ? 'registrado' : resultadoBase;
+    // Cap incondicional (regla de negocio confirmada por el usuario): sin estado de
+    // cuenta real, NADA puede declararse 'conciliado' todavía -- aplica IGUAL a los
+    // casos especiales de Pieza A (Traspasos/Compensaciones/Netpay), que por eso
+    // necesitan `identificadoPor`/`erpLinks.origen` en el select de arriba: esta
+    // función no sabe ni le importa por qué _clasificarCandidato dijo 'conciliado'.
+    const resultadoCapeado = resultadoBase === 'conciliado' ? 'registrado' : resultadoBase;
+    // 3er override de `resultado` (Engram #977, retomado 2026-12-29, decisión 3):
+    // mismo criterio que el override gemelo en obtenerCruceConPolizas(), pero acá
+    // sube como máximo a 'registrado' -- nunca 'conciliado' sin estado de cuenta
+    // real, mismo cap de la línea de arriba.
+    const resultado = mov.ajusteCentavos?.aplicado === true ? 'registrado' : resultadoCapeado;
 
     return {
       idx,

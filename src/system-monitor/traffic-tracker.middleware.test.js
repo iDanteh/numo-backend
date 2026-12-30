@@ -253,4 +253,36 @@ describe('trafficTracker middleware', () => {
     res.emit('close'); // sin 'finish' — request cancelada a mitad de camino
     expect(getEstadoCrudo().enCurso).toBe(0);
   });
+
+  // ── ipsRecientes: visibilidad, nunca gatea por status (a diferencia de erroresRecientes) ──
+  describe('ipsRecientes', () => {
+    test('registra la IP en cada request, sin importar el status code', async () => {
+      const app = buildApp();
+      await request(app).get('/ok');
+      await request(app).get('/bad');
+
+      const estado = getEstadoCrudo();
+      expect(estado.ipsRecientes).toHaveLength(2);
+      expect(estado.ipsRecientes[0]).toMatchObject({ metodo: 'GET', path: '/ok' });
+      expect(estado.ipsRecientes[1]).toMatchObject({ metodo: 'GET', path: '/bad' });
+      expect(typeof estado.ipsRecientes[0].ip).toBe('string');
+      expect(estado.ipsRecientes[0].ts).toEqual(expect.any(Number));
+    });
+
+    test('se recorta a los últimos 500 (descarta los más viejos)', () => {
+      _resetParaTests();
+      for (let i = 0; i < 501; i += 1) {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        const req = { method: 'GET', originalUrl: `/x${i}`, ip: '10.0.0.1' };
+        trafficTracker(req, res, () => {});
+        res.emit('finish');
+      }
+
+      const estado = getEstadoCrudo();
+      expect(estado.ipsRecientes).toHaveLength(500);
+      expect(estado.ipsRecientes[0].path).toBe('/x1'); // descartó /x0, el más viejo
+      expect(estado.ipsRecientes[499].path).toBe('/x500');
+    });
+  });
 });

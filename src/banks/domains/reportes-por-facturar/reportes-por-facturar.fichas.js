@@ -1139,6 +1139,7 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
   const totalDe = new Map();
   for (const [, c] of _vigentesPorUuid(docs)) if (_esGlobal(c)) totalDe.set(`${_serie(c.serie)}-${String(c.folio ?? '').trim()}`, Number(c.total) || 0);
   const avisos = [];
+  const facturadoDe = await _facturadoPorRemision(rfc, pares);
   for (const [factura, cajas] of candidatas) {
     if (!totalDe.has(factura)) continue;
     const i = factura.indexOf('-');
@@ -1175,6 +1176,7 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
       catch (e) { avisos.push(`No se pudo revisar en Kore de qué devolución viene el saldo a favor de la global ${factura} (${e.message}); se resta todo.`); }
     }
     noEfectivo += Math.max(0, saldoFavor - sfDevPrevia.monto - saldoFavorApa);
+    noEfectivo -= _noEfectivoDeMas(cuentas, facturadoDe.get(factura));
     // Día de la global: el de más cobros (empate → el más reciente); va en la caja de ese día.
     const diaGlobal = [...porDia].sort(([a, n], [b, m]) => m - n || b.localeCompare(a))[0]?.[0];
     const caja = cajas.find(x => x.dia === diaGlobal);
@@ -1186,6 +1188,56 @@ async function _mostradorKoreEfectivo({ rfc, filas, detalle, propias }) {
     }
   }
   return avisos;
+}
+
+/** Lo facturado de cada remisión en cada global: factura → Map(folio de la remisión → importe con 16%). */
+async function _facturadoPorRemision(rfc, pares) {
+  const de = new Map();
+  try {
+    const docs = await CFDI.find({ 'emisor.rfc': rfc, tipoDeComprobante: 'I', source: 'SAT', $or: pares })
+      .select('serie folio conceptos.noIdentificacion conceptos.importe conceptos.descuento').lean();
+    for (const c of docs ?? []) {
+      const m = new Map();
+      for (const x of c.conceptos ?? []) {
+        const folio = String(x.noIdentificacion ?? '').trim().replace(/^[A-Z]\w-/i, '');
+        if (folio) m.set(folio, (m.get(folio) ?? 0) + ((Number(x.importe) || 0) - (Number(x.descuento) || 0)) * 1.16);
+      }
+      de.set(`${_serie(c.serie)}-${String(c.folio ?? '').trim()}`, m);
+    }
+  } catch { /* sin el detalle de la factura: se resta todo lo no efectivo, como antes */ }
+  return de;
+}
+
+/**
+ * Lo pagado con tarjeta / transferencia por encima de lo facturado de su venta (2026-12-30, pedido del usuario:
+ * I0-261200465 pagó $807.41 con tarjeta, devolvió DEV-060945, $251.06 pasaron a otra venta y se facturaron
+ * $550.81: los $5.54 que quedan a favor del cliente se restaban del efectivo de las DEMÁS ventas de la global).
+ * Solo ventas pagadas por completo sin efectivo; al 16%, nunca devuelve de más en las de tasa 0.
+ */
+function _noEfectivoDeMas(cuentas, facturado) {
+  if (!facturado?.size) return 0;
+  const ventas = new Map();
+  for (const c of cuentas ?? []) {
+    const folio = String(c.folioVenta ?? '').trim();
+    if (!folio) continue;
+    if (!ventas.has(folio)) ventas.set(folio, []);
+    ventas.get(folio).push(...(c.cobros ?? []).filter(k => k.fecha));
+  }
+  let deMas = 0;
+  for (const [folio, cobros] of ventas) {
+    if (!facturado.has(folio)) continue;
+    let neto = 0;
+    const simple = cobros.every(k => {
+      const fps = k.formasPago ?? [];
+      const apa = _serie(k.serieOrigen) === 'APA';
+      if (fps.length !== 1 || (!apa && Number(k.monto) > 0) || (apa ? _forma(fps[0]) !== 'saldoFavor' : _forma(fps[0]))) return false;
+      neto += (apa ? -1 : 1) * Math.abs(Number(k.monto ?? fps[0].monto) || 0);
+      return true;
+    });
+    const sobra = _r2(neto - _r2(facturado.get(folio)));
+    if (simple && sobra > 0.05) deMas += sobra;
+  }
+  return _r2(deMas);
 }
 
 /**

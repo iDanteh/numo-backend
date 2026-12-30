@@ -75,10 +75,12 @@ function armarPagoMixto(abonos, depositos = [], formasDeCobro = new Map()) {
   const ajustes = [];
   for (const a of quedan) {
     const dia = _diaMx(a.fecha);
-    const origen = /^DE\s+(\S+)/i.exec(a.forma ?? '')?.[1] ?? null;
+    // La memoria guarda el origen (BON-334859) aparte, con la forma en null; el historial, como 'DE BON-334859'.
+    const origen = a.origen ?? /^DE\s+(\S+)/i.exec(a.forma ?? '')?.[1] ?? null;
     if (origen || !a.forma) {
       if (/^(BON|BN)/i.test(origen ?? '')) ajustes.push({ tipo: 'Bonificación', folio: origen, fecha: dia, importe: a.importe });
       else if (/^(DEV|CAC)/i.test(origen ?? '')) ajustes.push({ tipo: 'Devolución', folio: origen, fecha: dia, importe: a.importe });
+      else ajustes.push({ tipo: 'Otro abono', folio: origen ?? a.movimiento ?? null, fecha: dia, importe: a.importe });
       continue;
     }
     const partes = formasDeCobro.get(a.movimiento) ?? [{ forma: null, importe: a.importe }];

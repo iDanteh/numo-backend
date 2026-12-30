@@ -10,6 +10,7 @@ const { PERMISSIONS, MOVEMENT_SCOPE, getMovementScope } = require('../../../shar
 const service                      = require('./bank.service');
 const conciliacionRealService       = require('./conciliacion-real.service');
 const conciliacionManualPolizaNiService = require('./conciliacion-manual-poliza-ni.service');
+const conciliacionManualPolizaMovimientosService = require('./conciliacion-manual-poliza-movimientos.service');
 const { parseEstadoCuentaReal }     = require('./estado-cuenta-pdf');
 const {
   registrarAuditoriaEstadoCuenta,
@@ -1448,6 +1449,23 @@ router.get('/conciliacion-real/corridas/:runId/export-poliza-ni',
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${nombre}"`);
     res.send(buffer);
+  }),
+);
+
+// GET /api/banks/conciliacion-real/polizas/:polizaId/movimientos?serie=&folioExterno=
+// — Conciliación Manual (2026-12-30, pedido explícito del usuario): vista de solo
+// lectura de las líneas reales (poliza_movimientos) de una póliza ya encontrada por el
+// cruce de Fase C, con la línea que corresponde a `serie`/`folioExterno` marcada
+// (`esLaLineaBuscada`). Mismo permiso que cruce-polizas: vive en Bancos, no en Pólizas,
+// a propósito (ver cabecera de conciliacion-manual-poliza-movimientos.service.js).
+router.get('/conciliacion-real/polizas/:polizaId/movimientos',
+  authenticate,
+  permit(PERMISSIONS.BANKS_READ, PERMISSIONS.BANKS_CONCILIACION_REAL),
+  asyncHandler(async (req, res) => {
+    const { serie, folioExterno } = req.query;
+    res.json(await conciliacionManualPolizaMovimientosService.getMovimientosPorPoliza(
+      req.params.polizaId, { serie: serie || null, folioExterno: folioExterno || null },
+    ));
   }),
 );
 

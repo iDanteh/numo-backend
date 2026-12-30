@@ -151,13 +151,22 @@ describe('pago mixto: MIXTO en cada renglón, caja que cobró, ID NUMO y detalle
     expect(hoja(s).some(f => String(f[2] ?? '').startsWith('↳'))).toBe(false);
   });
 
-  test('Excel MOSTRADOR: el detalle completo en el depósito y solo su cobro en el efectivo, sin importe', () => {
+  test('Excel MOSTRADOR: el detalle completo en el depósito, sin repetirlo bajo el efectivo y sin importe', () => {
     const filas = hoja(armar(caso()));
     const detalle = filas.filter(f => String(f[2] ?? '').startsWith('↳')).map(f => f[2]);
-    expect(detalle).toHaveLength(7 + 1);
+    expect(detalle).toHaveLength(7);
     expect(detalle).toContain('↳ ABO-472 · TRANSFERENCIA · REM A0-260803088 — $101.48 · saldo pendiente a esa fecha $5,823.74');
-    expect(detalle.at(-1)).toBe('↳ CPF-279 · EFECTIVO · REM A0-260803088 — $5,586.72 · saldo pendiente a esa fecha $237.02');
+    expect(detalle.filter(t => t.startsWith('↳ CPF-279'))).toEqual(['↳ CPF-279 · EFECTIVO · REM A0-260803088 — $5,586.72 · saldo pendiente a esa fecha $237.02']);
     // El detalle no lleva número en IMPORTE: no altera sumas.
     expect(filas.filter(f => typeof f[3] === 'number' && f[0] instanceof Date).map(f => f[3])).toEqual([13000, 5586.72]);
+  });
+
+  test('si el depósito quedó en la hoja de otro almacén, el efectivo sí lleva su detalle', () => {
+    const d = dep('9', 300, [h('B0-1', ab('CPF-B', 100, 'TRANSFERENCIA')), h('A0-1', ab('CPF-A', 200, 'TRANSFERENCIA'), ab('CPF-E', 50, 'EFECTIVO'))],
+      { formasPago: { transferencia: 300, efectivo: 50, mixto: true } });
+    const filas = armar(d).mostrador.flatMap(m => m.bloques.flatMap(b => b.grupos.flatMap(g => g.depositos.map(x => [m.serie, x.importe, !!x.detalleEnDeposito]))));
+    expect(filas).toHaveLength(2);
+    const [deposito, efectivo] = [filas.find(f => f[1] === 300), filas.find(f => f[1] === 50)];
+    expect(efectivo[2]).toBe(deposito[0] === efectivo[0]);
   });
 });

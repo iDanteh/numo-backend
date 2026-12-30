@@ -2,6 +2,7 @@
 
 const SystemMonitorSnapshot = require('./SystemMonitorSnapshot.model');
 const SystemMonitorErrorLog = require('./SystemMonitorErrorLog.model');
+const SystemMonitorProcessState = require('./SystemMonitorProcessState.model');
 const { checkMongoOk } = require('../shared/utils/db-health');
 const { logger } = require('../shared/utils/logger');
 
@@ -117,4 +118,54 @@ async function getErroresHistorial({ fechaInicio, fechaFin } = {}) {
   return docs.reverse();
 }
 
-module.exports = { guardarSnapshot, getHistorial, guardarError, getErroresHistorial };
+/**
+ * Persiste la razón del último shutdown ordenado — llamada AWAITED (no
+ * fire-and-forget) desde app.js#shutdown(), justo antes de salir. A diferencia de
+ * guardarError() (la respuesta ya se mandó, hay "después" para un .catch() propio
+ * en segundo plano), acá el proceso está por terminar: sin await, la escritura
+ * podría no alcanzar a completarse nunca. Mismo guard de checkMongoOk() que el
+ * resto del archivo — con Mongo caído, ni se intenta (bufferear una escritura
+ * mientras el proceso se cierra sería peor que omitirla).
+ */
+async function guardarUltimoShutdown({ ts, razon }) {
+  if (!checkMongoOk()) {
+    logger.error(`[system-monitor] Mongo no disponible, se omite persistencia de shutdown: ${razon}`);
+    return;
+  }
+  await SystemMonitorProcessState.findByIdAndUpdate(
+    'estado',
+    { ultimoShutdown: { ts, razon } },
+    { upsert: true },
+  );
+}
+
+/**
+ * Último shutdown ordenado registrado, o null si nunca se guardó ninguno (primer
+ * arranque del contenedor, o Mongo no disponible en el shutdown anterior). Insumo
+ * de construirDiagnosticoReinicio() en system-monitor.service.js.
+ */
+async function getUltimoShutdown() {
+  const doc = await SystemMonitorProcessState.findById('estado').select('-_id ultimoShutdown').lean();
+  return doc?.ultimoShutdown ?? null;
+}
+
+/**
+ * Fecha del snapshot MÁS RECIENTE ya persistido (ver guardarSnapshot(), cron cada 5
+ * min). Insumo de construirDiagnosticoReinicio(): un snapshot reciente sin ningún
+ * shutdown ordenado reciente es la señal de una caída SILENCIOSA (SIGKILL/OOM) — el
+ * proceso estaba vivo hace poco y se detuvo sin dejar rastro.
+ */
+async function getUltimoSnapshotTs() {
+  const doc = await SystemMonitorSnapshot.findOne().select('-_id fecha').sort({ fecha: -1 }).lean();
+  return doc?.fecha ?? null;
+}
+
+module.exports = {
+  guardarSnapshot,
+  getHistorial,
+  guardarError,
+  getErroresHistorial,
+  guardarUltimoShutdown,
+  getUltimoShutdown,
+  getUltimoSnapshotTs,
+};

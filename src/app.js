@@ -11,6 +11,7 @@ const { RedisStore } = require('rate-limit-redis');
 const redisClient = require('./shared/utils/redis-client');
 const socketMgr   = require('./banks/shared/socket');
 const { trafficTracker } = require('./system-monitor/traffic-tracker.middleware');
+const { guardarUltimoShutdown } = require('./system-monitor/system-monitor-historial.service');
 
 // Bajo cluster nativo (src/cluster.js), este proceso es un worker — solo el
 // primero (id===1) corre tareas de arranque "una sola vez" (cron jobs, seed,
@@ -365,6 +366,18 @@ const startServer = async () => {
       process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS);
     forceExit.unref(); // no impedir que el event loop cierre si termina antes
+
+    // 0. Registrar la razón de ESTE shutdown — a diferencia de toda otra
+    // persistencia fire-and-forget de este archivo, esta SÍ se espera: el proceso
+    // está por salir, no hay un "después" para que corra en segundo plano. Permite
+    // distinguir al arrancar entre un despliegue (SIGTERM/SIGINT, este log) y una
+    // caída silenciosa real (SIGKILL/OOM — nunca llega a correr este código, ver
+    // construirDiagnosticoReinicio() en system-monitor.service.js).
+    try {
+      await guardarUltimoShutdown({ ts: new Date(), razon: signal });
+    } catch (shutdownLogErr) {
+      logger.error(`[Shutdown] Error registrando la razón del shutdown: ${shutdownLogErr.message}`);
+    }
 
     // 1. Dejar de aceptar nuevas conexiones HTTP
     server.close();

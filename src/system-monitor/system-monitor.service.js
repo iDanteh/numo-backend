@@ -4,6 +4,7 @@ const os = require('os');
 const { checkMongoOk, checkPostgresOk } = require('../shared/utils/db-health');
 const tracker = require('./traffic-tracker.middleware');
 const eventLoopLag = require('./event-loop-lag.util');
+const historialSvc = require('./system-monitor-historial.service');
 
 // Ventana (minutos hacia atrás, SIN contar el minuto en curso — está incompleto y
 // distorsiona la tasa) usada para tasa de error y tiempo de respuesta promedio.
@@ -17,6 +18,14 @@ const UMBRAL_LAG_DEGRADADO_MS = 200;
 // habiendo habido tráfico en la última hora, se interpretan como una caída real —
 // no un rato tranquilo cualquiera.
 const MINUTOS_SIN_TRAFICO_CAIDO = 2;
+
+// Ventana para considerar un shutdown/snapshot registrado como "de este arranque" —
+// más allá de esto, es historial viejo, no la causa de por qué el proceso está
+// arrancando ahora.
+const UMBRAL_REINICIO_MS = 15 * 60 * 1000;
+
+const MAX_IPS_RECIENTES_RESULTADO = 10;
+const MAX_RUTAS_TOP_POR_IP = 3;
 
 function _sumar(buckets, campo) {
   return buckets.reduce((acc, b) => acc + b[campo], 0);
@@ -143,6 +152,94 @@ function construirSnapshot({
   };
 }
 
+/**
+ * Función PURA — dado lo que ya se leyó (el último shutdown ordenado registrado, el
+ * timestamp del snapshot persistido más reciente, y "ahora"), decide el diagnóstico
+ * del reinicio actual. 4 desenlaces:
+ *   - 'despliegue': hubo un SIGTERM/SIGINT reciente — un `docker compose stop`
+ *     deliberado (auto-update.sh), no una caída.
+ *   - 'crash_detectado': el último shutdown reciente fue un uncaughtException — el
+ *     proceso se cayó solo, pero alcanzó a loguear la causa antes de salir.
+ *   - 'caida_silenciosa': NO hubo ningún shutdown ordenado reciente, pero sí un
+ *     snapshot persistido reciente (el proceso estaba vivo hace poco) — la señal de
+ *     un SIGKILL/OOM-kill, que no puede loguear nada porque ningún handler de JS
+ *     llega a correr. Es el caso que antes era invisible.
+ *   - 'arranque_normal': ni lo uno ni lo otro — primer arranque real, o el host
+ *     estuvo apagado un buen rato.
+ */
+function construirDiagnosticoReinicio({ ahoraMs, shutdownDoc, ultimoSnapshotTs }) {
+  const detectadoEn = new Date(ahoraMs).toISOString();
+
+  if (shutdownDoc && ahoraMs - shutdownDoc.ts.getTime() <= UMBRAL_REINICIO_MS) {
+    const tipo = shutdownDoc.razon === 'uncaughtException' ? 'crash_detectado' : 'despliegue';
+    return { tipo, razonCruda: shutdownDoc.razon, detectadoEn };
+  }
+
+  if (ultimoSnapshotTs && ahoraMs - ultimoSnapshotTs.getTime() <= UMBRAL_REINICIO_MS) {
+    return { tipo: 'caida_silenciosa', razonCruda: null, detectadoEn };
+  }
+
+  return { tipo: 'arranque_normal', razonCruda: null, detectadoEn };
+}
+
+// Memoizado UNA vez por vida del proceso — el diagnóstico es sobre CÓMO arrancó
+// este proceso, no cambia mientras siga arriba. Solo se cachea un resultado
+// EXITOSO: si Mongo no respondió a tiempo (ej. justo al arrancar, antes de que la
+// conexión termine de establecerse), se devuelve 'desconocido' SIN cachearlo, para
+// poder reintentar en el próximo poll en vez de quedar pegado a un error transitorio.
+let _diagnosticoReinicio = null;
+
+async function obtenerDiagnosticoReinicio() {
+  if (_diagnosticoReinicio) return _diagnosticoReinicio;
+
+  try {
+    const [shutdownDoc, ultimoSnapshotTs] = await Promise.all([
+      historialSvc.getUltimoShutdown(),
+      historialSvc.getUltimoSnapshotTs(),
+    ]);
+    const resultado = construirDiagnosticoReinicio({ ahoraMs: Date.now(), shutdownDoc, ultimoSnapshotTs });
+    _diagnosticoReinicio = resultado;
+    return resultado;
+  } catch {
+    return { tipo: 'desconocido', razonCruda: null, detectadoEn: new Date().toISOString() };
+  }
+}
+
+function _resetDiagnosticoReinicioParaTests() {
+  _diagnosticoReinicio = null;
+}
+
+/**
+ * Función PURA — agrega el buffer crudo de requests (ip/path/metodo/ts, ver
+ * traffic-tracker.middleware.js) a un top de IPs por volumen. Solo visibilidad para
+ * el panel (de cara a evaluar más adelante un rate-limiting por IP, tarea separada
+ * y futura) — nunca alimenta ni modifica el rate-limiter real.
+ */
+function calcularIpsRecientes(buffer = []) {
+  const porIp = new Map();
+
+  for (const { ip, path, ts } of buffer) {
+    if (!porIp.has(ip)) porIp.set(ip, { ip, totalRequests: 0, rutas: new Map(), ultimaVez: ts });
+    const entrada = porIp.get(ip);
+    entrada.totalRequests += 1;
+    entrada.rutas.set(path, (entrada.rutas.get(path) ?? 0) + 1);
+    if (ts > entrada.ultimaVez) entrada.ultimaVez = ts;
+  }
+
+  return Array.from(porIp.values())
+    .map((entrada) => ({
+      ip: entrada.ip,
+      totalRequests: entrada.totalRequests,
+      rutasTop: Array.from(entrada.rutas.entries())
+        .map(([path, count]) => ({ path, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, MAX_RUTAS_TOP_POR_IP),
+      ultimaVez: entrada.ultimaVez,
+    }))
+    .sort((a, b) => b.totalRequests - a.totalRequests)
+    .slice(0, MAX_IPS_RECIENTES_RESULTADO);
+}
+
 /** Orquestador impuro: junta el estado crudo del tracker con el estado real de
  *  Mongo/Postgres/proceso y arma el snapshot. Es lo que consume la ruta HTTP. */
 async function getSnapshot() {
@@ -150,8 +247,10 @@ async function getSnapshot() {
   const mongoOk = checkMongoOk();
   const pgOk = await checkPostgresOk();
   const lagMs = eventLoopLag.leerYReiniciarLagMs();
+  const ultimoReinicio = await obtenerDiagnosticoReinicio();
+  const ipsRecientes = calcularIpsRecientes(raw.ipsRecientes);
 
-  return construirSnapshot({
+  const snapshot = construirSnapshot({
     ahoraMs: raw.ahoraMs,
     enCurso: raw.enCurso,
     segundosValidos: raw.segundos,
@@ -167,6 +266,16 @@ async function getSnapshot() {
     memHostTotalBytes: os.totalmem(),
     memHostFreeBytes: os.freemem(),
   });
+
+  return { ...snapshot, ultimoReinicio, ipsRecientes };
 }
 
-module.exports = { getSnapshot, construirSnapshot, calcularEstadoGeneral };
+module.exports = {
+  getSnapshot,
+  construirSnapshot,
+  calcularEstadoGeneral,
+  construirDiagnosticoReinicio,
+  obtenerDiagnosticoReinicio,
+  calcularIpsRecientes,
+  _resetDiagnosticoReinicioParaTests,
+};

@@ -14,6 +14,11 @@ const historialSvc = require('./system-monitor-historial.service');
 const VENTANA_SEGUNDOS = 60;
 const VENTANA_MINUTOS = 60;
 const MAX_ERRORES_RECIENTES = 20;
+// A diferencia de erroresRecientes (solo errores), este buffer guarda TODAS las
+// requests — necesita más margen para que "IPs recientes" (top por volumen) tenga
+// señal real incluso con varias decenas de requests/minuto. Mismo criterio de
+// tamaño fijo que el resto del archivo: nunca crece con el tráfico.
+const MAX_IPS_RECIENTES_BUFFER = 500;
 
 // Códigos de negocio (AppError: BadRequestError/ConflictError/UnprocessableError)
 // que SÍ interesa poder consultar en el panel, además de cualquier 5xx. Deja afuera
@@ -35,6 +40,9 @@ const minutos = Array.from({ length: VENTANA_MINUTOS }, _bucketVacio);
 let enCurso = 0;
 // Más antiguo primero, más reciente al final — se recorta a MAX_ERRORES_RECIENTES.
 const erroresRecientes = [];
+// Más antiguo primero, más reciente al final — se recorta a MAX_IPS_RECIENTES_BUFFER.
+// Solo visibilidad (quién pega qué ruta) — NO alimenta ni modifica el rate-limiter.
+const ipsRecientesBuffer = [];
 
 function _registrar(bucketArr, ventana, tsUnidad, statusCode, duracionMs) {
   const idx = ((tsUnidad % ventana) + ventana) % ventana;
@@ -86,9 +94,20 @@ function trafficTracker(req, res, next) {
       _registrar(segundos, VENTANA_SEGUNDOS, tsSeg, res.statusCode, duracionMs);
       _registrar(minutos, VENTANA_MINUTOS, tsMin, res.statusCode, duracionMs);
 
+      const metodo = req.method;
+      const path = req.originalUrl || req.path;
+
+      // Visibilidad de IPs — TODA request, sin importar el status (a diferencia de
+      // erroresRecientes). req.ip ya refleja la IP real detrás de Nginx gracias a
+      // `trust proxy` (ver app.js). Solo lectura para el panel: esto NUNCA debe
+      // tocarse para implementar rate-limiting por IP (tarea futura, separada).
+      // Se guarda COMPLETA, sin enmascarar octetos: decisión explícita, no
+      // descuido — esta ruta ya exige SYSTEM_MONITOR_READ (ver system-monitor.
+      // routes.js), reservado a administradores.
+      ipsRecientesBuffer.push({ ip: req.ip, metodo, path, ts: ahoraMs });
+      if (ipsRecientesBuffer.length > MAX_IPS_RECIENTES_BUFFER) ipsRecientesBuffer.shift();
+
       if (_esErrorARegistrar(res.statusCode)) {
-        const metodo = req.method;
-        const path = req.originalUrl || req.path;
         const status = res.statusCode;
 
         erroresRecientes.push({ ts: ahoraMs, metodo, path, status });
@@ -140,6 +159,7 @@ function getEstadoCrudo(ahoraMs = Date.now()) {
     segundos: _bucketsValidos(segundos, VENTANA_SEGUNDOS, tsSeg),
     minutos: _bucketsValidos(minutos, VENTANA_MINUTOS, tsMin),
     erroresRecientes: [...erroresRecientes],
+    ipsRecientes: [...ipsRecientesBuffer],
   };
 }
 
@@ -150,6 +170,7 @@ function _resetParaTests() {
   for (let i = 0; i < VENTANA_MINUTOS; i++) minutos[i] = _bucketVacio();
   enCurso = 0;
   erroresRecientes.length = 0;
+  ipsRecientesBuffer.length = 0;
 }
 
 module.exports = { trafficTracker, getEstadoCrudo, _resetParaTests };

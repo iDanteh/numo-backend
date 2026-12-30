@@ -2,12 +2,17 @@
 
 jest.mock('./SystemMonitorSnapshot.model');
 jest.mock('./SystemMonitorErrorLog.model');
+jest.mock('./SystemMonitorProcessState.model');
 jest.mock('../shared/utils/db-health');
 
 const SystemMonitorSnapshot = require('./SystemMonitorSnapshot.model');
 const SystemMonitorErrorLog = require('./SystemMonitorErrorLog.model');
+const SystemMonitorProcessState = require('./SystemMonitorProcessState.model');
 const { checkMongoOk } = require('../shared/utils/db-health');
-const { guardarSnapshot, getHistorial, guardarError, getErroresHistorial } = require('./system-monitor-historial.service');
+const {
+  guardarSnapshot, getHistorial, guardarError, getErroresHistorial,
+  guardarUltimoShutdown, getUltimoShutdown, getUltimoSnapshotTs,
+} = require('./system-monitor-historial.service');
 
 function snapshotFixture(overrides = {}) {
   return {
@@ -166,5 +171,92 @@ describe('getErroresHistorial', () => {
     expect(sortMock).toHaveBeenCalledWith({ ts: -1 });
     expect(limitMock).toHaveBeenCalledWith(2000);
     expect(resultado).toEqual([{ ts: 1 }, { ts: 2 }]);
+  });
+});
+
+describe('guardarUltimoShutdown', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    checkMongoOk.mockReturnValue(true);
+  });
+
+  test('hace upsert del documento único "estado" con ts/razon', async () => {
+    const ts = new Date('2026-12-30T04:00:00.000Z');
+    await guardarUltimoShutdown({ ts, razon: 'SIGTERM' });
+
+    expect(SystemMonitorProcessState.findByIdAndUpdate).toHaveBeenCalledWith(
+      'estado',
+      { ultimoShutdown: { ts, razon: 'SIGTERM' } },
+      { upsert: true },
+    );
+  });
+
+  test('Mongo ya caído (readyState != 1): omite la escritura sin intentar findByIdAndUpdate()', async () => {
+    checkMongoOk.mockReturnValue(false);
+
+    await guardarUltimoShutdown({ ts: new Date(), razon: 'SIGINT' });
+
+    expect(SystemMonitorProcessState.findByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
+  test('propaga el rechazo si Mongo falla (el llamador — app.js#shutdown — decide cómo tratarlo)', async () => {
+    SystemMonitorProcessState.findByIdAndUpdate.mockRejectedValueOnce(new Error('mongo caído'));
+
+    await expect(guardarUltimoShutdown({ ts: new Date(), razon: 'uncaughtException' }))
+      .rejects.toThrow('mongo caído');
+  });
+});
+
+describe('getUltimoShutdown', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  test('devuelve el objeto ultimoShutdown tal cual quedó guardado', async () => {
+    const ultimoShutdown = { ts: new Date('2026-12-30T04:00:00.000Z'), razon: 'SIGTERM' };
+    const leanMock = jest.fn().mockResolvedValue({ ultimoShutdown });
+    const selectMock = jest.fn().mockReturnValue({ lean: leanMock });
+    SystemMonitorProcessState.findById.mockReturnValue({ select: selectMock });
+
+    const resultado = await getUltimoShutdown();
+
+    expect(SystemMonitorProcessState.findById).toHaveBeenCalledWith('estado');
+    expect(resultado).toEqual(ultimoShutdown);
+  });
+
+  test('nunca se guardó ninguno (primer arranque): devuelve null, no revienta', async () => {
+    const leanMock = jest.fn().mockResolvedValue(null);
+    const selectMock = jest.fn().mockReturnValue({ lean: leanMock });
+    SystemMonitorProcessState.findById.mockReturnValue({ select: selectMock });
+
+    const resultado = await getUltimoShutdown();
+
+    expect(resultado).toBeNull();
+  });
+});
+
+describe('getUltimoSnapshotTs', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  test('devuelve la fecha del snapshot más reciente', async () => {
+    const fecha = new Date('2026-12-30T03:55:00.000Z');
+    const leanMock = jest.fn().mockResolvedValue({ fecha });
+    const sortMock = jest.fn().mockReturnValue({ lean: leanMock });
+    const selectMock = jest.fn().mockReturnValue({ sort: sortMock });
+    SystemMonitorSnapshot.findOne.mockReturnValue({ select: selectMock });
+
+    const resultado = await getUltimoSnapshotTs();
+
+    expect(sortMock).toHaveBeenCalledWith({ fecha: -1 });
+    expect(resultado).toEqual(fecha);
+  });
+
+  test('sin ningún snapshot persistido todavía: devuelve null, no revienta', async () => {
+    const leanMock = jest.fn().mockResolvedValue(null);
+    const sortMock = jest.fn().mockReturnValue({ lean: leanMock });
+    const selectMock = jest.fn().mockReturnValue({ sort: sortMock });
+    SystemMonitorSnapshot.findOne.mockReturnValue({ select: selectMock });
+
+    const resultado = await getUltimoSnapshotTs();
+
+    expect(resultado).toBeNull();
   });
 });

@@ -267,7 +267,18 @@ async function getSnapshot() {
     memHostFreeBytes: os.freemem(),
   });
 
-  return { ...snapshot, ultimoReinicio, ipsRecientes };
+  return {
+    ...snapshot,
+    ultimoReinicio,
+    ipsRecientes,
+    // os.uptime() lee /proc/uptime del KERNEL del host — no namespaced por
+    // contenedor en Docker estándar (sin "time namespaces" explícitos). A
+    // diferencia de process.uptime() (arriba), NO se resetea con un deploy
+    // (docker compose stop/up recrea el contenedor, no el host) — es la señal
+    // de "¿el servidor en sí sigue arriba?" que pidió el usuario. Solo un
+    // reinicio real de la máquina la resetea.
+    uptimeServidorSegundos: Math.round(os.uptime()),
+  };
 }
 
 module.exports = {

@@ -913,7 +913,17 @@ function parseSantander(sheet) {
       deposito:           signo === '+' ? monto : null,
       retiro:             signo === '-' ? monto : null,
       saldo:              toNumber(col7),
-      numeroAutorizacion: normalizeAuthNum(col8 !== null && col8 !== undefined ? String(col8).trim() : null),
+      // "0000000" es el placeholder real de Santander para ISR/intereses/abonos
+      // ENLACE sin folio propio (ver derivarIdsSantander en bank-ids.js, mismo
+      // guard). normalizeAuthNum lo reduce a "0" (truthy), nunca a null por sí
+      // sola — sin este chequeo, dos movimientos reales distintos que compartan
+      // el placeholder y el mismo monto calzan en Capa 1b del dedup
+      // (bank.service.js, banco+numeroAutorizacion+monto SIN ventana de fecha) y
+      // el segundo nunca se inserta.
+      numeroAutorizacion: (() => {
+        const n = normalizeAuthNum(col8 !== null && col8 !== undefined ? String(col8).trim() : null);
+        return n === '0' ? null : n;
+      })(),
       referenciaNumerica: null,
       status:             'no_identificado',
       categoria:          clasificar(concepto),
@@ -1016,7 +1026,13 @@ function parseAzteca(sheet) {
       deposito,
       retiro,
       saldo:              toNumber(col6),
-      numeroAutorizacion: normalizeAuthNum(col7 !== null && col7 !== undefined ? String(col7).trim() : null),
+      // Mismo guard que parseSantander arriba: "0"/placeholder de solo-ceros no
+      // confirmado como real en una muestra de Azteca todavía, pero el patrón se
+      // aplica igual que en el resto de los parsers por consistencia y defensa.
+      numeroAutorizacion: (() => {
+        const n = normalizeAuthNum(col7 !== null && col7 !== undefined ? String(col7).trim() : null);
+        return n === '0' ? null : n;
+      })(),
       referenciaNumerica: null,
       status:             'no_identificado',
       categoria:          clasificar(conceptoText),

@@ -885,3 +885,11 @@ test('calcularFicha: la venta con pago mixto lleva la leyenda y los totales no c
   expect(con.totales).toEqual(sin.totales);
   delete BankMovement.find;
 });
+
+test('diasAnteriores: lo cobrado antes y facturado hoy, sin ventas agregadas ni lo sin factura (2026-12-30)', () => {
+  const d = (concepto, importe, cobradoEl, extra) => ({ serie: 'A0', dia: '2026-12-28', concepto, importe, cobradoEl, ...extra });
+  expect(fichas.diasAnteriores([d('consignacionFacturada', 10), d('consignacionFacturada', 7.1, '2026-07-04'), d('consignacionFacturada', 0.2, '2026-07-04'),
+    d('ventaAgregada', 5, '2026-07-04'), d('efectivoPorFacturar', 3, '2026-07-04'), d('efectivoFacturado', 1, '2026-07-04', { saldoFavorDe: 'x' })]))
+    .toEqual([{ serie: 'A0', dia: '2026-12-28', concepto: 'consignacionFacturada', cobradoEl: '2026-07-04', importe: 7.3 }]);
+  expect(fichas.diasAnteriores(undefined)).toEqual([]);
+});

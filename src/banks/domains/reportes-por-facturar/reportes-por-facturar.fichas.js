@@ -1609,6 +1609,22 @@ const RECIBI_AJUSTABLE = new Set(['recibidoCobranza', 'recibidoOtrasSucursales',
  * 21-dic en CEDIS sin factura, facturado el 24 y movido a la ficha del 21): agregarla ahí no lo suma otra vez.
  */
 const _yaRecibido = (detalle, r) => !!r.cobro && detalle.some(d => d.recibi && d.concepto !== 'ventaAgregada' && d.cobro === r.cobro && (d.remision ?? '') === (r.remision ?? ''));
+/**
+ * Lo cobrado en días anteriores y facturado hoy, por caja, concepto y día de cobro (2026-12-30, pedido del usuario:
+ * va en su propio renglón de la ficha; sigue sumando al total). Mismo criterio que `_separados` de la pantalla.
+ */
+function diasAnteriores(detalle) {
+  const por = new Map();
+  for (const d of detalle ?? []) {
+    if (!d.cobradoEl || d.saldoFavorDe || d.concepto === 'ventaAgregada' || !ENTRADAS.includes(d.concepto)) continue;
+    const k = [d.serie, d.dia, d.concepto, d.cobradoEl].join('|');
+    const x = por.get(k) ?? { serie: d.serie, dia: d.dia, concepto: d.concepto, cobradoEl: d.cobradoEl, importe: 0 };
+    x.importe = _r2(x.importe + (Number(d.importe) || 0));
+    por.set(k, x);
+  }
+  return [...por.values()];
+}
+
 /** Cobrado un día anterior y facturado hoy: está en "Cobrado en días anteriores, facturado hoy" (recibidoDiasAnteriores). */
 const _deDiasAnteriores = d => !!d.cobradoEl && !d.saldoFavorDe && d.concepto !== 'ventaAgregada';
 // Categorías entre las que se puede mover una venta (2026-12-22): los renglones que suman, menos las agregadas.
@@ -1799,4 +1815,4 @@ async function listarBancos() {
   return todos.map(banco => ({ banco, numeroCuenta: configs.get(banco)?.numeroCuenta ?? null }));
 }
 
-module.exports = { _vigentesPorUuid, _diaFactura, _pendienteFacturar, _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, _ordenarDetalle, _yaRecibido, _deDiasAnteriores, RECIBI_AJUSTABLE, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };
+module.exports = { diasAnteriores, _vigentesPorUuid, _diaFactura, _pendienteFacturar, _yaSumadosEnOtroDia, listarGlobales, calcularFicha, aplicarAjustesACalculo, _aplicarAjustes, _moverVentas, _ordenarDetalle, _yaRecibido, _deDiasAnteriores, RECIBI_AJUSTABLE, CATEGORIAS_MOVIBLES, _movimientosAlDia, _saldoDeCobrosGuardado, listarBancos, actualizarFacturasDetalle, _corteDeCaja, _clasificar, _mostradorKoreEfectivo, _contadoFacturado, _juntaPpdACobranza, _contraEntregaGlobalAConsignacion, _consignacionIndividualAEfectivo, _conceptoDotacion, ENTRADAS, SALIDAS, DOTACIONES, SIN_FACTURA, CONCEPTOS };

@@ -217,6 +217,7 @@ async function _aplicarMovimiento(t, card, mov) {
     referenciaExterna:  mov.referenciaExterna ?? null,
     usuarioId:          mov.usuarioId ?? null,
     usuarioNombre:      mov.usuarioNombre ?? null,
+    centroCobrado:      mov.centroCobrado ?? null,
   }, { transaction: t });
 
   await card.update({ saldoPuntos: fromCents(saldoResultanteCents) }, { transaction: t });

@@ -205,6 +205,10 @@ router.get('/saldo', verifyKoreApiKey, asyncHandler(async (req, res) => {
  *                     usuarioAplicaId:
  *                       type: string
  *                       example: "auth0|6494db046ee6f0aa8795c14e"
+ *                     centroCobrado:
+ *                       type: string
+ *                       description: Opcional — centro de costo donde se COBRÓ este abono, cuando no coincide con el centro de la venta (ej. venta hecha desde el centro B0 pero cobrada por un usuario con centro relacionado I0). Dato libre, no se valida contra ningún catálogo.
+ *                       example: "I0"
  *                     puntosAbonados:
  *                       type: number
  *                       description: Opcional — si Kore ya trae el cálculo de puntos de nivel de este abono, Numo lo usa directo en vez de recalcularlo.
@@ -224,6 +228,7 @@ router.get('/saldo', verifyKoreApiKey, asyncHandler(async (req, res) => {
  *                   - formaPagoId: "5f85d826acfcf300018a088a"
  *                     importe: 672.06
  *                 usuarioAplicaId: "auth0|6494db046ee6f0aa8795c14e"
+ *                 centroCobrado: "I0"
  *                 puntosAbonados: 8.69
  *     responses:
  *       200:
@@ -336,6 +341,10 @@ router.post('/venta', verifyKoreApiKey, asyncHandler(async (req, res) => {
  *                           usuarioAplicaId:
  *                             type: string
  *                             example: "auth0|6494db046ee6f0aa8795c14e"
+ *                           centroCobrado:
+ *                             type: string
+ *                             description: Opcional — igual criterio que POST /venta.
+ *                             example: "I0"
  *                           puntosAbonados:
  *                             type: number
  *                             description: Opcional — igual criterio que POST /venta.
@@ -356,6 +365,7 @@ router.post('/venta', verifyKoreApiKey, asyncHandler(async (req, res) => {
  *                       - formaPagoId: "5f85d826acfcf300018a088a"
  *                         importe: 1160.00
  *                     usuarioAplicaId: "auth0|6494db046ee6f0aa8795c14e"
+ *                     centroCobrado: "I0"
  *                     puntosAbonados: 15.00
  *     responses:
  *       200:

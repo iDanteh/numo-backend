@@ -216,6 +216,23 @@ describe('procesarVentaKore — resolución de usuarioNombre (Auth0 sub -> nombr
   });
 });
 
+describe('procesarVentaKore — centroCobrado (opcional, mismo nivel que usuarioAplicaId)', () => {
+  it('guarda centroCobrado en el ledger cuando Kore lo manda', async () => {
+    mockCard(makeCard());
+    const payload = { ...PAYLOAD_BASE, abonos: [abono({ centroCobrado: 'I0' })] };
+    await ventaService.procesarVentaKore(payload);
+    const filaNivel = LoyaltyPointsLedger.create.mock.calls.map(([d]) => d).find(d => d.tipo === 'ACUMULACION');
+    expect(filaNivel.centroCobrado).toBe('I0');
+  });
+
+  it('queda null si Kore no lo manda (compatibilidad hacia atrás)', async () => {
+    mockCard(makeCard());
+    await ventaService.procesarVentaKore(PAYLOAD_BASE);
+    const filaNivel = LoyaltyPointsLedger.create.mock.calls.map(([d]) => d).find(d => d.tipo === 'ACUMULACION');
+    expect(filaNivel.centroCobrado).toBeNull();
+  });
+});
+
 describe('procesarVentaKore — acumulación pura (nivel confiado de Kore)', () => {
   it('acredita exactamente puntosAbonados cuando el abono califica', async () => {
     mockCard(makeCard());

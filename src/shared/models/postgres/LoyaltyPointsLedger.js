@@ -175,6 +175,16 @@ const LoyaltyPointsLedger = sequelize.define('LoyaltyPointsLedger', {
     type:      DataTypes.STRING(200),
     allowNull: true,
   },
+  centroCobrado: {
+    // Webhook de venta Kore (2026-12-31, pedido explícito del usuario): el centro de costo
+    // donde se COBRÓ la venta, cuando no coincide con el centro de la venta (centroCostoId,
+    // arriba) — ej. venta hecha desde el centro B0 pero cobrada por un usuario con centro
+    // relacionado I0. Dato LIBRE, tal cual lo manda Kore (mismo criterio que usuarioAplicaId):
+    // no se valida contra el catálogo de CentroCosto, nunca bloquea el webhook si no matchea.
+    // Solo auditoría/informativo, igual que montoVentaTotal.
+    type:      DataTypes.STRING(50),
+    allowNull: true,
+  },
 }, {
   tableName:   'loyalty_points_ledger',
   underscored: true,

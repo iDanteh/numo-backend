@@ -99,6 +99,9 @@ const comparisonSchema = new mongoose.Schema({
 comparisonSchema.index({ status: 1, comparedAt: -1 });
 comparisonSchema.index({ resolved: 1, status: 1 });
 comparisonSchema.index({ ejercicio: 1, periodo: 1, status: 1 });
+// (2026-12-31) discrepanciasCriticas ordena por comparedAt dentro del periodo: sin
+// este índice recorría la colección completa (4.3 millones).
+comparisonSchema.index({ ejercicio: 1, periodo: 1, comparedAt: -1 });
 // Cubre el pipeline de discrepanciasCriticas: sort por comparedAt + group por uuid
 comparisonSchema.index({ uuid: 1, comparedAt: -1 });
 

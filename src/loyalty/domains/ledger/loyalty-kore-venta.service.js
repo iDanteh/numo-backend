@@ -19,6 +19,13 @@
  * también sirve como llave para futuros ajustes puntuales por CxC). El campo
  * `usuarioAplicaNombre` del contrato v1 se ELIMINÓ por completo.
  *
+ * `centroCobrado` (2026-12-31, pedido explícito del usuario): OPCIONAL, mismo nivel que
+ * `usuarioAplicaId` dentro de cada abono — el centro de costo donde se cobró la venta,
+ * cuando no coincide con el centro de la venta misma (ej. venta hecha desde el centro B0
+ * pero cobrada por un usuario con centro relacionado I0). Dato LIBRE: nunca se valida contra
+ * el catálogo de CentroCosto ni bloquea el webhook si Kore manda un código que no matchea —
+ * ver `_validarAbono`/`LoyaltyPointsLedger.js#centroCobrado`.
+ *
  * Decisiones de negocio clave (todas confirmadas con el usuario, no inferidas):
  *  - La acumulación y el canje son gates COMPLETAMENTE INDEPENDIENTES: que la
  *    venta no califique para ganar puntos nuevos nunca bloquea el descuento de
@@ -167,7 +174,7 @@ async function consultarSaldoKore({ telefono, koreClienteId } = {}) {
 /** Valida UN abono dentro de `abonos[]`. `index` es solo para mensajes de error legibles. */
 function _validarAbono(raw, index) {
   const {
-    idAbono, fecha, subtotal, total, formasPago, usuarioAplicaId, puntosAbonados,
+    idAbono, fecha, subtotal, total, formasPago, usuarioAplicaId, puntosAbonados, centroCobrado,
   } = raw ?? {};
 
   const faltantes = [];
@@ -211,6 +218,11 @@ function _validarAbono(raw, index) {
     formasPago: formasPagoParsed,
     usuarioAplicaId: String(usuarioAplicaId).trim(),
     puntosAbonados: puntosAbonadosProvisto ? Number(puntosAbonados) : null,
+    // Opcional (2026-12-31, pedido explícito del usuario): centro donde se cobró la venta,
+    // cuando no coincide con el centro de la venta (ej. venta desde B0, cobrada por un
+    // usuario con centro relacionado I0). Dato libre, nunca requerido ni validado acá — ver
+    // LoyaltyPointsLedger.js#centroCobrado.
+    centroCobrado: centroCobrado != null ? String(centroCobrado).trim() : null,
   };
 }
 
@@ -450,6 +462,7 @@ async function _procesarUnAbonoNuevo({
       referenciaExterna: _refCanje(datos.serieFolio, abono.idAbono),
       usuarioId: abono.usuarioAplicaId,
       usuarioNombre,
+      centroCobrado: abono.centroCobrado,
     });
   }
 
@@ -469,6 +482,7 @@ async function _procesarUnAbonoNuevo({
       referenciaExterna: _refAcumulacion(datos.serieFolio, abono.idAbono),
       usuarioId: abono.usuarioAplicaId,
       usuarioNombre,
+      centroCobrado: abono.centroCobrado,
     });
   }
 
@@ -489,6 +503,7 @@ async function _procesarUnAbonoNuevo({
       referenciaExterna: _refPromocion(datos.serieFolio, abono.idAbono),
       usuarioId: abono.usuarioAplicaId,
       usuarioNombre,
+      centroCobrado: abono.centroCobrado,
     });
   }
 

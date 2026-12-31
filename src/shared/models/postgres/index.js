@@ -859,6 +859,15 @@ async function syncModels() {
       ADD COLUMN IF NOT EXISTS folio_comprobante INTEGER
   `).catch(e => console.warn('[syncModels] ADD COLUMN folio_comprobante (loyalty_points_ledger):', e.message));
 
+  // Centro donde se cobró la venta (2026-12-31, pedido explícito del usuario) — columna nueva
+  // sobre loyalty_points_ledger, que YA existía: idempotente, mismo criterio que agente/
+  // monto_asociado arriba. Dato libre (ver LoyaltyPointsLedger.js), nunca valida contra
+  // centros_costo.
+  await LoyaltyPointsLedger.sequelize.query(`
+    ALTER TABLE loyalty_points_ledger
+      ADD COLUMN IF NOT EXISTS centro_cobrado VARCHAR(50)
+  `).catch(e => console.warn('[syncModels] ADD COLUMN centro_cobrado (loyalty_points_ledger):', e.message));
+
   // Columnas nuevas sobre loyalty_cards, que YA existía con datos reales
   // (2026-10-20, recuperación de NIP en 2 pasos) — mismo motivo que el bloque
   // de loyalty_pending_enrollments de abajo: .sync({force:false}) nunca altera

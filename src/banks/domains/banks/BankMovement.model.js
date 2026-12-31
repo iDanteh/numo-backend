@@ -523,6 +523,9 @@ bankMovementSchema.index({ status: 1, primeraIdentificacionAt: 1 });
 // (tiempo y backlog) ahora filtran status + createdAt >= INDICADORES_DESDE.
 bankMovementSchema.index({ status: 1, createdAt: 1 });
 bankMovementSchema.index({ erpIds: 1, isActive: 1 });
+// (2026-12-31) Buscar el depósito por serie+folio ligado ($elemMatch en erpLinks,
+// p. ej. cuentas-clientes) recorría la colección completa.
+bankMovementSchema.index({ 'erpLinks.serie': 1, 'erpLinks.folioExterno': 1 });
 bankMovementSchema.index({ fichaEfectivoIds: 1, isActive: 1 });
 // Soporta getCorteConciliacion() (bank-indicadores.service.js): filtra `status` + `fecha` para
 // `rezagados`/`identificadosEnPeriodo` — ninguno de los índices de arriba cubre `fecha` junto a

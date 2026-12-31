@@ -299,6 +299,10 @@ cfdiSchema.index({ isActive: 1, lastComparisonStatus: 1, source: 1, ejercicio: 1
 
 // Índices compuestos secundarios
 cfdiSchema.index({ 'emisor.rfc': 1, fecha: -1 });
+// (2026-12-31) Dashboard, resumen y discrepancias de un mes: sin estos Mongo entraba
+// por tipoDeComprobante o rfc+fecha y leía ~475 mil CFDIs para un mes de 48 mil.
+cfdiSchema.index({ 'emisor.rfc': 1, ejercicio: 1, periodo: 1, source: 1, tipoDeComprobante: 1 });
+cfdiSchema.index({ 'receptor.rfc': 1, ejercicio: 1, periodo: 1, source: 1, tipoDeComprobante: 1 });
 cfdiSchema.index({ 'receptor.rfc': 1, fecha: -1 });
 cfdiSchema.index({ source: 1, satStatus: 1 });
 cfdiSchema.index({ tipoDeComprobante: 1, fecha: -1 });

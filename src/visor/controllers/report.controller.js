@@ -9,11 +9,12 @@ const entityRepo = require('../repositories/entity.repository');
 const { SERIES_CON_AUTH } = require('../../banks/domains/erp/erp-auth.utils');
 const { generarSugerencias: generarSugerenciasConciliacion } = require('../services/conciliacion-sugerencias.service');
 
-// Cache in-memory para el dashboard — evita lanzar 15 queries MongoDB
-// en cada carga de pantalla cuando múltiples usuarios consultan al mismo tiempo.
-// TTL de 30 s: suficiente para agrupar clicks rápidos, sin ocultar cambios recientes.
-const DASHBOARD_CACHE_TTL_MS = 30_000;
-const dashboardCache = new Map(); // key → { data, expiresAt }
+// Caché del dashboard — evita lanzar 15 queries MongoDB en cada carga de pantalla.
+// (2026-12-31) Compartido entre workers y de 3 min (antes 30 s y uno por worker):
+// los números pueden ir hasta 3 min atrás; una comparación en lote lo limpia.
+const cacheCompartido = require('../../shared/utils/cache-compartido');
+const DASHBOARD_CACHE_TTL_MS = 3 * 60_000;
+const GRUPO_CACHE_DASHBOARD = 'dashboard';
 
 // Tipos de comprobante que cuenta la tabla "Tipos de discrepancia" del
 // dashboard: Ingresos, Egresos y Pagos (sin Nómina ni Traslados).
@@ -423,19 +424,11 @@ function enriquecerConNotasDeCredito(cuentasPorCobrar, egresosRelacionados, fact
 
 const getCacheKey = (query) => JSON.stringify(query);
 
-const getFromCache = (key) => {
-  const entry = dashboardCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) { dashboardCache.delete(key); return null; }
-  return entry.data;
-};
+const conCacheDashboard = (key, calcular) =>
+  cacheCompartido.obtener(GRUPO_CACHE_DASHBOARD, key, DASHBOARD_CACHE_TTL_MS, calcular);
 
-const setCache = (key, data) => {
-  dashboardCache.set(key, { data, expiresAt: Date.now() + DASHBOARD_CACHE_TTL_MS });
-};
-
-/** Limpia todo el caché del dashboard — llamar tras una comparación batch. */
-const clearDashboardCache = () => dashboardCache.clear();
+/** Limpia todo el caché del dashboard en todos los workers — llamar tras una comparación batch. */
+const clearDashboardCache = () => cacheCompartido.limpiar(GRUPO_CACHE_DASHBOARD);
 
 /**
  * MONTO_EFECTIVO_EXPR — expresión MongoDB para obtener el monto real de un CFDI.
@@ -761,13 +754,8 @@ const dashboard = asyncHandler(async (req, res) => {
   // con caché aparte para no mezclarse con la de los demás.
   const soloEmpresa = !!req.empresasPermitidas;
   const cacheKey = getCacheKey(soloEmpresa ? { ...req.query, soloEmpresa } : req.query);
-  const cached = getFromCache(cacheKey);
-  if (cached) return res.json(cached);
-
-  const responseData = await computeDashboardData(req.query, { excluirTraslados: true, soloEmpresa });
-
-  setCache(cacheKey, responseData);
-  res.json(responseData);
+  res.json(await conCacheDashboard(cacheKey, () =>
+    computeDashboardData(req.query, { excluirTraslados: true, soloEmpresa })));
 });
 
 /**
@@ -778,10 +766,11 @@ const dashboard = asyncHandler(async (req, res) => {
  */
 const dashboardRecibidos = asyncHandler(async (req, res) => {
   const cacheKey = getCacheKey({ _scope: 'recibidos', ...req.query });
-  const cached = getFromCache(cacheKey);
-  if (cached) return res.json(cached);
+  res.json(await conCacheDashboard(cacheKey, () => computeDashboardRecibidos(req.query)));
+});
 
-  const { rfcReceptor, fechaInicio, fechaFin, ejercicio, periodo, tipoDeComprobante } = req.query;
+async function computeDashboardRecibidos(query) {
+  const { rfcReceptor, fechaInicio, fechaFin, ejercicio, periodo, tipoDeComprobante } = query;
 
   let receptorConstraint = rfcReceptor ? rfcReceptor.toUpperCase() : null;
   if (!receptorConstraint) {
@@ -845,9 +834,8 @@ const dashboardRecibidos = asyncHandler(async (req, res) => {
     },
   };
 
-  setCache(cacheKey, responseData);
-  res.json(responseData);
-});
+  return responseData;
+}
 
 /**
  * GET /api/reports/resumen-cfdis
@@ -859,10 +847,11 @@ const dashboardRecibidos = asyncHandler(async (req, res) => {
  */
 const resumenCfdis = asyncHandler(async (req, res) => {
   const cacheKey = getCacheKey({ _scope: 'resumen', ...req.query });
-  const cached = getFromCache(cacheKey);
-  if (cached) return res.json(cached);
+  res.json(await conCacheDashboard(cacheKey, () => computeResumenCfdis(req.query)));
+});
 
-  const { rfcEmisor, rfcReceptor, ejercicio, periodo } = req.query;
+async function computeResumenCfdis(query) {
+  const { rfcEmisor, rfcReceptor, ejercicio, periodo } = query;
 
   let emisorConstraint   = rfcEmisor   ? rfcEmisor.toUpperCase()   : null;
   let receptorConstraint = rfcReceptor ? rfcReceptor.toUpperCase() : null;
@@ -893,9 +882,8 @@ const resumenCfdis = asyncHandler(async (req, res) => {
     recibidos: { total: recibidosTotal, vigente: recibidosVigente, cancelado: recibidosCancelado },
   };
 
-  setCache(cacheKey, responseData);
-  res.json(responseData);
-});
+  return responseData;
+}
 
 /**
  * GET /api/reports/discrepancias-montos

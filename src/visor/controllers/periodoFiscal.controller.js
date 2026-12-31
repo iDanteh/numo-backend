@@ -21,18 +21,17 @@ const Discrepancy          = require('../models/Discrepancy');
 const CFDI                 = require('../models/CFDI');
 const { asyncHandler }     = require('../../shared/middleware/error-handler');
 const { buildCierreMesWorkbook } = require('./report.controller');
+const cacheCompartido      = require('../../shared/utils/cache-compartido');
 
-/**
- * GET /api/periodos-fiscales
- * Lista todos los períodos enriquecidos con estadísticas de MongoDB.
- */
-const list = asyncHandler(async (_req, res) => {
-  const periodos = await periodoRepo.findAll();
-  if (!periodos.length) return res.json({ data: [] });
+const ESTADISTICAS_TTL_MS = 10 * 60_000;
 
-  // Estadísticas de comparaciones, discrepancias y CFDIs desde MongoDB
+/** Estadísticas por periodo (comparaciones, discrepancias, CFDIs) desde MongoDB. */
+async function calcularEstadisticas() {
   const [compStats, discStats, cfdiStats] = await Promise.all([
     Comparison.aggregate([
+      // `$gt: 0` (y no recorrer todo): se resuelve solo con el índice
+      // ejercicio+periodo+status, sin leer los millones de documentos.
+      { $match: { ejercicio: { $gt: 0 } } },
       {
         $group: {
           _id: { ejercicio: '$ejercicio', periodo: '$periodo' },
@@ -55,7 +54,7 @@ const list = asyncHandler(async (_req, res) => {
       },
     ]),
     CFDI.aggregate([
-      { $match: { isActive: true, ejercicio: { $exists: true }, periodo: { $exists: true } } },
+      { $match: { isActive: true, ejercicio: { $gt: 0 }, periodo: { $gt: 0 } } },
       {
         $group: {
           _id:   { ejercicio: '$ejercicio', periodo: '$periodo', source: '$source' },
@@ -64,6 +63,21 @@ const list = asyncHandler(async (_req, res) => {
       },
     ]),
   ]);
+  return { compStats, discStats, cfdiStats };
+}
+
+/**
+ * GET /api/periodos-fiscales
+ * Lista todos los períodos enriquecidos con estadísticas de MongoDB.
+ */
+const list = asyncHandler(async (_req, res) => {
+  const periodos = await periodoRepo.findAll();
+  if (!periodos.length) return res.json({ data: [] });
+
+  // Los periodos (y si están cerrados) siempre se leen al momento; solo se guardan
+  // 10 min las estadísticas, que recorren las colecciones completas.
+  const { compStats, discStats, cfdiStats } =
+    await cacheCompartido.obtener('dashboard', 'periodos-fiscales', ESTADISTICAS_TTL_MS, calcularEstadisticas);
 
   // Indexar para acceso O(1)
   const compMap = Object.fromEntries(
